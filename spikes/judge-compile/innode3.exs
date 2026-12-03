@@ -1,0 +1,10 @@
+{:ok, pid} = Jtoy.Counter.start_link([])
+src = File.read!("lib/counter.ex")
+Process.sleep(1100)
+File.write!("lib/counter.ex", String.replace(src, "{:v1, n + 1}", "{:v2 n + 1}"))
+Mix.Task.reenable("compile.all"); Mix.Task.reenable("compile.elixir")
+Mix.Task.rerun("compile", ["--return-errors"])
+Process.flag(:trap_exit, true)
+r = try do GenServer.call(pid, :bump) catch k, e -> {:caught, k, e} end
+IO.inspect({r, Process.alive?(pid)}, label: "direct GenServer.call after failed in-node compile")
+File.write!("lib/counter.ex", src)

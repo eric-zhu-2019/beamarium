@@ -1,0 +1,38 @@
+[522ms] parsed 33850 bytes in 0.09ms
+[537ms] snapshot seq=1 vertices=507 cards=508 layout=0.147ms flashes=0
+[588ms] paint after seq 1: render..painted 34.33ms
+[1533ms] parsed 33850 bytes in 0.08ms
+[1550ms] snapshot seq=2 vertices=507 cards=508 layout=0.368ms flashes=0
+[1567ms] paint after seq 2: render..painted 13.24ms
+[2542ms] parsed 33850 bytes in 0.08ms
+[2555ms] snapshot seq=3 vertices=507 cards=508 layout=0.297ms flashes=0
+[2584ms] paint after seq 3: render..painted 13.51ms
+[2769ms] view center:workers#0: zoom 1.000 layout extent 92722x266
+shot window 10678 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-500.png status 0
+[3277ms] relayout dir=LeftRight layout=0.131ms
+[3285ms] paint after toggle LeftRight: render..painted 8.46ms
+[3487ms] view fit: zoom 0.020 layout extent 602x36274
+[3548ms] parsed 33850 bytes in 0.07ms
+[3560ms] snapshot seq=4 vertices=507 cards=508 layout=0.115ms flashes=0
+[3577ms] paint after seq 4: render..painted 6.30ms
+shot window 10678 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-500-left-to-right-fit.png status 0
+[4000ms] view center:Target.Sup: zoom 1.000 layout extent 602x36274
+[4553ms] parsed 33850 bytes in 0.08ms
+[4562ms] snapshot seq=5 vertices=507 cards=508 layout=0.105ms flashes=0
+[4578ms] paint after seq 5: render..painted 7.34ms
+[5558ms] parsed 33850 bytes in 0.10ms
+[5565ms] snapshot seq=6 vertices=507 cards=508 layout=0.106ms flashes=0
+[5577ms] paint after seq 6: render..painted 6.95ms
+[6564ms] parsed 33850 bytes in 0.07ms
+[6566ms] snapshot seq=7 vertices=507 cards=508 layout=0.118ms flashes=0
+[6578ms] paint after seq 7: render..painted 7.94ms
+[7568ms] parsed 33850 bytes in 0.07ms
+[7570ms] snapshot seq=8 vertices=507 cards=508 layout=0.105ms flashes=0
+[7577ms] paint after seq 8: render..painted 6.91ms
+[8574ms] parsed 33850 bytes in 0.09ms
+[8594ms] snapshot seq=9 vertices=507 cards=508 layout=0.106ms flashes=0
+[8611ms] paint after seq 9: render..painted 6.98ms
+[9204ms] PAN BENCH 5s: frames=299 frame interval p50 16.66ms p95 17.12ms max 17.79ms; frame CPU (render..last paint) p50 6.70ms p95 7.39ms max 7.94ms; connector paint p50 3.891ms
+[9584ms] parsed 33851 bytes in 0.08ms
+[9593ms] snapshot seq=10 vertices=507 cards=508 layout=0.261ms flashes=0
+[9618ms] paint after seq 10: render..painted 13.98ms

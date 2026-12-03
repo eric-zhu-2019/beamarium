@@ -1,0 +1,19 @@
+[53ms] parsed 4175 bytes in 0.06ms
+[248ms] snapshot seq=1 vertices=57 cards=58 layout=0.024ms flashes=0
+[270ms] paint after seq 1: render..painted 7.82ms
+[1061ms] parsed 4175 bytes in 0.04ms
+[1067ms] snapshot seq=2 vertices=57 cards=58 layout=0.034ms flashes=0
+[1082ms] paint after seq 2: render..painted 3.40ms
+[2069ms] parsed 4175 bytes in 0.04ms
+[2089ms] snapshot seq=3 vertices=57 cards=58 layout=0.078ms flashes=0
+[2099ms] paint after seq 3: render..painted 3.18ms
+[3078ms] parsed 4175 bytes in 0.04ms
+[3093ms] snapshot seq=4 vertices=57 cards=58 layout=0.064ms flashes=0
+[3099ms] paint after seq 4: render..painted 3.55ms
+shot window 10622 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-topdown.png status 0
+[3952ms] relayout dir=LeftRight layout=0.024ms
+[3963ms] paint after toggle LeftRight: render..painted 1.33ms
+[4082ms] parsed 4175 bytes in 0.02ms
+[4096ms] snapshot seq=5 vertices=57 cards=58 layout=0.025ms flashes=0
+[4113ms] paint after seq 5: render..painted 1.11ms
+shot window 10622 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-left-to-right.png status 0

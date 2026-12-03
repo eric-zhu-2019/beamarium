@@ -1,0 +1,28 @@
+[60ms] parsed 4180 bytes in 0.05ms
+[269ms] snapshot seq=1 vertices=57 cards=58 layout=0.025ms flashes=0
+[291ms] paint after seq 1: render..painted 6.07ms
+[1068ms] parsed 4180 bytes in 0.05ms
+[1083ms] snapshot seq=2 vertices=57 cards=58 layout=0.057ms flashes=0
+[1088ms] paint after seq 2: render..painted 3.27ms
+[2075ms] parsed 4180 bytes in 0.04ms
+[2086ms] snapshot seq=3 vertices=57 cards=58 layout=0.060ms flashes=0
+[2105ms] paint after seq 3: render..painted 3.14ms
+[2749ms] view center:Target.Sup: zoom 1.000 layout extent 9922x266
+[3079ms] parsed 4180 bytes in 0.04ms
+[3085ms] snapshot seq=4 vertices=57 cards=58 layout=0.027ms flashes=0
+[3103ms] paint after seq 4: render..painted 0.98ms
+shot window 10630 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-topdown-mailbox.png status 0
+[3328ms] view fit: zoom 0.117 layout extent 9922x266
+shot window 10630 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-topdown-fit.png status 0
+[3914ms] relayout dir=LeftRight layout=0.021ms
+[3920ms] paint after toggle LeftRight: render..painted 1.40ms
+[4085ms] parsed 4180 bytes in 0.04ms
+[4094ms] snapshot seq=5 vertices=57 cards=58 layout=0.063ms flashes=0
+[4107ms] paint after seq 5: render..painted 5.08ms
+[4216ms] view fit: zoom 0.191 layout extent 602x3874
+shot window 10630 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-left-to-right-fit.png status 0
+[4729ms] view center:Target.Sup: zoom 1.000 layout extent 602x3874
+[5089ms] parsed 4180 bytes in 0.02ms
+[5097ms] snapshot seq=6 vertices=57 cards=58 layout=0.024ms flashes=0
+[5103ms] paint after seq 6: render..painted 0.99ms
+shot window 10630 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-left-to-right.png status 0

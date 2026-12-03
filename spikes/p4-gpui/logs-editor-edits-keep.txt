@@ -1,0 +1,31 @@
+[350ms] registry languages: ["elixir", "erlang", "heex", "json", "text"]
+[418ms] read 0.3ms, EditorState::new+default_value 0.1ms, lang=elixir, lines=9
+[496ms] FIRST PAINT (editor painted)
+[2148ms] InputEditsEvent: bytes 44..44 -> 44..45 pos (2, 0)->(2, 0) inserted "x"
+[2148ms] InputEvent::Change
+[2150ms] InputEditsEvent: bytes 45..45 -> 45..46 pos (2, 1)->(2, 1) inserted "y"
+[2150ms] InputEvent::Change
+[2151ms] InputEditsEvent: bytes 46..46 -> 46..47 pos (2, 2)->(2, 2) inserted "z"
+[2151ms] InputEvent::Change
+[2151ms] after typing xyz at line 3: cursor=47 sel=47..47 lines=9 head=["defmodule Target.Counter do", "  use GenServer", "xyz  def start_link(_), do: GenServer.start_link(__MODULE__, 0, name: __MODULE__)", "  def bump, do: GenServer.call(__MODULE__, :bump)"]
+[2569ms] before FormatLine1: cursor=47 sel=47..47 lines=9 head=["defmodule Target.Counter do", "  use GenServer", "xyz  def start_link(_), do: GenServer.start_link(__MODULE__, 0, name: __MODULE__)", "  def bump, do: GenServer.call(__MODULE__, :bump)"]
+[2570ms] after FormatLine1 (apply_lsp_edits): cursor=62 sel=62..62 lines=9 head=["# formatted #1 defmodule Target.Counter do", "  use GenServer", "xyz  def start_link(_), do: GenServer.start_link(__MODULE__, 0, name: __MODULE__)", "  def bump, do: GenServer.call(__MODULE__, :bump)"]
+[2570ms] InputEditsEvent: bytes 0..27 -> 0..42 pos (0, 0)->(0, 27) inserted "# formatted #1 defmodule Target.Counter do"
+[2570ms] InputEvent::Change
+[2987ms] InputEditsEvent: bytes 62..62 -> 62..63 pos (2, 3)->(2, 3) inserted "Q"
+[2987ms] InputEvent::Change
+[2990ms] InputEditsEvent: bytes 63..63 -> 63..64 pos (2, 4)->(2, 4) inserted "Q"
+[2990ms] InputEvent::Change
+[2990ms] after typing QQ: cursor=64 sel=64..64 lines=9 head=["# formatted #1 defmodule Target.Counter do", "  use GenServer", "xyzQQ  def start_link(_), do: GenServer.start_link(__MODULE__, 0, name: __MODULE__)", "  def bump, do: GenServer.call(__MODULE__, :bump)"]
+[3392ms] before FormatLine1: cursor=64 sel=64..64 lines=9 head=["# formatted #1 defmodule Target.Counter do", "  use GenServer", "xyzQQ  def start_link(_), do: GenServer.start_link(__MODULE__, 0, name: __MODULE__)", "  def bump, do: GenServer.call(__MODULE__, :bump)"]
+[3392ms] after FormatLine1 (apply_lsp_edits): cursor=79 sel=79..79 lines=9 head=["# formatted #2 # formatted #1 defmodule Target.Counter do", "  use GenServer", "xyzQQ  def start_link(_), do: GenServer.start_link(__MODULE__, 0, name: __MODULE__)", "  def bump, do: GenServer.call(__MODULE__, :bump)"]
+[3393ms] InputEditsEvent: bytes 0..42 -> 0..57 pos (0, 0)->(0, 42) inserted "# formatted #2 # formatted #1 defmodule Target.Counter do"
+[3393ms] InputEvent::Change
+[3393ms] after cmd-shift-f keystroke: cursor=79 sel=79..79 lines=9 head=["# formatted #2 # formatted #1 defmodule Target.Counter do", "  use GenServer", "xyzQQ  def start_link(_), do: GenServer.start_link(__MODULE__, 0, name: __MODULE__)", "  def bump, do: GenServer.call(__MODULE__, :bump)"]
+[3811ms] InputEditsEvent: bytes 79..79 -> 79..80 pos (2, 5)->(2, 5) inserted "Q"
+[3811ms] InputEvent::Change
+[3813ms] InputEditsEvent: bytes 80..80 -> 80..81 pos (2, 6)->(2, 6) inserted "Q"
+[3813ms] InputEvent::Change
+[3813ms] after typing QQ: cursor=81 sel=81..81 lines=9 head=["# formatted #2 # formatted #1 defmodule Target.Counter do", "  use GenServer", "xyzQQQQ  def start_link(_), do: GenServer.start_link(__MODULE__, 0, name: __MODULE__)", "  def bump, do: GenServer.call(__MODULE__, :bump)"]
+[4226ms] diagnostics_mut().push ok, count=1
+shot window 10518 rect 1420,696,1000,733 -> <scratch>/p4-gpui/shots/editor-edits-diagnostic.png status 0

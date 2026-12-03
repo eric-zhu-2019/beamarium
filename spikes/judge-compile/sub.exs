@@ -1,0 +1,11 @@
+beam = "_build/dev/lib/jtoy/ebin/Elixir.Jtoy.Counter.beam"
+{:ok, pid} = Jtoy.Counter.start_link([])
+Jtoy.Counter.bump()
+src = File.read!("lib/counter.ex")
+Process.sleep(1100)
+File.write!("lib/counter.ex", String.replace(src, "{:v1, n + 1}", "{:v2 n + 1}"))
+{out, code} = System.cmd("mix", ["compile"], stderr_to_stdout: true)
+IO.inspect(code, label: "subprocess mix compile exit")
+IO.inspect({:code.is_loaded(Jtoy.Counter) != false, File.exists?(beam)}, label: "node: loaded?, beam on disk?")
+IO.inspect(Jtoy.Counter.bump(), label: "bump after failed subprocess compile")
+File.write!("lib/counter.ex", src)

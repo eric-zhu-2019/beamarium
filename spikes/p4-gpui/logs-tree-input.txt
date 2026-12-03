@@ -1,0 +1,11 @@
+[2425ms] view center:workers#0: zoom 1.000 layout extent 9922x266
+[2727ms] synthetic click at Point { x: 692px, y: 371px }
+CLICK pid <0.10397.0>
+[2727ms] click:Counter'#0: zoom 1.000 -> 1.000, pan Point { x: -8961px, y: 134px } -> Point { x: -8961px, y: 134px }
+[2727ms] wheel:600;400;-120: zoom 1.000 -> 0.640, pan Point { x: -8961px, y: 134px } -> Point { x: -5519.04px, y: 229.76001px }
+shot window 10654 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-zoomed-in.png status 0
+[3229ms] wheel:600;400;200: zoom 0.640 -> 1.024, pan Point { x: -5519.04px, y: 229.76001px } -> Point { x: -9190.465px, y: 127.616px }
+[3229ms] drag:300;300;700;500: zoom 1.024 -> 1.024, pan Point { x: -9190.465px, y: 127.616px } -> Point { x: -8790.465px, y: 327.616px }
+[3536ms] synthetic click at Point { x: 1094.208px, y: 570.304px }
+CLICK pid <0.10397.0>
+[3536ms] click:Counter'#0: zoom 1.024 -> 1.024, pan Point { x: -8790.465px, y: 327.616px } -> Point { x: -8790.465px, y: 327.616px }

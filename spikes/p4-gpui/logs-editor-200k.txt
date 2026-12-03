@@ -1,0 +1,6 @@
+[331ms] registry languages: ["elixir", "erlang", "heex", "json", "text"]
+[392ms] read 1.0ms, EditorState::new+default_value 2.2ms, lang=elixir, lines=200001
+[495ms] FIRST PAINT (editor painted)
+shot window 10539 rect 1420,696,1000,733 -> <scratch>/p4-gpui/shots/editor-200k.png status 0
+[8000ms] TYPING BENCH: 200 keys in 4690ms, keystroke->editor-painted latency over 200 frames: p50 10.88ms p95 17.74ms max 19.49ms
+shot window 10539 rect 1420,696,1000,733 -> <scratch>/p4-gpui/shots/editor-200k.png status 0

@@ -1,0 +1,4 @@
+[env]
+RUSTC_BOOTSTRAP = "1"
+[build]
+rustflags = ["-Zcrate-attr=feature(drop_guard)", "-Zcrate-attr=feature(result_option_map_or_default)"]

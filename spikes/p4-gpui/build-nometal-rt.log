@@ -1,0 +1,163 @@
+   Compiling rustversion v1.0.23
+   Compiling aho-corasick v1.1.5
+   Compiling siphasher v1.0.4
+   Compiling regex-syntax v0.8.12
+   Compiling bstr v1.14.0
+   Compiling same-file v1.0.6
+   Compiling rand_core v0.6.4
+   Compiling crossbeam-utils v0.8.23
+   Compiling fastrand v2.5.0
+   Compiling errno v0.3.15
+   Compiling crossbeam-epoch v0.9.21
+   Compiling typenum v1.20.1
+   Compiling walkdir v2.5.1
+   Compiling rand v0.8.8
+   Compiling phf_shared v0.11.3
+   Compiling rustix v1.1.6
+   Compiling tree-sitter-language v0.1.9
+   Compiling futures-lite v2.7.0
+   Compiling crossbeam-deque v0.8.8
+   Compiling new_debug_unreachable v1.0.6
+   Compiling phf_generator v0.11.3
+   Compiling async-io v2.6.0
+   Compiling phf_codegen v0.11.3
+   Compiling string_cache_codegen v0.5.4
+   Compiling mac v0.1.1
+   Compiling objc-sys v0.3.5
+   Compiling futf v0.1.5
+   Compiling hybrid-array v0.4.15
+   Compiling num-traits v0.2.19
+   Compiling bitflags v1.3.2
+   Compiling precomputed-hash v0.1.1
+   Compiling markup5ever v0.12.1
+   Compiling option-ext v0.2.0
+   Compiling scopeguard v1.2.0
+   Compiling encoding_rs v0.8.44
+   Compiling const-oid v0.10.3
+   Compiling multiversion_no_op v1.0.0
+   Compiling unicase v2.10.0
+   Compiling simdutf8 v0.1.5
+   Compiling atomic-waker v1.1.2
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling utf-8 v0.7.6
+   Compiling piper v0.2.5
+   Compiling mime_guess v2.0.5
+   Compiling regex-automata v0.4.19
+   Compiling tendril v0.4.3
+   Compiling dirs-sys v0.5.0
+   Compiling string_cache v0.8.9
+   Compiling phf v0.11.3
+   Compiling cpufeatures v0.3.1
+   Compiling unicode-width v0.2.3
+   Compiling arraydeque v0.5.1
+   Compiling smallvec v1.16.6
+   Compiling anstyle v1.0.15
+   Compiling granit-parser v1.3.0
+   Compiling digest v0.11.3
+   Compiling annotate-snippets v0.12.18
+   Compiling objc2 v0.5.3
+   Compiling dirs v6.0.0
+   Compiling sha2 v0.11.3
+   Compiling blocking v1.7.0
+   Compiling arc-swap v1.9.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling async-lock v3.5.0
+   Compiling polling v3.11.0
+   Compiling objc2-uniform-type-identifiers v0.3.2
+   Compiling objc2-core-data v0.3.2
+   Compiling encoding_rs_io v0.1.8
+   Compiling objc2-cloud-kit v0.3.2
+   Compiling objc2-core-image v0.3.2
+   Compiling html5ever v0.27.0
+   Compiling globset v0.4.22
+   Compiling base64 v0.23.1
+   Compiling either v1.19.0
+   Compiling mime v0.3.18
+   Compiling nohash-hasher v0.2.0
+   Compiling stable_deref_trait v1.2.1
+   Compiling ignore v0.4.35
+   Compiling serde-saphyr v1.3.0
+   Compiling triomphe v0.1.17
+   Compiling rust-embed-utils v8.14.0
+   Compiling itertools v0.11.0
+   Compiling async-signal v0.2.14
+   Compiling objc2-app-kit v0.3.2
+   Compiling regex v1.13.2
+   Compiling objc2-foundation v0.2.2
+   Compiling globwalk v0.8.1
+   Compiling shellexpand v3.1.2
+   Compiling gpui-pre-apple v0.3.15
+   Compiling tree-sitter v0.26.13
+   Compiling normpath v1.5.2
+   Compiling base62 v2.2.6
+   Compiling gpui-kit-assets v0.12.0
+   Compiling rust-i18n v4.2.4
+   Compiling fluent-uri v0.1.4
+   Compiling rust-embed-impl v8.14.0
+   Compiling async-process v2.5.0
+   Compiling async-net v2.0.0
+   Compiling async-fs v2.2.0
+   Compiling rust-i18n-support v4.2.4
+   Compiling xml5ever v0.18.1
+   Compiling async-executor v1.14.1
+   Compiling accesskit_consumer v0.39.2
+   Compiling objc2-app-kit v0.2.2
+   Compiling tree-sitter-json v0.24.8
+   Compiling tree-sitter-elixir v0.3.5
+   Compiling serde_repr v0.1.21
+   Compiling linktime-proc-macro v0.2.3
+   Compiling jiff-core v1.1.0
+   Compiling notify v9.0.0
+   Compiling paste v1.0.15
+   Compiling unicode-id v0.3.7
+   Compiling glob v0.3.4
+   Compiling str_indices v0.4.4
+   Compiling link-section v0.19.4
+   Compiling ropey v2.0.0-beta.1
+   Compiling rust-i18n-macro v4.2.4
+   Compiling ctor v1.0.14
+   Compiling lsp-types v0.97.0
+   Compiling markdown v1.0.0
+   Compiling jiff v1.1.0
+   Compiling accesskit_macos v0.27.2
+   Compiling smol v2.0.2
+   Compiling markup5ever_rcdom v0.3.0
+   Compiling rust-embed v8.14.0
+   Compiling objc2-user-notifications v0.3.2
+   Compiling objc2-core-services v0.3.2
+   Compiling enum-iterator-derive v1.5.0
+   Compiling semver v1.0.28
+   Compiling instant v0.1.13
+   Compiling notify-types v2.3.1
+   Compiling unicode-linebreak v0.1.5
+   Compiling gpui-component v0.12.0
+   Compiling streaming-iterator v0.1.9
+   Compiling sys-locale v0.3.2
+   Compiling xxhash-rust v0.8.21
+   Compiling enum-iterator v2.3.0
+   Compiling similar v2.7.0
+   Compiling gpui-component-macros v0.12.0
+   Compiling gpui-pre-macos v0.3.15
+   Compiling gpui-base v0.12.0
+   Compiling gpui-pre-platform v0.3.15
+   Compiling elide-proto v0.0.0 (<scratch>/p4-gpui)
+warning: feature `drop_guard` is declared but not used
+ --> <crate attribute>:1:12
+  |
+1 | #![feature(drop_guard)]
+  |            ^^^^^^^^^^
+  |
+  = note: `#[warn(unused_features)]` (part of `#[warn(unused)]`) on by default
+
+warning: feature `result_option_map_or_default` is declared but not used
+ --> <crate attribute>:1:12
+  |
+1 | #![feature(result_option_map_or_default)]
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `elide-proto` (bin "elide-proto") generated 2 warnings
+    Finished `release` profile [optimized] target(s) in 1m 01s
+exit=0
+app launched
+runexit=0

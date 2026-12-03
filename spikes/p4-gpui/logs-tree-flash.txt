@@ -1,0 +1,15 @@
+[375ms] snapshot seq=1 vertices=57 cards=58 layout=0.032ms flashes=0
+[1375ms] snapshot seq=2 vertices=57 cards=58 layout=0.071ms flashes=0
+[2378ms] snapshot seq=3 vertices=57 cards=58 layout=0.051ms flashes=0
+[2438ms] view center:workers#0: zoom 1.000 layout extent 9922x266
+[3402ms] snapshot seq=4 vertices=57 cards=58 layout=0.081ms flashes=0
+killed: true
+[4404ms] snapshot seq=5 vertices=57 cards=58 layout=0.124ms flashes=1
+    FLASH Target.Sup/workers#0/'Elixir.Target.Counter'#0 <0.145.0> -> <0.10397.0>
+shot window 10646 rect 1320,646,1200,833 -> <scratch>/p4-gpui/shots/tree-flash.png status 0
+[5408ms] snapshot seq=6 vertices=57 cards=58 layout=0.050ms flashes=0
+[6414ms] snapshot seq=7 vertices=57 cards=58 layout=0.057ms flashes=0
+[7416ms] snapshot seq=8 vertices=57 cards=58 layout=0.053ms flashes=0
+[8417ms] snapshot seq=9 vertices=57 cards=58 layout=0.050ms flashes=0
+[9439ms] snapshot seq=10 vertices=57 cards=58 layout=0.083ms flashes=0
+[10442ms] snapshot seq=11 vertices=57 cards=58 layout=0.071ms flashes=0
