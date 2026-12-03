@@ -42,6 +42,9 @@ fn main() -> ExitCode {
     }
 }
 
+/// How long a one-shot command waits for the shell's reply.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn run(socket: &PathBuf, words: &[&str]) -> Result<(), String> {
     match words {
         ["wait-ready"] => wait_ready(socket, Duration::from_secs(60)),
@@ -49,9 +52,9 @@ fn run(socket: &PathBuf, words: &[&str]) -> Result<(), String> {
             let secs = secs.parse().map_err(|_| format!("bad timeout {secs:?}"))?;
             wait_ready(socket, Duration::from_secs(secs))
         }
-        ["state"] => print(request(socket, "query state")?),
+        ["state"] => print(request(socket, "query state", REPLY_TIMEOUT)?),
         ["shot", out] => {
-            let id = request(socket, "window-id")?;
+            let id = request(socket, "window-id", REPLY_TIMEOUT)?;
             let status = Command::new("screencapture")
                 .args(["-x", "-o", "-l", &id, out])
                 .status()
@@ -81,7 +84,7 @@ fn run(socket: &PathBuf, words: &[&str]) -> Result<(), String> {
         [
             "dispatch" | "key" | "click" | "resize" | "query" | "window-id",
             ..,
-        ] => print(request(socket, &words.join(" "))?),
+        ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),
     }
 }
@@ -92,10 +95,14 @@ fn print(line: String) -> Result<(), String> {
 }
 
 /// Sends one command line and returns the shell's reply. A shell that quits on the command
-/// closes the socket instead of replying, which counts as `ok`.
-fn request(socket: &PathBuf, line: &str) -> Result<String, String> {
+/// closes the socket instead of replying, which counts as `ok`. No reply within `timeout` is an
+/// error.
+fn request(socket: &PathBuf, line: &str, timeout: Duration) -> Result<String, String> {
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
+        .map_err(|e| e.to_string())?;
     writeln!(stream, "{line}").map_err(|e| e.to_string())?;
     let mut reply = String::new();
     let read = BufReader::new(stream)
@@ -112,7 +119,11 @@ fn wait_ready(socket: &PathBuf, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut last = String::from("no reply");
     while Instant::now() < deadline {
-        match request(socket, "query status") {
+        match request(
+            socket,
+            "query status",
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
             Ok(status) if status == "Core connected" => return print("ready core=up".into()),
             Ok(status) => last = status,
             Err(e) => last = e,
@@ -120,4 +131,22 @@ fn wait_ready(socket: &PathBuf, timeout: Duration) -> Result<(), String> {
         thread::sleep(Duration::from_millis(50));
     }
     Err(format!("not ready after {timeout:?}: {last}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_gives_up_on_a_shell_that_never_replies() {
+        let socket = std::env::temp_dir().join(format!("bm-drive-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let started = Instant::now();
+        let result = request(&socket, "query status", Duration::from_millis(200));
+        drop(listener);
+        let _ = std::fs::remove_file(&socket);
+        assert!(result.is_err(), "got {result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

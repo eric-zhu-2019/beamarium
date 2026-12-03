@@ -119,3 +119,15 @@ fn oversized_frame_is_rejected() {
         std::io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn a_stream_cut_inside_a_frame_header_is_an_error() {
+    for cut in 1..4 {
+        let mut r = Cursor::new(vec![0u8; cut]);
+        assert_eq!(
+            read_frame(&mut r).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "{cut} header bytes"
+        );
+    }
+}

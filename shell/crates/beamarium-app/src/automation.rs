@@ -1,8 +1,10 @@
 //! Dev-only control socket for `beamarium-drive`. One request line in, one reply line out.
 
 use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
@@ -25,16 +27,18 @@ pub fn serve(
     workspace: Entity<Workspace>,
     cx: &mut App,
 ) -> io::Result<()> {
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
+    let (listener, bound) = bind(&path)?;
     cx.on_app_quit(move |_| {
-        let _ = std::fs::remove_file(&path);
+        remove_if_bound(&path, bound);
         async {}
     })
     .detach();
     let (tx, mut requests) = futures::channel::mpsc::unbounded::<Request>();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            if !peer_is_us(&stream) {
+                continue;
+            }
             let tx = tx.clone();
             thread::spawn(move || serve_client(stream, tx));
         }
@@ -53,6 +57,36 @@ pub fn serve(
     })
     .detach();
     Ok(())
+}
+
+/// The device and inode of the socket file we bound.
+type Bound = (u64, u64);
+
+/// Binds a socket only this user can connect to. A stale socket at `path` is replaced. Any
+/// other file there is left alone and fails the bind.
+fn bind(path: &Path) -> io::Result<(UnixListener, Bound)> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((listener, (meta.dev(), meta.ino())))
+}
+
+/// Removes `path` only if it is still the socket that `bind` made.
+fn remove_if_bound(path: &Path, bound: Bound) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == bound) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn peer_is_us(stream: &UnixStream) -> bool {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: the fd is a live socket and both out-pointers are valid.
+    let ok = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0;
+    // SAFETY: geteuid(2) has no preconditions.
+    ok && uid == unsafe { libc::geteuid() }
 }
 
 fn serve_client(stream: UnixStream, tx: UnboundedSender<Request>) {
@@ -196,5 +230,49 @@ fn window_number(window: &Window) -> Result<isize, String> {
         let ns_window: *mut AnyObject = msg_send![view, window];
         let ns_window = ns_window.as_ref().ok_or("view has no window")?;
         Ok(msg_send![ns_window, windowNumber])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("bm-auto-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn bind_refuses_to_replace_a_regular_file() {
+        let path = temp_path("file");
+        std::fs::write(&path, "keep me").unwrap();
+        assert!(bind(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn bind_replaces_a_stale_socket_with_a_private_one_that_admits_us() {
+        let path = temp_path("stale");
+        drop(UnixListener::bind(&path).unwrap());
+        let (listener, bound) = bind(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _client = UnixStream::connect(&path).unwrap();
+        assert!(peer_is_us(&listener.accept().unwrap().0));
+        remove_if_bound(&path, bound);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn quit_leaves_a_path_that_is_no_longer_our_socket() {
+        let path = temp_path("replaced");
+        let (_listener, bound) = bind(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "someone else").unwrap();
+        remove_if_bound(&path, bound);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "someone else");
+        std::fs::remove_file(&path).unwrap();
     }
 }

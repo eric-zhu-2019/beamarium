@@ -16,4 +16,17 @@ defmodule Beamarium.WorkspaceTest do
   test "a folder with no project file has no projects" do
     assert Workspace.detect(Path.join(@fixtures, "no_project")) == []
   end
+
+  @tag :tmp_dir
+  test "apps_path in a comment does not make an umbrella", %{tmp_dir: root} do
+    File.write!(Path.join(root, "mix.exs"), """
+    defmodule Toy.MixProject do
+      use Mix.Project
+      # Not an umbrella, so no apps_path: "apps" here.
+      def project, do: [app: :toy, version: "0.1.0"]
+    end
+    """)
+
+    assert Workspace.detect(root) == [%Project{kind: :mix, path: root}]
+  end
 end

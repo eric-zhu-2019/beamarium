@@ -83,7 +83,13 @@ fn read_milestones(child: &mut Child, launched: u64) -> Result<(Boot, PathBuf), 
 
 fn median_max(mut v: Vec<u64>) -> (u64, u64) {
     v.sort_unstable();
-    (v[v.len() / 2], v[v.len() - 1])
+    let mid = v.len() / 2;
+    let median = if v.len().is_multiple_of(2) {
+        (v[mid - 1] + v[mid]) / 2
+    } else {
+        v[mid]
+    };
+    (median, v[v.len() - 1])
 }
 
 fn main() -> ExitCode {
@@ -139,4 +145,15 @@ fn main() -> ExitCode {
     }
     println!("PASS");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::median_max;
+
+    #[test]
+    fn median_averages_the_middle_pair_of_an_even_count() {
+        assert_eq!(median_max(vec![40, 10, 30, 20]), (25, 40));
+        assert_eq!(median_max(vec![30, 10, 20]), (20, 30));
+    }
 }

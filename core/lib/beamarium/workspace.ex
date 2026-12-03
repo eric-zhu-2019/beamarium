@@ -12,7 +12,7 @@ defmodule Beamarium.Workspace do
 
     case File.read(mix_exs) do
       {:ok, source} ->
-        kind = if source =~ "apps_path", do: :umbrella, else: :mix
+        kind = if source =~ ~r/^\s*apps_path:/m, do: :umbrella, else: :mix
         [%Project{kind: kind, path: root}]
 
       {:error, _} ->

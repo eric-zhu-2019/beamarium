@@ -8,3 +8,4 @@ erl_crash.dump
 .expert/
 .beamarium/
 .e1-evidence/
+/core/tmp/

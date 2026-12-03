@@ -4,13 +4,13 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufReader};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,8 @@ pub struct Backoff {
     pub delays: Vec<Duration>,
     /// A core connected this long has its restart count reset when it dies.
     pub stable_after: Duration,
+    /// A core that has not said hello this long after its spawn counts as crashed.
+    pub hello_timeout: Duration,
 }
 
 impl Default for Backoff {
@@ -58,6 +60,8 @@ impl Default for Backoff {
                 Duration::from_secs(8),
             ],
             stable_after: Duration::from_secs(30),
+            // The dev core runs `mix run`, which compiles first on a fresh checkout.
+            hello_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -101,13 +105,16 @@ impl CoreClient {
         backoff: Backoff,
         on_update: impl FnMut(CoreUpdate) + Send + 'static,
     ) -> io::Result<CoreClient> {
+        remove_stale_dirs();
         let socket_dir = private_dir()?;
         let socket = socket_dir.join("core.sock");
         let listener = UnixListener::bind(&socket)?;
         let (events, rx) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
 
         let accept_events = events.clone();
-        thread::spawn(move || accept(listener, accept_events));
+        let accept_generation = generation.clone();
+        thread::spawn(move || accept(listener, accept_generation, accept_events));
 
         let supervisor = Supervisor {
             command,
@@ -115,9 +122,9 @@ impl CoreClient {
             socket_dir: socket_dir.clone(),
             root,
             events: events.clone(),
-            machine: Machine::new(backoff),
-            generation: 0,
-            child_pid: None,
+            machine: Machine::new(backoff, Instant::now()),
+            generation,
+            child: None,
             conn: None,
             next_request: 1,
             on_update: Box::new(on_update),
@@ -167,11 +174,45 @@ fn private_dir() -> io::Result<PathBuf> {
     }
 }
 
+/// Removes `beamarium-<pid>-<n>` directories that this user's killed shells left behind.
+/// Directories of live pids and of other users stay.
+fn remove_stale_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    // SAFETY: geteuid(2) has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("beamarium-"))
+            .and_then(|rest| rest.split_once('-'))
+            .filter(|(_, n)| n.parse::<u64>().is_ok())
+            .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok())
+            .filter(|pid| *pid > 0)
+        else {
+            continue;
+        };
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        // SAFETY: signal 0 only checks whether the pid exists.
+        let dead = unsafe { libc::kill(pid, 0) } == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if meta.is_dir() && meta.uid() == uid && dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 enum Event {
     Exited {
         generation: u64,
     },
+    /// `generation` is the child generation that was current when the connection arrived.
     Hello {
+        generation: u64,
         conn: u64,
         os_pid: u32,
         stream: UnixStream,
@@ -187,15 +228,16 @@ enum Event {
     Shutdown,
 }
 
-fn accept(listener: UnixListener, events: Sender<Event>) {
+fn accept(listener: UnixListener, generation: Arc<AtomicU64>, events: Sender<Event>) {
     for (conn, stream) in (1..).zip(listener.incoming()) {
         let Ok(stream) = stream else { continue };
+        let generation = generation.load(Ordering::SeqCst);
         let events = events.clone();
-        thread::spawn(move || read_conn(conn, stream, events));
+        thread::spawn(move || read_conn(generation, conn, stream, events));
     }
 }
 
-fn read_conn(conn: u64, stream: UnixStream, events: Sender<Event>) {
+fn read_conn(generation: u64, conn: u64, stream: UnixStream, events: Sender<Event>) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
@@ -211,6 +253,7 @@ fn read_conn(conn: u64, stream: UnixStream, events: Sender<Event>) {
         };
         let event = match (msg, hello.take()) {
             (ToShell::Hello { os_pid }, Some(stream)) => Event::Hello {
+                generation,
                 conn,
                 os_pid,
                 stream,
@@ -230,7 +273,7 @@ fn read_conn(conn: u64, stream: UnixStream, events: Sender<Event>) {
 
 #[derive(Debug, Clone, Copy)]
 enum Phase {
-    Starting,
+    Starting { hello_by: Instant },
     Connected { os_pid: u32, since: Instant },
     Restarting { at: Instant },
     Stopped,
@@ -244,6 +287,14 @@ enum Input {
     Elapsed,
 }
 
+/// What the supervisor must do to the core process after a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    None,
+    Spawn,
+    Kill,
+}
+
 struct Machine {
     phase: Phase,
     failures: usize,
@@ -251,53 +302,69 @@ struct Machine {
 }
 
 impl Machine {
-    fn new(backoff: Backoff) -> Self {
+    fn new(backoff: Backoff, now: Instant) -> Self {
         Machine {
-            phase: Phase::Starting,
+            phase: Phase::Starting {
+                hello_by: now + backoff.hello_timeout,
+            },
             failures: 0,
             backoff,
         }
     }
 
-    /// Advances the lifecycle. Returns true when a new core process must be spawned.
-    fn step(&mut self, input: Input, now: Instant) -> bool {
+    fn step(&mut self, input: Input, now: Instant) -> Effect {
         match (self.phase, input) {
-            (Phase::Starting, Input::Hello { os_pid }) => {
+            (Phase::Starting { .. }, Input::Hello { os_pid }) => {
                 self.phase = Phase::Connected { os_pid, since: now };
-                false
+                Effect::None
             }
-            (Phase::Starting | Phase::Connected { .. }, Input::Exited) => {
-                if let Phase::Connected { since, .. } = self.phase
-                    && now.duration_since(since) >= self.backoff.stable_after
-                {
-                    self.failures = 0;
-                }
-                self.phase = match self.backoff.delays.get(self.failures) {
-                    Some(delay) => Phase::Restarting { at: now + *delay },
-                    None => Phase::Stopped,
-                };
-                self.failures += 1;
-                false
+            (Phase::Starting { .. } | Phase::Connected { .. }, Input::Exited) => {
+                self.fail(now);
+                Effect::None
+            }
+            (Phase::Starting { hello_by }, Input::Elapsed) if now >= hello_by => {
+                self.fail(now);
+                Effect::Kill
             }
             (Phase::Restarting { at }, Input::Elapsed) if now >= at => {
-                self.phase = Phase::Starting;
-                true
+                self.start(now);
+                Effect::Spawn
             }
             (Phase::Stopped, Input::RestartPressed) => {
                 self.failures = 0;
-                self.phase = Phase::Starting;
-                true
+                self.start(now);
+                Effect::Spawn
             }
-            _ => false,
+            _ => Effect::None,
         }
     }
 
+    fn start(&mut self, now: Instant) {
+        self.phase = Phase::Starting {
+            hello_by: now + self.backoff.hello_timeout,
+        };
+    }
+
+    fn fail(&mut self, now: Instant) {
+        if let Phase::Connected { since, .. } = self.phase
+            && now.duration_since(since) >= self.backoff.stable_after
+        {
+            self.failures = 0;
+        }
+        self.phase = match self.backoff.delays.get(self.failures) {
+            Some(delay) => Phase::Restarting { at: now + *delay },
+            None => Phase::Stopped,
+        };
+        self.failures += 1;
+    }
+
     fn awaits_hello(&self) -> bool {
-        matches!(self.phase, Phase::Starting)
+        matches!(self.phase, Phase::Starting { .. })
     }
 
     fn deadline(&self) -> Option<Instant> {
         match self.phase {
+            Phase::Starting { hello_by } => Some(hello_by),
             Phase::Restarting { at } => Some(at),
             _ => None,
         }
@@ -305,8 +372,8 @@ impl Machine {
 
     fn status(&self) -> CoreStatus {
         match self.phase {
-            Phase::Starting if self.failures > 0 => CoreStatus::Restarting,
-            Phase::Starting => CoreStatus::Starting,
+            Phase::Starting { .. } if self.failures > 0 => CoreStatus::Restarting,
+            Phase::Starting { .. } => CoreStatus::Starting,
             Phase::Connected { os_pid, .. } => CoreStatus::Connected { os_pid },
             Phase::Restarting { .. } => CoreStatus::Restarting,
             Phase::Stopped => CoreStatus::Stopped,
@@ -321,8 +388,10 @@ struct Supervisor {
     root: PathBuf,
     events: Sender<Event>,
     machine: Machine,
-    generation: u64,
-    child_pid: Option<u32>,
+    /// Bumped on every spawn. The accept thread reads it to tag new connections.
+    generation: Arc<AtomicU64>,
+    /// The current core, unreaped until `kill` or its `Exited` event, so its pid is never reused.
+    child: Option<Child>,
     conn: Option<(u64, UnixStream)>,
     next_request: u64,
     on_update: Box<dyn FnMut(CoreUpdate) + Send>,
@@ -350,8 +419,10 @@ impl Supervisor {
                 },
             };
             let before = self.machine.status();
-            if self.machine.step(input, Instant::now()) {
-                self.spawn();
+            match self.machine.step(input, Instant::now()) {
+                Effect::None => {}
+                Effect::Spawn => self.spawn(),
+                Effect::Kill => self.kill(),
             }
             let after = self.machine.status();
             if after != before {
@@ -364,16 +435,6 @@ impl Supervisor {
             }
         }
         self.kill();
-        if self.child_pid.is_some() {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while let Ok(event) =
-                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                if matches!(event, Event::Exited { generation } if generation == self.generation) {
-                    break;
-                }
-            }
-        }
         let _ = std::fs::remove_dir_all(&self.socket_dir);
     }
 
@@ -381,10 +442,11 @@ impl Supervisor {
     fn handle(&mut self, event: Event) -> Option<Input> {
         match event {
             Event::Hello {
+                generation,
                 conn,
                 os_pid,
                 stream,
-            } if self.machine.awaits_hello() => {
+            } if self.machine.awaits_hello() && generation == self.current_generation() => {
                 self.conn = Some((conn, stream));
                 Some(Input::Hello { os_pid })
             }
@@ -398,13 +460,14 @@ impl Supervisor {
             }
             Event::Message { .. } => None,
             Event::Closed { conn } if self.is_current(conn) => {
-                self.conn = None;
                 self.kill();
-                None
+                Some(Input::Exited)
             }
             Event::Closed { .. } => None,
-            Event::Exited { generation } if generation == self.generation => {
-                self.child_pid = None;
+            Event::Exited { generation } if generation == self.current_generation() => {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.wait();
+                }
                 self.conn = None;
                 Some(Input::Exited)
             }
@@ -414,13 +477,16 @@ impl Supervisor {
         }
     }
 
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     fn is_current(&self, conn: u64) -> bool {
         self.conn.as_ref().is_some_and(|(c, _)| *c == conn)
     }
 
     fn spawn(&mut self) {
-        self.generation += 1;
-        let generation = self.generation;
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let events = self.events.clone();
         let spawned = Command::new(&self.command.program)
             .args(&self.command.args)
@@ -430,10 +496,11 @@ impl Supervisor {
             .stdin(Stdio::null())
             .spawn();
         match spawned {
-            Ok(mut child) => {
-                self.child_pid = Some(child.id());
+            Ok(child) => {
+                let pid = child.id();
+                self.child = Some(child);
                 thread::spawn(move || {
-                    let _ = child.wait();
+                    wait_for_exit(pid);
                     let _ = events.send(Event::Exited { generation });
                 });
             }
@@ -444,11 +511,13 @@ impl Supervisor {
         }
     }
 
+    /// Kills and reaps the current core, if any, and drops its connection.
     fn kill(&mut self) {
-        if let Some(pid) = self.child_pid {
-            // SAFETY: kill(2) has no memory-safety preconditions. The pid is our unreaped child.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        self.conn = None;
     }
 
     fn open_workspace(&mut self) {
@@ -463,5 +532,63 @@ impl Supervisor {
         if let Err(e) = write_frame(stream, &request) {
             eprintln!("beamarium: cannot send open_workspace: {e}");
         }
+    }
+}
+
+/// Blocks until the child exits without reaping it. Only `Supervisor` reaps, through `Child`,
+/// so the pid stays reserved until the supervisor is done with it.
+fn wait_for_exit(pid: u32) {
+    // SAFETY: siginfo_t is plain data, valid when zeroed.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `info` is a valid out-pointer. WNOWAIT leaves the child unreaped.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hello_from_an_earlier_generation_is_ignored() {
+        let (events, _rx) = mpsc::channel();
+        let mut supervisor = Supervisor {
+            command: CoreCommand::dev(PathBuf::new()),
+            socket: PathBuf::new(),
+            socket_dir: PathBuf::new(),
+            root: PathBuf::new(),
+            events,
+            machine: Machine::new(Backoff::default(), Instant::now()),
+            generation: Arc::new(AtomicU64::new(2)),
+            child: None,
+            conn: None,
+            next_request: 1,
+            on_update: Box::new(|_| {}),
+        };
+        let hello = |generation| Event::Hello {
+            generation,
+            conn: generation,
+            os_pid: 7,
+            stream: UnixStream::pair().unwrap().0,
+        };
+
+        assert!(supervisor.handle(hello(1)).is_none());
+        assert!(!supervisor.is_current(1));
+        assert!(matches!(
+            supervisor.handle(hello(2)),
+            Some(Input::Hello { os_pid: 7 })
+        ));
+        assert!(supervisor.is_current(2));
     }
 }
