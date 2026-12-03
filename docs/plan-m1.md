@@ -87,35 +87,35 @@ Each live lane runs in its own git worktree on the operator's Mac, because Beama
 
 **Files.**
 
-- [ ] Create `shell/Cargo.toml` as a workspace with `crates/beamarium-app`, `crates/beamarium-protocol`, and `crates/beamarium-drive`, pinning `gpui-pre =0.3.15`, `gpui-pre-platform =0.3.15` with `font-kit`, and `gpui-component =0.12.0`. `docs/experiments.md` records that this set builds.
-- [ ] Create `shell/rust-toolchain.toml` pinning Rust 1.100.1. It builds the pinned crates on stable, so the shell has no `.cargo/config.toml`.
-- [ ] Create `shell/crates/beamarium-app/src/main.rs` with the empty five-region workspace window from design.md.
-- [ ] Create `shell/crates/beamarium-app/src/core_client.rs` and `shell/crates/beamarium-app/src/automation.rs`.
-- [ ] Create `shell/crates/beamarium-protocol/src/lib.rs` and `shell/crates/beamarium-protocol/tests/fixtures.rs`.
-- [ ] Create `core/mix.exs`, `core/lib/beamarium/application.ex`, `core/lib/beamarium/protocol_server.ex`, and `core/lib/beamarium/protocol.ex`.
-- [ ] Create `core/test/beamarium/protocol_fixtures_test.exs`.
-- [ ] Create `fixtures/toy_mix/`, `fixtures/toy_umbrella/`, and `fixtures/toy_rebar3/`, each with a supervised app and one GenServer.
-- [ ] Create `.github/workflows/ci.yml` running on `macos-latest`.
-- [ ] Create `LICENSE` after reading the `gpui` and `gpui-component` crate LICENSE files, and record both licenses in `docs/licenses.md`.
+- [x] Create `shell/Cargo.toml` as a workspace with `crates/beamarium-app`, `crates/beamarium-protocol`, and `crates/beamarium-drive`, pinning `gpui-pre =0.3.15`, `gpui-pre-platform =0.3.15` with `font-kit`, and `gpui-component =0.12.0`. `docs/experiments.md` records that this set builds.
+- [x] Create `shell/rust-toolchain.toml` pinning Rust 1.100.1. It builds the pinned crates on stable, so the shell has no `.cargo/config.toml`.
+- [x] Create `shell/crates/beamarium-app/src/main.rs` with the empty five-region workspace window from design.md.
+- [x] Create `shell/crates/beamarium-app/src/core_client.rs` and `shell/crates/beamarium-app/src/automation.rs`.
+- [x] Create `shell/crates/beamarium-protocol/src/lib.rs` and `shell/crates/beamarium-protocol/tests/fixtures.rs`.
+- [x] Create `core/mix.exs`, `core/lib/beamarium/application.ex`, `core/lib/beamarium/protocol_server.ex`, and `core/lib/beamarium/protocol.ex`.
+- [x] Create `core/test/beamarium/protocol_fixtures_test.exs`.
+- [x] Create `fixtures/toy_mix/`, `fixtures/toy_umbrella/`, and `fixtures/toy_rebar3/`, each with a supervised app and one GenServer.
+- [x] Create `.github/workflows/ci.yml` running on `macos-latest`.
+- [x] Create `LICENSE` after reading the `gpui` and `gpui-component` crate LICENSE files, and record both licenses in `docs/licenses.md`.
 
 **Build.**
 
-- [ ] `beamarium <folder>` opens a window, starts the core with `BEAMARIUM_SOCKET` in a private `0700` directory, and connects. The status bar shows the core state.
-- [ ] `CoreClient` restarts a dead core with 0.5 s, 2 s, and 8 s backoff, then shows `Core stopped` with a Restart button.
-- [ ] `Beamarium.ProtocolServer` exits the core when the shell's socket closes.
-- [ ] `beamarium-protocol` defines `hello` and `open_workspace`. Its fixture test writes one JSON example of every message to `protocol/fixtures/`, and `protocol_fixtures_test.exs` parses and re-encodes each one.
-- [ ] `beamarium --automation <socket>` accepts `dispatch <action>`, `query <path>`, and `window-id` from `beamarium-drive`. The flag exists only in debug builds.
+- [x] `beamarium <folder>` opens a window, starts the core with `BEAMARIUM_SOCKET` in a private `0700` directory, and connects. The status bar shows the core state.
+- [x] `CoreClient` restarts a dead core with 0.5 s, 2 s, and 8 s backoff, then shows `Core stopped` with a Restart button.
+- [x] `Beamarium.ProtocolServer` exits the core when the shell's socket closes.
+- [x] `beamarium-protocol` defines `hello` and `open_workspace`. Its fixture test writes one JSON example of every message to `protocol/fixtures/`, and `protocol_fixtures_test.exs` parses and re-encodes each one.
+- [x] `beamarium --automation <socket>` accepts `dispatch <action>`, `query <path>`, and `window-id` from `beamarium-drive`. The flag exists only in debug builds.
 
 **You see.**
 
-- [ ] `beamarium fixtures/toy_mix` opens a window titled `toy_mix` with empty tree, editor, runtime, and bottom regions, and the status bar reads `Core connected`.
+- [x] `beamarium fixtures/toy_mix` opens a window titled `toy_mix` with empty tree, editor, runtime, and bottom regions, and the status bar reads `Core connected`.
 
 **Verify, unit.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 
-- [ ] `shell/crates/beamarium-protocol/tests/fixtures.rs` round-trips every message. Run `cargo test -p beamarium-protocol`.
-- [ ] `core/test/beamarium/protocol_fixtures_test.exs` parses every fixture into a domain struct and re-encodes it byte for byte. Run `cd core && mix test test/beamarium/protocol_fixtures_test.exs`.
-- [ ] `shell/crates/beamarium-app/tests/core_client.rs` uses a fake core script that exits on cue and asserts the status sequence up to `Core stopped`. Run `cargo test -p beamarium-app core_client`.
-- [ ] CI runs both suites on macOS. Evidence is a green CI run on the PR.
+- [x] `shell/crates/beamarium-protocol/tests/fixtures.rs` round-trips every message. Run `cargo test -p beamarium-protocol`.
+- [x] `core/test/beamarium/protocol_fixtures_test.exs` parses every fixture into a domain struct and re-encodes it byte for byte. Run `cd core && mix test test/beamarium/protocol_fixtures_test.exs`.
+- [x] `shell/crates/beamarium-app/tests/core_client.rs` uses a fake core script that exits on cue and asserts the status sequence up to `Core stopped`. Run `cargo test -p beamarium-app core_client`.
+- [x] CI runs both suites on macOS. Evidence is a green CI run on the PR.
 
 **Verify, live.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked. Ten lanes on `claude-opus-5-5` at the PR head, per the boot recipe.
 
