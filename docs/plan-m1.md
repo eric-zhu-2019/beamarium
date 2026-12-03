@@ -119,16 +119,16 @@ Each live lane runs in its own git worktree on the operator's Mac, because Beama
 
 **Verify, live.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked. Ten lanes on `claude-opus-5-5` at the PR head, per the boot recipe.
 
-- [ ] Lane 1. Regression lane against trunk. Trunk has no app, so record that, then open `fixtures/toy_mix` at the head. Save `e1-open-toy-mix.png`. Pass when the window shows `toy_mix`, all five regions, and `Core connected`.
-- [ ] Lane 2. Open `fixtures/toy_umbrella`. Save `e1-open-umbrella.png`. Pass when the title shows `toy_umbrella`.
-- [ ] Lane 3. Open `fixtures/toy_rebar3`. Save `e1-open-rebar3.png`. Pass when the title shows `toy_rebar3`.
-- [ ] Lane 4. Kill the core OS process with `kill -9`. Save `e1-core-restart.png`. Pass when the status bar shows `Core restarting` and then `Core connected` within 3 s.
-- [ ] Lane 5. Kill the core four times within 20 s. Save `e1-core-stopped.png`. Pass when the status bar shows `Core stopped` and a Restart button, and clicking it reconnects.
-- [ ] Lane 6. Quit the shell with Cmd-Q. Save `e1-no-orphan.png` of `pgrep -fl beamarium_core`. Pass when no core process remains.
-- [ ] Lane 7. Check the socket directory with `stat`. Save `e1-socket-perms.png`. Pass when the directory mode is `0700` and owned by the user.
-- [ ] Lane 8. Open two windows on two fixtures. Save `e1-two-windows.png`. Pass when each window shows its own title and `Core connected`.
-- [ ] Lane 9. Resize the window to 900 by 600. Save `e1-narrow.png`. Pass when no region overlaps another.
-- [ ] Lane 10. Open a folder with no project file. Save `e1-no-project.png`. Pass when the window says no Mix or rebar3 project was found.
+- [x] Lane 1. Regression lane against trunk. Trunk has no app, so record that, then open `fixtures/toy_mix` at the head. Save `e1-open-toy-mix.png`. Pass when the window shows `toy_mix`, all five regions, and `Core connected`.
+- [x] Lane 2. Open `fixtures/toy_umbrella`. Save `e1-open-umbrella.png`. Pass when the title shows `toy_umbrella`.
+- [x] Lane 3. Open `fixtures/toy_rebar3`. Save `e1-open-rebar3.png`. Pass when the title shows `toy_rebar3`.
+- [x] Lane 4. Kill the core OS process with `kill -9`. Save `e1-core-restart.png`. Pass when the status bar shows `Core restarting` and then `Core connected` within 3 s.
+- [x] Lane 5. Kill the core four times within 20 s. Save `e1-core-stopped.png`. Pass when the status bar shows `Core stopped` and a Restart button, and clicking it reconnects.
+- [x] Lane 6. Quit the shell with Cmd-Q. Save `e1-no-orphan.png` of `pgrep -fl beamarium_core`. Pass when no core process remains.
+- [x] Lane 7. Check the socket directory with `stat`. Save `e1-socket-perms.png`. Pass when the directory mode is `0700` and owned by the user.
+- [x] Lane 8. Open two windows on two fixtures. Save `e1-two-windows.png`. Pass when each window shows its own title and `Core connected`.
+- [x] Lane 9. Resize the window to 900 by 600. Save `e1-narrow.png`. Pass when no region overlaps another.
+- [x] Lane 10. Open a folder with no project file. Save `e1-no-project.png`. Pass when the window says no Mix or rebar3 project was found.
 
 **Verify, perf.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 
