@@ -12,11 +12,29 @@ defmodule Beamarium.Workspace do
 
     case File.read(mix_exs) do
       {:ok, source} ->
-        kind = if source =~ ~r/^\s*apps_path:/m, do: :umbrella, else: :mix
+        kind = if umbrella?(source), do: :umbrella, else: :mix
         [%Project{kind: kind, path: root}]
 
       {:error, _} ->
         []
+    end
+  end
+
+  # Parses mix.exs without evaluating it. Comments and strings are not keyword pairs, so only a
+  # real `apps_path:` key counts.
+  defp umbrella?(source) do
+    case Code.string_to_quoted(source) do
+      {:ok, ast} ->
+        {_, found} =
+          Macro.prewalk(ast, false, fn
+            {:apps_path, _} = node, _ -> {node, true}
+            node, found -> {node, found}
+          end)
+
+        found
+
+      {:error, _} ->
+        false
     end
   end
 

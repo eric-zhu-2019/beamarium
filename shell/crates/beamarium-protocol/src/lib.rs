@@ -26,6 +26,9 @@ pub enum ToShell {
         root: PathBuf,
         projects: Vec<Project>,
     },
+    /// A message type this shell does not know, from a newer core. The shell skips it.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

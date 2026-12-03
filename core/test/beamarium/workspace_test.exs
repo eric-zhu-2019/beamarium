@@ -29,4 +29,31 @@ defmodule Beamarium.WorkspaceTest do
 
     assert Workspace.detect(root) == [%Project{kind: :mix, path: root}]
   end
+
+  @tag :tmp_dir
+  test "a one-line project list with apps_path is an umbrella", %{tmp_dir: root} do
+    File.write!(Path.join(root, "mix.exs"), """
+    defmodule Toy.MixProject do
+      use Mix.Project
+      def project, do: [apps_path: "apps", version: "0.1.0"]
+    end
+    """)
+
+    assert Workspace.detect(root) == [%Project{kind: :umbrella, path: root}]
+  end
+
+  @tag :tmp_dir
+  test "apps_path inside a string does not make an umbrella", %{tmp_dir: root} do
+    File.write!(Path.join(root, "mix.exs"), ~S'''
+    defmodule Toy.MixProject do
+      use Mix.Project
+      @moduledoc """
+      apps_path: is how umbrellas are declared.
+      """
+      def project, do: [app: :toy, version: "0.1.0"]
+    end
+    ''')
+
+    assert Workspace.detect(root) == [%Project{kind: :mix, path: root}]
+  end
 end

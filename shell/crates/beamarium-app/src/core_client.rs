@@ -230,7 +230,11 @@ enum Event {
 
 fn accept(listener: UnixListener, generation: Arc<AtomicU64>, events: Sender<Event>) {
     for (conn, stream) in (1..).zip(listener.incoming()) {
-        let Ok(stream) = stream else { continue };
+        let Ok(stream) = stream else {
+            // A persistent failure such as running out of file descriptors would otherwise spin.
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         let generation = generation.load(Ordering::SeqCst);
         let events = events.clone();
         thread::spawn(move || read_conn(generation, conn, stream, events));
@@ -251,6 +255,10 @@ fn read_conn(generation: u64, conn: u64, stream: UnixStream, events: Sender<Even
                 break;
             }
         };
+        if msg == ToShell::Unknown {
+            eprintln!("beamarium: skipped a message type this shell does not know");
+            continue;
+        }
         let event = match (msg, hello.take()) {
             (ToShell::Hello { os_pid }, Some(stream)) => Event::Hello {
                 generation,

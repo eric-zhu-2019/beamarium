@@ -20,8 +20,14 @@ defmodule Beamarium.ProtocolServer do
   @impl true
   def handle_info({:tcp, socket, frame}, socket) do
     case Protocol.decode(frame) do
-      {:ok, request} -> _ = :gen_tcp.send(socket, Protocol.encode(handle(request)))
-      {:error, reason} -> Logger.warning("dropped frame: #{inspect(reason)}")
+      {:ok, %OpenWorkspace{} = request} ->
+        _ = :gen_tcp.send(socket, Protocol.encode(handle(request)))
+
+      {:ok, other} ->
+        Logger.warning("dropped message the shell should not send: #{inspect(other)}")
+
+      {:error, reason} ->
+        Logger.warning("dropped frame: #{inspect(reason)}")
     end
 
     {:noreply, socket}

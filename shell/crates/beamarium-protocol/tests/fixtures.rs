@@ -19,6 +19,7 @@ fn to_shell_name(m: &ToShell) -> &'static str {
     match m {
         ToShell::Hello { .. } => "hello",
         ToShell::Workspace { .. } => "workspace",
+        ToShell::Unknown => unreachable!("Unknown is never encoded"),
     }
 }
 
@@ -130,4 +131,12 @@ fn a_stream_cut_inside_a_frame_header_is_an_error() {
             "{cut} header bytes"
         );
     }
+}
+
+#[test]
+fn an_unknown_message_type_decodes_but_a_malformed_known_one_does_not() {
+    let unknown = decode::<ToShell>(br#"{"type":"from_a_newer_core","x":1}"#).unwrap();
+    assert_eq!(unknown, ToShell::Unknown);
+    assert!(decode::<ToShell>(br#"{"type":"hello"}"#).is_err());
+    assert!(decode::<ToShell>(br#"{"os_pid":1}"#).is_err());
 }
