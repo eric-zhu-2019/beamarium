@@ -1,0 +1,37 @@
+defmodule Beamarium.ProtocolServer do
+  @moduledoc """
+  Owns the shell's socket. The core lives exactly as long as this connection.
+  """
+  use GenServer
+  require Logger
+
+  alias Beamarium.{Protocol, Workspace}
+  alias Beamarium.Protocol.{Hello, OpenWorkspace}
+
+  def start_link(path), do: GenServer.start_link(__MODULE__, path, name: __MODULE__)
+
+  @impl true
+  def init(path) do
+    {:ok, socket} = :gen_tcp.connect({:local, path}, 0, [:binary, packet: 4, active: true])
+    :ok = :gen_tcp.send(socket, Protocol.encode(%Hello{os_pid: String.to_integer(System.pid())}))
+    {:ok, socket}
+  end
+
+  @impl true
+  def handle_info({:tcp, socket, frame}, socket) do
+    case Protocol.decode(frame) do
+      {:ok, request} -> _ = :gen_tcp.send(socket, Protocol.encode(handle(request)))
+      {:error, reason} -> Logger.warning("dropped frame: #{inspect(reason)}")
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:tcp_closed, socket}, socket) do
+    System.stop(0)
+    {:noreply, socket}
+  end
+
+  defp handle(%OpenWorkspace{id: id, root: root}),
+    do: %Protocol.Workspace{id: id, root: root, projects: Workspace.detect(root)}
+end

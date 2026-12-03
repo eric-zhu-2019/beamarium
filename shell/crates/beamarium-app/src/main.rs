@@ -1,0 +1,351 @@
+#[cfg(debug_assertions)]
+mod automation;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use beamarium_app::core_client::{Backoff, CoreClient, CoreCommand, CoreStatus, CoreUpdate};
+use beamarium_app::log_milestone;
+use beamarium_protocol::Project;
+use futures::StreamExt as _;
+use gpui::{
+    App, AppContext as _, Bounds, Context, Div, IntoElement, ParentElement as _, Pixels, Render,
+    SharedString, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    canvas, div, px, size,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::theme::{Theme, ThemeMode, ThemeRegistry};
+use gpui_component::{ActiveTheme as _, Root, Sizable as _};
+
+actions!(beamarium, [Quit, RestartCore]);
+
+const USAGE: &str = "usage: beamarium [--core-dev <core-dir>] <folder>";
+
+struct Args {
+    folder: PathBuf,
+    core_dev: Option<PathBuf>,
+    #[cfg(debug_assertions)]
+    automation: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut folder = None;
+    let mut core_dev = None;
+    #[cfg(debug_assertions)]
+    let mut automation = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().map(PathBuf::from).ok_or(USAGE.to_string());
+        match arg.to_str() {
+            Some("--core-dev") => core_dev = Some(value()?),
+            #[cfg(debug_assertions)]
+            Some("--automation") => automation = Some(value()?),
+            Some(flag) if flag.starts_with("--") => {
+                return Err(format!("unknown flag {flag}\n{USAGE}"));
+            }
+            _ if folder.is_none() => folder = Some(PathBuf::from(arg)),
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let folder = folder.ok_or(USAGE.to_string())?;
+    let folder = folder
+        .canonicalize()
+        .map_err(|e| format!("cannot open {}: {e}", folder.display()))?;
+    Ok(Args {
+        folder,
+        core_dev,
+        #[cfg(debug_assertions)]
+        automation,
+    })
+}
+
+pub struct Workspace {
+    pub status: CoreStatus,
+    /// `None` until the core has answered `open_workspace`.
+    pub projects: Option<Vec<Project>>,
+    pub core: Arc<CoreClient>,
+    /// Painted bounds of each region by name, for automation queries.
+    pub regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
+    first_frame_logged: bool,
+}
+
+impl Workspace {
+    pub fn notice(&self) -> Option<&'static str> {
+        match &self.projects {
+            Some(projects) if projects.is_empty() => Some("No Mix or rebar3 project found"),
+            _ => None,
+        }
+    }
+
+    fn apply(&mut self, update: CoreUpdate) {
+        match update {
+            CoreUpdate::Status(status) => {
+                if matches!(status, CoreStatus::Connected { .. }) {
+                    log_milestone("core_connected");
+                }
+                self.status = status;
+            }
+            CoreUpdate::Workspace(projects) => self.projects = Some(projects),
+        }
+    }
+
+    /// A region that records its painted bounds under `name`.
+    fn region(&self, name: &'static str) -> Div {
+        let regions = self.regions.clone();
+        div().relative().overflow_hidden().child(
+            canvas(
+                move |bounds, _, _| {
+                    regions.borrow_mut().insert(name, bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.regions.borrow_mut().clear();
+        let theme = cx.theme();
+        let heading = |text: &'static str| {
+            div()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let entity = cx.entity();
+
+        let tree = self
+            .region("tree")
+            .w(px(220.))
+            .flex_shrink_0()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(heading("Files"))
+            .children(
+                self.notice()
+                    .map(|notice| div().px_2().text_sm().child(notice)),
+            );
+        let editor = self.region("editor").flex_1().min_w_0();
+        let runtime = self
+            .region("runtime")
+            .w(px(260.))
+            .flex_shrink_0()
+            .bg(theme.sidebar)
+            .border_l_1()
+            .border_color(theme.border)
+            .child(heading("Runtime"));
+        let bottom = self
+            .region("bottom")
+            .h(px(160.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .children(["Console", "Problems", "Tests", "Trace"].map(&heading)),
+            );
+        let restart = (self.status == CoreStatus::Stopped).then(|| {
+            self.region("restart_button").child(
+                Button::new("restart-core")
+                    .label("Restart")
+                    .xsmall()
+                    .primary()
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(RestartCore), cx)),
+            )
+        });
+        let status = self
+            .region("status")
+            .h(px(26.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(theme.status_bar)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .child(self.status.label())
+            .children(restart);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(tree)
+                    .child(editor)
+                    .child(runtime),
+            )
+            .child(bottom)
+            .child(status)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, cx| {
+                        entity.update(cx, |ws, _| {
+                            if !ws.first_frame_logged {
+                                ws.first_frame_logged = true;
+                                log_milestone("first_frame");
+                            }
+                        })
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+    }
+}
+
+fn main() {
+    log_milestone("launched");
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let title: SharedString = args
+        .folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| args.folder.display().to_string())
+        .into();
+    let core_dir = args
+        .core_dev
+        .clone()
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../../core").into());
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        name_fonts_before_init(cx);
+        gpui_component::init(cx);
+        adopt_default_themes(cx);
+        cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+
+        let (tx, mut updates) = futures::channel::mpsc::unbounded();
+        let core = CoreClient::start(
+            CoreCommand::dev(core_dir),
+            args.folder.clone(),
+            Backoff::default(),
+            move |update| {
+                let _ = tx.unbounded_send(update);
+            },
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("beamarium: cannot open the core socket: {e}");
+            std::process::exit(1);
+        });
+        let core = Arc::new(core);
+        eprintln!("beamarium: socket_dir {}", core.socket_dir().display());
+
+        let restart_core = core.clone();
+        cx.on_action(move |_: &RestartCore, _| restart_core.restart());
+        let quit_core = core.clone();
+        cx.on_app_quit(move |_| {
+            quit_core.shutdown();
+            async {}
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+
+        let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+        let mut workspace = None;
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(720.), px(480.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let ws = cx.new(|_| Workspace {
+                        status: CoreStatus::Starting,
+                        projects: None,
+                        core,
+                        regions: Default::default(),
+                        first_frame_logged: false,
+                    });
+                    workspace = Some(ws.clone());
+                    cx.new(|cx| Root::new(ws, window, cx))
+                },
+            )
+            .expect("open the workspace window");
+        let workspace = workspace.expect("the window builder ran");
+        cx.activate(true);
+
+        let ws = workspace.clone();
+        cx.spawn(async move |cx| {
+            while let Some(update) = updates.next().await {
+                let applied = window.update(cx, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.apply(update);
+                        cx.notify();
+                    });
+                    window.refresh();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        #[cfg(debug_assertions)]
+        if let Some(path) = args.automation
+            && let Err(e) = automation::serve(path, window.into(), workspace, cx)
+        {
+            eprintln!("beamarium: automation socket: {e}");
+            cx.quit();
+        }
+    });
+}
+
+// gpui-component lists every installed font (about 290 ms on macOS) to check
+// that its default families exist, unless the theme already names other ones.
+// `.AppleSystemUIFont` and `menlo` load the same faces as the defaults
+// `.SystemUIFont` and `Menlo`, and both always exist on macOS.
+#[cfg(target_os = "macos")]
+fn name_fonts_before_init(cx: &mut App) {
+    let mut theme = Theme::default();
+    theme.font_family = ".AppleSystemUIFont".into();
+    theme.mono_font_family = "menlo".into();
+    cx.set_global(theme);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn name_fonts_before_init(_cx: &mut App) {}
+
+fn adopt_default_themes(cx: &mut App) {
+    let registry = ThemeRegistry::global(cx);
+    let light = registry.default_light_theme().clone();
+    let dark = registry.default_dark_theme().clone();
+    let theme = Theme::global_mut(cx);
+    theme.light_theme = light;
+    theme.dark_theme = dark;
+    Theme::change(ThemeMode::Light, None, cx);
+}

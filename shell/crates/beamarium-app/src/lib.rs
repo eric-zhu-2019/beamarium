@@ -1,0 +1,13 @@
+pub mod core_client;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// One line on stderr per lifecycle milestone, stamped with wall-clock time so a launcher
+/// can measure from the moment it spawned the shell.
+pub fn log_milestone(name: &str) {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    eprintln!("beamarium: {name} unix_ms={ms}");
+}
