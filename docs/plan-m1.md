@@ -132,10 +132,10 @@ Each live lane runs in its own git worktree on the operator's Mac, because Beama
 
 **Verify, perf.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 
-- [ ] Metric. Time from launching `beamarium` to the first frame, and to `Core connected`. Trunk lacks the app, so these are absolute budgets for the work the diff adds.
-- [ ] Probe. `shell/crates/beamarium-drive/src/bin/perf_boot.rs` launches a release build 10 times and reads the timestamps the shell logs.
-- [ ] Baseline. Record that trunk has no app, then record the head median and maximum.
-- [ ] Rule. Fail when the median to first frame exceeds 400 ms or the median to `Core connected` exceeds 1.5 s.
+- [x] Metric. Time from launching `beamarium` to the first frame, and to `Core connected`. Trunk lacks the app, so these are absolute budgets for the work the diff adds.
+- [x] Probe. `shell/crates/beamarium-drive/src/bin/perf_boot.rs` launches a release build 10 times and reads the timestamps the shell logs.
+- [x] Baseline. Record that trunk has no app, then record the head median and maximum.
+- [x] Rule. Fail when the median to first frame exceeds 400 ms or the median to `Core connected` exceeds 1.5 s.
 
 **Review gate.** None. E1 is not review-gated.
 
