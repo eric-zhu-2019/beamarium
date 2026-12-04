@@ -189,7 +189,7 @@ Each live lane runs in its own git worktree on the operator's Mac, because Beama
 - [ ] Lane 7. Run `beamarium-drive servers report-failed expert 0.2.5`, then Check now. Save `e2a-rollback.png`. Pass when the item reads `Expert 0.2.5 failed, back on 0.2.4`, `bad` lists 0.2.5, and no new download starts.
 - [ ] Lane 8. Set the Expert source to `pinned:0.2.4`, have `fake_releases` publish 0.2.7, and click Check now. Save `e2a-pinned.png`. Pass when the version stays 0.2.4 and `fake_releases` logs no asset request.
 - [ ] Lane 9. Stop `fake_releases` with an empty servers directory and open `fixtures/toy_mix`. Save `e2a-offline.png`. Pass when the item reads `Expert unavailable, offline` with Retry, and the file tree and editor work.
-- [ ] Lane 10. Launch two Beamarium processes at once on an empty servers directory. Save `e2a-two-processes.png`. Pass when `fake_releases` logs exactly one asset request and both windows read `Expert 0.2.4 installed`.
+- [ ] Lane 10. Launch two Beamarium processes at once on two Mix workspaces, `fixtures/toy_mix` and `fixtures/toy_umbrella`, on an empty servers directory. Save `e2a-two-processes.png`. Pass when `fake_releases` logs exactly one asset request and both windows read `Expert 0.2.4 installed`.
 
 **Verify, perf.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 
@@ -245,7 +245,7 @@ Each live lane runs in its own git worktree on the operator's Mac, because Beama
 - [ ] Lane 7. Pin a different installed Elixir version in a fixture's `mise.toml`. Save `e2-toolchain.png`. Pass when the Expert process environment shows that version's path.
 - [ ] Lane 8. Set the Expert source to `path:/nonexistent/expert` and open `fixtures/toy_mix`. Save `e2-expert-missing.png`. Pass when the item says `Expert not found at /nonexistent/expert` and the rest of the window works.
 - [ ] Lane 9. Kill the core while Expert runs. Save `e2-core-restart-lsp.png`. Pass when Expert stays `Ready` through the core restart.
-- [ ] Lane 10. Open two windows on the same workspace. Save `e2-two-windows.png`. Pass when both show the same state and only one Expert process exists.
+- [ ] Lane 10. Launch Beamarium twice on the same workspace. Save `e2-two-windows.png`. Pass when a second launch on the same workspace brings the first window forward and exits, and one Expert process runs.
 
 **Verify, perf.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 

@@ -1,5 +1,9 @@
 //! A language server for tests. It appends every message it receives to `$FAKE_LSP_LOG`, one
-//! JSON object per line. With `FAKE_LSP_MODE=fail-init` it refuses `initialize`.
+//! JSON object per line. `FAKE_LSP_MODE` changes how it answers:
+//!
+//! - `fail-init` refuses `initialize`.
+//! - `hang-init` never answers `initialize`.
+//! - `deaf` answers `initialize`, then stops reading its input for 30 s and exits.
 
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
@@ -9,7 +13,7 @@ use serde_json::json;
 
 fn main() {
     let log_path = std::env::var("FAKE_LSP_LOG").expect("FAKE_LSP_LOG is set");
-    let fail_init = std::env::var("FAKE_LSP_MODE").as_deref() == Ok("fail-init");
+    let mode = std::env::var("FAKE_LSP_MODE").unwrap_or_default();
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -38,7 +42,8 @@ fn main() {
             )
             .unwrap();
             let result = match method.as_str() {
-                "initialize" if fail_init => Err(ResponseError {
+                "initialize" if mode == "hang-init" => continue,
+                "initialize" if mode == "fail-init" => Err(ResponseError {
                     code: -32603,
                     message: "fake refuses".into(),
                 }),
@@ -53,6 +58,10 @@ fn main() {
                     .write_all(&beamarium_lsp::wire::encode(&reply))
                     .unwrap();
                 stdout.flush().unwrap();
+            }
+            if method == "initialize" && mode == "deaf" {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                return;
             }
         }
     }

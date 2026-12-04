@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use beamarium_app::servers::{Servers, Status};
+use beamarium_app::servers::{Button, ServerHost, Servers, Status};
+use beamarium_lsp::{Binary, Host as _, Status as LspStatus};
 use beamarium_servers::github::{Platform, Releases};
 use beamarium_servers::http::{Fetched, Http, HttpError};
 use beamarium_servers::settings::SourceSetting;
@@ -173,7 +174,7 @@ fn a_launch_asks_github_once_per_server() {
         "the start-up check and the workspace's need share one request"
     );
 
-    servers.press(ServerKind::Expert, beamarium_app::servers::Button::CheckNow);
+    servers.press(ServerKind::Expert, Button::CheckNow);
     let deadline = Instant::now() + Duration::from_secs(10);
     while f.http.gets() - before < 2 {
         assert!(Instant::now() < deadline, "Check now asks again");
@@ -196,7 +197,7 @@ fn report_failed_returns_at_once_and_the_worker_rolls_back() {
 
     let lock = beamarium_servers::install::lock(&f.dir.join("servers")).unwrap();
     let started = Instant::now();
-    servers.report_failed(ServerKind::Expert, Some(v("0.2.5")));
+    servers.report_failed(ServerKind::Expert, v("0.2.5"));
     assert!(
         started.elapsed() < Duration::from_millis(50),
         "the caller never waits on the install lock"
@@ -266,4 +267,106 @@ fn an_install_on_disk_is_used_without_the_first_download_prompt() {
         Some(&SourceSetting::Managed),
         "the install counts as the Download answer"
     );
+}
+
+fn host(servers: &Arc<Servers>) -> ServerHost {
+    ServerHost {
+        kind: ServerKind::Expert,
+        servers: servers.clone(),
+        changed: Box::new(|| {}),
+    }
+}
+
+fn stopped() -> LspStatus {
+    LspStatus::Failed {
+        reason: "exited 6 times in 180 s".into(),
+        log_tail: vec![],
+    }
+}
+
+#[test]
+fn a_failed_own_binary_stays_and_the_item_follows_the_client() {
+    let f = Fixture::new("own");
+    let exe = f.dir.join("my-expert");
+    std::fs::write(&exe, "").unwrap();
+    std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut settings = Settings::load(f.dir.join("settings.json"));
+    settings.set_source(ServerKind::Expert, SourceSetting::Path(Some(exe.clone())));
+    settings.save().unwrap();
+    let servers = f.servers();
+    servers.need(ServerKind::Expert, None);
+    let own = Status::Own { exe: exe.clone() };
+    wait_for(&servers, "own item", |s| *s == own);
+
+    host(&servers).report_failed(&Binary {
+        exe: exe.clone(),
+        version: None,
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let item = servers.items()[0].clone();
+    assert_eq!(item.status, own);
+    assert_eq!(
+        item.shown(Some(&stopped())),
+        (
+            "Expert stopped".to_string(),
+            &[Button::ViewLog, Button::Restart][..]
+        )
+    );
+    assert_eq!(item.shown(Some(&LspStatus::Ready)).0, "Expert ready");
+}
+
+#[test]
+fn a_failed_pinned_version_stays_and_the_item_follows_the_client() {
+    let f = Fixture::new("pinned");
+    f.install("0.2.4");
+    let mut settings = Settings::load(f.dir.join("settings.json"));
+    settings.set_source(ServerKind::Expert, SourceSetting::Pinned(v("0.2.4")));
+    settings.save().unwrap();
+    let servers = f.servers();
+    servers.need(ServerKind::Expert, None);
+    let installed = Status::Installed {
+        version: v("0.2.4"),
+    };
+    wait_for(&servers, "installed item", |s| *s == installed);
+
+    host(&servers).report_failed(&Binary {
+        exe: "expert".into(),
+        version: Some(v("0.2.4")),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let item = servers.items()[0].clone();
+    assert_eq!(item.status, installed);
+    assert_eq!(item.shown(Some(&stopped())).0, "Expert stopped");
+    assert_eq!(item.shown(Some(&LspStatus::Ready)).0, "Expert ready");
+}
+
+#[test]
+fn a_failed_managed_version_rolls_back_and_the_stopped_server_restarts_on_the_older_one() {
+    let f = Fixture::new("managed");
+    f.install("0.2.4");
+    f.install("0.2.5");
+    let servers = f.servers();
+    servers.need(ServerKind::Expert, None);
+    wait_for(&servers, "installed item", |s| {
+        *s == Status::Installed {
+            version: v("0.2.5"),
+        }
+    });
+    let bad = Binary {
+        exe: "expert".into(),
+        version: Some(v("0.2.5")),
+    };
+    host(&servers).report_failed(&bad);
+    wait_for(&servers, "rollback", |s| {
+        matches!(s, Status::RolledBack { .. })
+    });
+    let item = servers.items()[0].clone();
+    assert_eq!(
+        item.shown(Some(&stopped())),
+        (
+            "Expert stopped".to_string(),
+            &[Button::ViewLog, Button::Restart][..]
+        )
+    );
+    assert!(item.replaces(&bad), "the workspace restarts it on 0.2.4");
 }

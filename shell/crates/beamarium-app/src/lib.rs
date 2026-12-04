@@ -1,5 +1,6 @@
 pub mod core_client;
 pub mod servers;
+pub mod workspace_lock;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

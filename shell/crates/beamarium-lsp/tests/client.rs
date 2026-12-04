@@ -284,3 +284,119 @@ fn dropping_the_client_stops_the_server() {
         "{methods:?}"
     );
 }
+
+#[test]
+fn a_binary_that_cannot_start_fails_and_reports() {
+    let exe = std::env::temp_dir().join(format!("bm-lsp-{}-noexec-binary", std::process::id()));
+    std::fs::write(&exe, "not a program").unwrap();
+    let f = start("noexec", "ok", 5, Some(exe.clone()));
+    let statuses = f.wait("Failed", |s| {
+        matches!(s.last(), Some(Status::Failed { .. }))
+    });
+    let _ = std::fs::remove_file(&exe);
+    let Some(Status::Failed { reason, .. }) = statuses.last() else {
+        unreachable!()
+    };
+    assert!(reason.starts_with("cannot start"), "{reason}");
+    assert_eq!(
+        f.probe.reported.lock().unwrap().clone(),
+        [Binary {
+            exe,
+            version: Some(Version::parse("0.2.4").unwrap()),
+        }],
+        "a version that cannot start rolls back"
+    );
+}
+
+#[test]
+fn kills_during_initialize_are_crashes_not_failed_initialize_calls() {
+    let f = start("killinit", "hang-init", 5, None);
+    for n in 1..=2 {
+        f.wait(&format!("Initializing number {n}"), |s| {
+            s.iter().filter(|s| **s == Status::Initializing).count() >= n
+        });
+        f.kill();
+        f.wait(&format!("Restarting({n})"), |s| {
+            s.contains(&Status::Restarting(n as u32))
+        });
+    }
+    let statuses = f.probe.statuses.lock().unwrap().clone();
+    assert!(
+        !statuses.iter().any(|s| matches!(s, Status::Failed { .. })),
+        "{statuses:?}"
+    );
+    assert!(f.probe.reported.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_initialize_clears_the_pid_while_restarting() {
+    let f = start("initpid", "fail-init", 2_000, None);
+    f.wait("Restarting(1)", |s| s.contains(&Status::Restarting(1)));
+    assert_eq!(f.client.pid(), None);
+}
+
+#[test]
+fn opening_an_open_document_again_changes_it() {
+    let f = start("reopen", "ok", 5, None);
+    f.client.open(uri(), "elixir", "v1".into());
+    f.readies(1);
+    f.client.open(uri(), "elixir", "v2".into());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let changed = loop {
+        let received = f.received();
+        if let Some(change) = received
+            .iter()
+            .find(|m| m["method"] == "textDocument/didChange")
+        {
+            break (received.clone(), change.clone());
+        }
+        assert!(Instant::now() < deadline, "no didChange");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let (received, change) = changed;
+    let opens = received
+        .iter()
+        .filter(|m| m["method"] == "textDocument/didOpen")
+        .count();
+    assert_eq!(opens, 1, "one didOpen per server");
+    assert_eq!(change["params"]["contentChanges"][0]["text"], "v2");
+    assert_eq!(change["params"]["textDocument"]["version"], 2);
+}
+
+fn big(n: usize) -> String {
+    "x".repeat(n)
+}
+
+#[test]
+fn a_server_that_stops_reading_cannot_hang_stop() {
+    let f = start("deaf", "deaf", 5, None);
+    f.client.open(uri(), "elixir", "v1".into());
+    f.readies(1);
+    let pid = f.client.pid().unwrap() as i32;
+    for _ in 0..5 {
+        f.client.change(uri(), big(200 * 1024));
+    }
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let client = f.client;
+    std::thread::spawn(move || {
+        drop(client);
+        let _ = done_tx.send(());
+    });
+    done.recv_timeout(Duration::from_secs(5))
+        .expect("dropping the client finishes within 5 s");
+    // SAFETY: signal 0 only checks whether the pid exists.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the server is gone");
+}
+
+#[test]
+fn a_server_that_stops_reading_restarts_past_the_queue_bound() {
+    let f = start("deafmax", "deaf", 5, None);
+    f.client.open(uri(), "elixir", "v1".into());
+    f.readies(1);
+    let chunk = 1024 * 1024;
+    for _ in 0..=beamarium_lsp::client::MAX_QUEUED / chunk {
+        f.client.change(uri(), big(chunk));
+    }
+    f.wait("Restarting(1)", |s| s.contains(&Status::Restarting(1)));
+    f.readies(2);
+}

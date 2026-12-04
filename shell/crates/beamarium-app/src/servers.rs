@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use beamarium_lsp::Status as LspStatus;
+use beamarium_lsp::{Binary, Host, Status as LspStatus};
 use beamarium_servers::settings::SourceSetting;
 use beamarium_servers::{
     Channel, CheckError, Checked, Choice, Reported, Resolved, ServerId, ServerKind, Settings,
@@ -71,10 +71,6 @@ pub enum Status {
     NoOtp,
     Unavailable(Unavailable),
     Own {
-        exe: PathBuf,
-    },
-    /// The user's own binary reached `Failed`. It is theirs, so it stays.
-    OwnFailed {
         exe: PathBuf,
     },
     NeedsBinary,
@@ -216,7 +212,6 @@ impl Item {
                 Unavailable::NotInstalled => format!("{name} not installed"),
             },
             Status::Own { exe } => format!("{name} from {}", exe.display()),
-            Status::OwnFailed { exe } => format!("{name} from {} failed", exe.display()),
             Status::NeedsBinary => format!("{name} binary not chosen"),
             Status::Failed => format!("{name} install failed"),
         }
@@ -226,11 +221,9 @@ impl Item {
         match &self.status {
             Status::UpdateReady { .. } => &[Button::RestartToUpdate],
             Status::Offline | Status::Stalled { .. } | Status::Failed => &[Button::Retry],
-            Status::NoOtp
-            | Status::NeedsBinary
-            | Status::Bad { .. }
-            | Status::OwnFailed { .. }
-            | Status::Unavailable(_) => &[Button::ChooseBinary],
+            Status::NoOtp | Status::NeedsBinary | Status::Bad { .. } | Status::Unavailable(_) => {
+                &[Button::ChooseBinary]
+            }
             _ => &[],
         }
     }
@@ -244,6 +237,20 @@ impl Item {
                 | Status::RolledBack { .. }
                 | Status::Own { .. }
         )
+    }
+
+    /// Whether the item names a binary other than `binary`, such as after a rollback or a
+    /// newly chosen path, so a stopped server should start again. Reads no files.
+    pub fn replaces(&self, binary: &Binary) -> bool {
+        match &self.status {
+            Status::Installed { version }
+            | Status::UpdateReady { version }
+            | Status::RolledBack {
+                current: version, ..
+            } => binary.version.as_ref() != Some(version),
+            Status::Own { exe } => binary.version.is_some() || binary.exe != *exe,
+            _ => false,
+        }
     }
 
     /// The text and buttons with the running server's status folded in. An install's news,
@@ -280,6 +287,35 @@ impl Item {
     }
 }
 
+/// Connects one `LspClient` to the server store and the UI.
+pub struct ServerHost {
+    pub kind: ServerKind,
+    pub servers: Arc<Servers>,
+    /// Wakes the UI after the client's status changes.
+    pub changed: Box<dyn Fn() + Send>,
+}
+
+impl Host for ServerHost {
+    fn binary(&self) -> Result<Binary, String> {
+        let resolved = self
+            .servers
+            .resolve(self.kind)
+            .ok_or_else(|| format!("no {} binary chosen", self.kind.name()))?;
+        Binary::from_resolved(resolved)
+    }
+
+    fn status(&self, _: &LspStatus) {
+        (self.changed)();
+    }
+
+    /// The user's own binary has nothing to roll back to; the item shows the stopped server.
+    fn report_failed(&self, binary: &Binary) {
+        if let Some(version) = &binary.version {
+            self.servers.report_failed(self.kind, version.clone());
+        }
+    }
+}
+
 /// One row of the Servers section in Settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsRow {
@@ -299,7 +335,7 @@ enum Cmd {
     Recheck,
     /// The running server would restart here; for now the item just picks up `current`.
     Restart,
-    ReportFailed(Option<Version>),
+    ReportFailed(Version),
 }
 
 type MakeStore = Box<dyn FnOnce() -> Option<Store> + Send>;
@@ -538,11 +574,11 @@ impl Servers {
         self.send(kind, Cmd::Check);
     }
 
-    /// Reports that the server reached `Failed` running `version`, `None` for the user's own
-    /// binary. Returns at once: the store call waits on the install lock, so it runs on the
-    /// server's worker thread, never on the caller's. The item shows the rollback, or the
-    /// failure for a pinned or own binary.
-    pub fn report_failed(&self, kind: ServerKind, version: Option<Version>) {
+    /// Reports that the server failed running `version`. Returns at once: the store call
+    /// waits on the install lock, so it runs on the server's worker thread, never on the
+    /// caller's. The item shows the rollback; a pinned version stays, and the item shows the
+    /// stopped server.
+    pub fn report_failed(&self, kind: ServerKind, version: Version) {
         self.send(kind, Cmd::ReportFailed(version));
     }
 
@@ -825,14 +861,8 @@ impl Worker {
         self.set(status);
     }
 
-    fn report_failed(&mut self, store: &Store, id: ServerId, version: Option<Version>) {
+    fn report_failed(&mut self, store: &Store, id: ServerId, version: Version) {
         let Choice::Use(source) = self.choice() else {
-            return;
-        };
-        let Some(version) = version else {
-            if let Source::Path(exe) = source {
-                self.set(Status::OwnFailed { exe });
-            }
             return;
         };
         let status = match store.report_failed(id, &source, &version) {
@@ -846,10 +876,7 @@ impl Worker {
                 }
             }
             Ok(Reported::RolledBack { current: None }) => Status::Bad { version },
-            Ok(Reported::Kept) => match source {
-                Source::Path(exe) => Status::OwnFailed { exe },
-                _ => Status::Bad { version },
-            },
+            Ok(Reported::Kept) => return,
             Err(e) => {
                 eprintln!("beamarium: cannot record that {id} {version} failed: {e}");
                 Status::Failed
@@ -981,16 +1008,6 @@ mod tests {
             hhmm.len() == 5 && hhmm.as_bytes()[2] == b':',
             "{hhmm} is a clock time"
         );
-        assert_eq!(
-            item(
-                ServerId::Expert,
-                Status::OwnFailed {
-                    exe: "/opt/expert".into()
-                }
-            )
-            .text(),
-            "Expert from /opt/expert failed"
-        );
     }
 
     #[test]
@@ -1098,6 +1115,83 @@ mod tests {
         for (item, lsp, text, buttons) in cases {
             assert_eq!(item.shown(lsp), (text.to_string(), buttons), "{lsp:?}");
         }
+    }
+
+    #[test]
+    fn a_stopped_server_offers_restart_for_every_runnable_source() {
+        let failed = LspStatus::Failed {
+            reason: "exited 6 times in 180 s".into(),
+            log_tail: vec![],
+        };
+        let own = item(
+            ServerId::Expert,
+            Status::Own {
+                exe: "/opt/expert".into(),
+            },
+        );
+        let rolled_back = item(
+            ServerId::Expert,
+            Status::RolledBack {
+                bad: v("0.2.5"),
+                current: v("0.2.4"),
+            },
+        );
+        for item in [&own, &rolled_back] {
+            assert_eq!(
+                item.shown(Some(&failed)),
+                (
+                    "Expert stopped".to_string(),
+                    &[Button::ViewLog, Button::Restart][..]
+                ),
+                "{item:?}"
+            );
+        }
+        assert_eq!(
+            own.shown(Some(&LspStatus::Ready)),
+            ("Expert ready".to_string(), &[][..])
+        );
+        assert_eq!(
+            rolled_back.shown(Some(&LspStatus::Ready)).0,
+            "Expert 0.2.5 failed, back on 0.2.4",
+            "the rollback's news stays while the older version runs"
+        );
+    }
+
+    #[test]
+    fn a_rollback_or_a_new_path_replaces_the_stopped_binary() {
+        let managed = |version: &str| Binary {
+            exe: format!("/servers/expert/{version}/expert").into(),
+            version: Some(v(version)),
+        };
+        let own = |exe: &str| Binary {
+            exe: exe.into(),
+            version: None,
+        };
+        let rolled_back = item(
+            ServerId::Expert,
+            Status::RolledBack {
+                bad: v("0.2.5"),
+                current: v("0.2.4"),
+            },
+        );
+        assert!(rolled_back.replaces(&managed("0.2.5")));
+        assert!(!rolled_back.replaces(&managed("0.2.4")));
+        let path = item(
+            ServerId::Expert,
+            Status::Own {
+                exe: "/opt/expert".into(),
+            },
+        );
+        assert!(!path.replaces(&own("/opt/expert")));
+        assert!(path.replaces(&own("/opt/other")));
+        assert!(path.replaces(&managed("0.2.4")));
+        let bad = item(
+            ServerId::Expert,
+            Status::Bad {
+                version: v("0.2.4"),
+            },
+        );
+        assert!(!bad.replaces(&managed("0.2.4")), "nothing else to run");
     }
 
     #[test]

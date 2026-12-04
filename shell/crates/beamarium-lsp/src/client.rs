@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::str::FromStr as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -72,7 +73,7 @@ pub trait Host: Send + 'static {
     fn binary(&self) -> Result<Binary, String>;
     fn status(&self, _status: &Status) {}
     fn diagnostics(&self, _params: PublishDiagnosticsParams) {}
-    /// The server reached `Failed`, or failed `initialize` twice, running `binary`.
+    /// `binary` could not start, failed `initialize` twice, or exited too often.
     fn report_failed(&self, _binary: &Binary) {}
 }
 
@@ -122,6 +123,9 @@ pub fn file_uri(path: &Path) -> Uri {
 }
 
 const LOG_LINES: usize = 500;
+/// Bytes waiting for a server that stopped reading its input. Past this the server is killed
+/// and restarts, so a stuck server costs bounded memory.
+pub const MAX_QUEUED: usize = 16 * 1024 * 1024;
 const TAIL_LINES: usize = 20;
 
 #[derive(Default)]
@@ -307,7 +311,10 @@ struct Doc {
 
 struct Running {
     child: Child,
-    stdin: ChildStdin,
+    /// Frames for the thread that owns stdin, so a server that stops reading never blocks
+    /// the supervisor.
+    out: Sender<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
     generation: u64,
     next_id: i64,
     init_id: i64,
@@ -317,9 +324,14 @@ struct Running {
 
 impl Running {
     fn send(&mut self, msg: &Message) {
-        // A broken pipe means the server is exiting; the reader reports the exit.
-        let _ = self.stdin.write_all(&wire::encode(msg));
-        let _ = self.stdin.flush();
+        let frame = wire::encode(msg);
+        let queued = self.queued.fetch_add(frame.len(), Ordering::Relaxed) + frame.len();
+        if queued > MAX_QUEUED {
+            // The reader sees the exit and the supervisor restarts the server.
+            self.signal_group();
+            return;
+        }
+        let _ = self.out.send(frame);
     }
 
     fn request(&mut self, method: &str, params: Value) -> i64 {
@@ -329,11 +341,34 @@ impl Running {
         id
     }
 
-    /// Kills the server's whole process group, so helpers it started go with it.
-    fn kill(&mut self) {
+    /// SIGKILLs the server's process group. Only called before `wait` reaps the leader, so
+    /// the group id cannot belong to anyone else yet.
+    fn signal_group(&self) {
         // SAFETY: kill(2) with a negative pid signals the process group; no memory is shared.
         unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+    }
+
+    /// Kills the server's whole process group, so helpers it started go with it, and reaps it.
+    fn kill(&mut self) {
+        self.signal_group();
         let _ = self.child.wait();
+    }
+
+    /// Whether the server exited, without reaping it.
+    fn exited(&self) -> bool {
+        // SAFETY: an all-zero siginfo_t is valid for waitid to overwrite.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid(2) writes only into `info`. WNOWAIT leaves the child unreaped.
+        let found = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        // SAFETY: waitid filled `info`, or left it zeroed.
+        found != 0 || unsafe { info.si_pid() } != 0
     }
 
     /// Asks the server to shut down and exit, then kills whatever is left after a second.
@@ -341,10 +376,7 @@ impl Running {
         self.request("shutdown", Value::Null);
         self.send(&Message::notification("exit", Value::Null));
         let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                break;
-            }
+        while Instant::now() < deadline && !self.exited() {
             thread::sleep(Duration::from_millis(20));
         }
         for (_, reply) in self.pending.drain() {
@@ -362,7 +394,12 @@ fn stopped() -> ResponseError {
 }
 
 enum End {
-    Exited { initialized: bool, reason: String },
+    /// `init_failed` when `initialize` answered with an error or not at all. An exit before
+    /// `Ready`, such as a kill, counts only as an exit.
+    Exited {
+        init_failed: bool,
+        reason: String,
+    },
     Restart,
     Shutdown,
 }
@@ -391,11 +428,13 @@ struct Supervisor {
 impl Supervisor {
     fn run(mut self) {
         loop {
-            match self.run_once() {
+            let end = self.run_once();
+            *self.shared.pid.lock().unwrap() = None;
+            match end {
                 End::Shutdown => return,
                 End::Restart => self.reset(),
                 End::Exited {
-                    initialized,
+                    init_failed,
                     reason,
                 } => {
                     self.shared.log(format!("{} {reason}", self.config.name));
@@ -408,7 +447,7 @@ impl Supervisor {
                     {
                         self.exits.pop_front();
                     }
-                    if !initialized {
+                    if init_failed {
                         self.failed_inits += 1;
                     }
                     let failed = if self.failed_inits >= 2 {
@@ -468,7 +507,6 @@ impl Supervisor {
     /// Shows `Failed` and waits for Restart. False on shutdown.
     fn fail(&mut self, reason: String) -> bool {
         eprintln!("beamarium: {} stopped: {reason}", self.config.name);
-        *self.shared.pid.lock().unwrap() = None;
         self.set(Status::Failed {
             reason,
             log_tail: self.shared.tail(),
@@ -511,6 +549,7 @@ impl Supervisor {
             Ok(running) => running,
             Err(e) => {
                 let reason = format!("cannot start {}: {e}", binary.exe.display());
+                self.host.report_failed(&binary);
                 return if self.fail(reason) {
                     End::Restart
                 } else {
@@ -533,7 +572,7 @@ impl Supervisor {
                 Err(RecvTimeoutError::Timeout) => {
                     running.kill();
                     return End::Exited {
-                        initialized: false,
+                        init_failed: true,
                         reason: "did not answer initialize".into(),
                     };
                 }
@@ -557,9 +596,8 @@ impl Supervisor {
                     for (_, reply) in running.pending.drain() {
                         reply(Err(stopped()));
                     }
-                    *self.shared.pid.lock().unwrap() = None;
                     return End::Exited {
-                        initialized: running.ready,
+                        init_failed: false,
                         reason: match status {
                             Some(status) => format!("exited ({status})"),
                             None => "exited".into(),
@@ -570,7 +608,7 @@ impl Supervisor {
                     if let Err(reason) = self.incoming(&mut running, msg) {
                         running.kill();
                         return End::Exited {
-                            initialized: false,
+                            init_failed: true,
                             reason,
                         };
                     }
@@ -594,7 +632,7 @@ impl Supervisor {
         self.generation += 1;
         let generation = self.generation;
         *self.shared.pid.lock().unwrap() = Some(child.id());
-        let stdin = child.stdin.take().expect("stdin is piped");
+        let mut stdin = child.stdin.take().expect("stdin is piped");
         let mut stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         let tx = self.tx.clone();
@@ -624,9 +662,23 @@ impl Supervisor {
                 shared.log(line);
             }
         });
+        let (out, frames) = mpsc::channel::<Vec<u8>>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let written = queued.clone();
+        // A broken pipe means the server is exiting; the reader reports the exit.
+        thread::spawn(move || {
+            for frame in frames {
+                let sent = stdin.write_all(&frame).and_then(|()| stdin.flush());
+                written.fetch_sub(frame.len(), Ordering::Relaxed);
+                if sent.is_err() {
+                    return;
+                }
+            }
+        });
         Ok(Running {
             child,
-            stdin,
+            out,
+            queued,
             generation,
             next_id: 1,
             init_id: 0,
@@ -738,6 +790,9 @@ impl Supervisor {
     fn document(&mut self, event: Event, running: Option<&mut Running>) {
         let running = running.filter(|r| r.ready);
         match event {
+            Event::Open { uri, text, .. } if self.docs.contains_key(&uri) => {
+                self.document(Event::Change { uri, text }, running);
+            }
             Event::Open {
                 uri,
                 language_id,

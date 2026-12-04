@@ -149,7 +149,7 @@ pub fn prompt_banner(kind: ServerKind, text: String, cx: &mut Context<Workspace>
         )
 }
 
-pub fn settings_panel(rows: Vec<SettingsRow>, cx: &mut Context<Workspace>) -> Div {
+pub fn settings_panel(ws: &Workspace, rows: Vec<SettingsRow>, cx: &mut Context<Workspace>) -> Div {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let border = theme.border;
@@ -179,7 +179,12 @@ pub fn settings_panel(rows: Vec<SettingsRow>, cx: &mut Context<Workspace>) -> Di
         )
         .child(div().text_color(muted).child("Servers"))
         .children(rows.into_iter().map(|row| {
-            div()
+            let (card, choose) = match row.kind {
+                ServerKind::Expert => ("settings_expert", "choose_expert"),
+                ServerKind::Elp => ("settings_elp", "choose_elp"),
+            };
+            ws.region(card)
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .items_start()
@@ -199,7 +204,7 @@ pub fn settings_panel(rows: Vec<SettingsRow>, cx: &mut Context<Workspace>) -> Di
                         })),
                 )
                 .child(source_buttons(&row, cx))
-                .children(path_row(&row, cx))
+                .children(path_row(ws, choose, &row, cx))
                 .children(channel_buttons(&row, cx))
                 .child(div().child(press_button(row.kind, ItemButton::CheckNow, cx).outline()))
         }))
@@ -231,6 +236,7 @@ fn source_buttons(row: &SettingsRow, cx: &mut Context<Workspace>) -> Div {
     };
     div()
         .flex()
+        .flex_wrap()
         .gap_1()
         .items_center()
         .child("Source")
@@ -261,8 +267,14 @@ fn source_buttons(row: &SettingsRow, cx: &mut Context<Workspace>) -> Div {
         })
 }
 
-/// The path picker, shown while the source is `path:`.
-fn path_row(row: &SettingsRow, cx: &mut Context<Workspace>) -> Option<Div> {
+/// The path picker, shown while the source is `path:`. A long path loses its middle, so the
+/// button stays inside the card.
+fn path_row(
+    ws: &Workspace,
+    choose: &'static str,
+    row: &SettingsRow,
+    cx: &mut Context<Workspace>,
+) -> Option<Div> {
     let Some(SourceSetting::Path(path)) = &row.source else {
         return None;
     };
@@ -272,11 +284,23 @@ fn path_row(row: &SettingsRow, cx: &mut Context<Workspace>) -> Option<Div> {
     };
     Some(
         div()
+            .w_full()
             .flex()
             .gap_2()
             .items_center()
-            .child(shown)
-            .child(press_button(row.kind, ItemButton::ChooseBinary, cx).outline()),
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .child(shown),
+            )
+            .child(
+                ws.region(choose)
+                    .flex_shrink_0()
+                    .child(press_button(row.kind, ItemButton::ChooseBinary, cx).outline()),
+            ),
     )
 }
 
