@@ -20,7 +20,7 @@ use gpui::{
 };
 use serde_json::json;
 
-use crate::{FrameStats, Workspace};
+use crate::Workspace;
 
 type Request = (String, mpsc::Sender<String>);
 
@@ -162,6 +162,14 @@ fn execute(
             Ok("ok".into())
         }
         ["window-id"] => window_number(window).map(|n| n.to_string()),
+        ["minimize"] => {
+            window.minimize_window();
+            Ok("ok".into())
+        }
+        ["activate"] => {
+            window.activate_window();
+            Ok("ok".into())
+        }
         ["press", server, button] => {
             let kind = server_kind(server)?;
             let button = Button::parse(button).ok_or_else(|| format!("no button {button:?}"))?;
@@ -184,13 +192,24 @@ fn execute(
             workspace.read(cx).servers.set_channel(kind, channel);
             Ok("ok".into())
         }
-        ["frames", on @ ("start" | "stop")] => {
-            let on = *on == "start";
+        ["frames", "start"] => {
+            workspace.update(cx, |ws, cx| ws.start_frames(cx));
+            Ok("ok".into())
+        }
+        ["frames", "stop"] => {
             workspace.update(cx, |ws, cx| {
-                ws.frames = on.then(FrameStats::default);
+                ws.frames = None;
                 cx.notify();
             });
             Ok("ok".into())
+        }
+        ["mark-paint"] => {
+            // The next painted frame renders every change made before this request.
+            let next = workspace.update(cx, |ws, cx| {
+                cx.notify();
+                ws.paints + 1
+            });
+            Ok(next.to_string())
         }
         ["query", what] => query(what, window, workspace.read(cx), cx),
         _ => Err(format!("unknown command {line:?}")),
@@ -255,9 +274,16 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
         "servers" => servers(),
         "settings" => settings(),
         "frames" => match ws.frames {
-            Some(f) => json!({ "count": f.count, "max_ms": f.max.as_secs_f64() * 1000.0 }),
+            Some(f) => json!({
+                "count": f.count,
+                "fps": f.fps(std::time::Instant::now()),
+                "max_ms": f.max.as_secs_f64() * 1000.0,
+                "stall_ticks": f.ticks,
+                "stall_max_ms": f.max_late.as_secs_f64() * 1000.0,
+            }),
             None => json!(null),
         },
+        "paints" => json!(ws.paints),
         "socket_dir" => return Ok(ws.core.socket_dir().display().to_string()),
         "core_pid" => core_pid,
         "regions" => regions(),

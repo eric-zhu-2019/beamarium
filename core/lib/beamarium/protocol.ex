@@ -80,7 +80,7 @@ defmodule Beamarium.Protocol do
          "otp_major" => otp_major
        })
        when is_integer(id) and is_binary(project) and is_map(env) and
-              (is_nil(otp_major) or is_integer(otp_major)) do
+              (is_nil(otp_major) or otp_major in 0..255) do
     if Enum.all?(env, fn {k, v} -> is_binary(k) and is_binary(v) end),
       do: {:ok, %Toolchain{id: id, project: project, env: env, otp_major: otp_major}},
       else: {:error, {:bad_message, env}}

@@ -209,15 +209,37 @@ pub enum Unavailable {
     NoSuchVersion(Version),
 }
 
-/// What one server's `state.json` records. `current` and `previous` are the only versions
-/// kept on disk, and they always differ.
+/// What one server's `state.json` records. `current` and `previous` are the managed versions
+/// kept on disk, and they always differ. `pinned` is a version a `pinned:` source installed,
+/// kept beside them so returning to managed needs no download.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerState {
     pub current: Option<Version>,
     pub previous: Option<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<Version>,
     #[serde(default)]
     pub bad: Vec<Version>,
+    /// The last release whose download failed verification or did not run, so automatic
+    /// checks skip it until the release changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<Rejected>,
     pub etag: Option<Etag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    pub version: Version,
+    /// The digest the release listed, `none` when it listed none.
+    pub sha256: String,
+    pub reason: RejectReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    Verification,
+    Broken,
 }
 
 /// The ETag of the last release answer the store fully acted on, and the URL it came from,
@@ -229,10 +251,14 @@ pub struct Etag {
 }
 
 impl ServerState {
+    /// A missing file is empty state. So is one that does not parse: it is logged, and the
+    /// next write under the lock repairs it.
     pub fn read(path: &Path) -> io::Result<ServerState> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                eprintln!("beamarium: ignoring {}: {e}", path.display());
+                ServerState::default()
+            })),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ServerState::default()),
             Err(e) => Err(e),
         }
@@ -273,9 +299,13 @@ impl ServerState {
     }
 
     pub(crate) fn keeps(&self, version: &Version) -> bool {
-        self.current.as_ref() == Some(version) || self.previous.as_ref() == Some(version)
+        [&self.current, &self.previous, &self.pinned]
+            .into_iter()
+            .any(|v| v.as_ref() == Some(version))
     }
 }
+
+const TMP: &str = ".tmp-";
 
 /// Writes through a temp file in the same directory and a rename, so readers see the old
 /// bytes or the new ones, never a mix.
@@ -284,11 +314,26 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let tmp = dir.join(format!(".{name}{TMP}{}", std::process::id()));
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)
+}
+
+/// Deletes the temp files of state writes that died before their rename. Only called under
+/// the lock, when no state write is in flight.
+pub(crate) fn remove_stale_temps(dir: &Path) -> io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".state") && name.contains(TMP) && entry.path().is_file() {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -14,9 +14,10 @@ pub use github::{Platform, Releases};
 pub use install::Stage;
 pub use settings::{Choice, Settings};
 pub use state::{
-    Channel, Resolved, ServerId, ServerKind, ServerState, Source, Unavailable, Version,
+    Channel, RejectReason, Rejected, Resolved, ServerId, ServerKind, ServerState, Source,
+    Unavailable, Version,
 };
-pub use store::{CheckError, Checked, Offer, Store};
+pub use store::{CheckError, Checked, Offer, Reported, Store, Trigger};
 
 /// `~/Library/Application Support/Beamarium` on macOS, `$XDG_DATA_HOME/beamarium` elsewhere.
 /// Debug builds take `BEAMARIUM_DATA_DIR` instead, so live checks run against an empty one.

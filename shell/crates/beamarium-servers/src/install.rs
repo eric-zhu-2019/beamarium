@@ -1,11 +1,12 @@
 //! Puts one verified version on disk. The caller holds the lock and records the result in
 //! `state.json`; this module only touches directories.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read as _, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
@@ -50,24 +51,53 @@ pub fn is_executable(path: &Path) -> bool {
 }
 
 /// `servers/.lock`, held for the whole of an install or a state change so two Beamarium
-/// processes serialize. The OS drops it when the holder dies.
-pub struct Lock(#[allow(dead_code)] File);
+/// processes serialize. The OS drops it when the holder dies. Threads of one process queue on
+/// a mutex first, so a held file lock always means another process.
+pub struct Lock {
+    _file: File,
+    _in_process: MutexGuard<'static, ()>,
+}
+
+static IN_PROCESS: Mutex<()> = Mutex::new(());
 
 pub fn lock(root: &Path) -> io::Result<Lock> {
+    lock_or_wait(root, &mut || {})
+}
+
+/// Takes the lock, calling `waiting` first if another process holds it.
+pub fn lock_or_wait(root: &Path, waiting: &mut dyn FnMut()) -> io::Result<Lock> {
+    let in_process = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
     fs::create_dir_all(root)?;
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(root.join(".lock"))?;
-    file.lock()?;
-    Ok(Lock(file))
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            waiting();
+            file.lock()?;
+        }
+        Err(TryLockError::Error(e)) => return Err(e),
+    }
+    Ok(Lock {
+        _file: file,
+        _in_process: in_process,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
-    Downloading { version: Version, fraction: f32 },
-    Verifying { version: Version },
+    /// Another Beamarium process holds `servers/.lock`, most likely installing.
+    Waiting,
+    Downloading {
+        version: Version,
+        fraction: f32,
+    },
+    Verifying {
+        version: Version,
+    },
 }
 
 #[derive(Debug)]

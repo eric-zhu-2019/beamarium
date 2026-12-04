@@ -23,6 +23,10 @@ pub struct Mode {
     pub bytes_per_sec: u64,
     /// Answer 503 to everything, as if GitHub were down.
     pub down: bool,
+    /// Until this Unix time in seconds, release API requests get GitHub's rate-limit 403.
+    pub limited_until: u64,
+    /// Asset bodies stop after this many bytes and the connection stays open. 0 is never.
+    pub stall_after: u64,
 }
 
 struct State {
@@ -133,10 +137,17 @@ fn handle(request: Request, state: &Mutex<State>) {
             },
             "mode" => {
                 let num = |k: &str, old: u64| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(old);
+                let limited_until = match q.get("limit_secs").and_then(|v| v.parse().ok()) {
+                    Some(0) => 0,
+                    Some(secs) => unix_secs() + secs,
+                    None => s.mode.limited_until,
+                };
                 s.mode = Mode {
                     delay_ms: num("delay_ms", s.mode.delay_ms),
                     bytes_per_sec: num("bytes_per_sec", s.mode.bytes_per_sec),
                     down: q.get("down").map_or(s.mode.down, |v| v == "1"),
+                    limited_until,
+                    stall_after: num("stall_after", s.mode.stall_after),
                 };
                 println!("mode {:?}", s.mode);
                 text(200, format!("{:?}\n", s.mode))
@@ -153,6 +164,16 @@ fn handle(request: Request, state: &Mutex<State>) {
     if mode.down {
         println!("down {path}");
         let _ = request.respond(text(503, "down\n".into()));
+        return;
+    }
+    if path.starts_with("/repos/") && unix_secs() < mode.limited_until {
+        println!("release {path} 403 rate limited");
+        let header = |k: &str, v: &str| Header::from_bytes(k, v).expect("valid header");
+        let response = text(403, "{\"message\":\"API rate limit exceeded\"}".into())
+            .with_header(header("x-ratelimit-limit", "60"))
+            .with_header(header("x-ratelimit-remaining", "0"))
+            .with_header(header("x-ratelimit-reset", &mode.limited_until.to_string()));
+        let _ = request.respond(response);
         return;
     }
     if path.starts_with("/repos/") {
@@ -198,6 +219,7 @@ fn handle(request: Request, state: &Mutex<State>) {
         bytes,
         at: 0,
         bytes_per_sec: mode.bytes_per_sec,
+        stall_after: mode.stall_after as usize,
         started: None,
     };
     let _ = request.respond(Response::new(
@@ -209,17 +231,33 @@ fn handle(request: Request, state: &Mutex<State>) {
     ));
 }
 
-/// A body that arrives at `bytes_per_sec` on average.
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A body that arrives at `bytes_per_sec` on average, and stops for good after `stall_after`
+/// bytes when that is not 0.
 struct Throttled {
     bytes: Vec<u8>,
     at: usize,
     bytes_per_sec: u64,
+    stall_after: usize,
     started: Option<Instant>,
 }
 
 impl Read for Throttled {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = buf.len().min(self.bytes.len() - self.at).min(64 << 10);
+        if self.stall_after > 0 && self.at >= self.stall_after {
+            thread::sleep(Duration::from_secs(3600));
+            return Err(io::Error::other("stalled"));
+        }
+        let mut n = buf.len().min(self.bytes.len() - self.at).min(64 << 10);
+        if self.stall_after > 0 {
+            n = n.min(self.stall_after - self.at);
+        }
         if self.bytes_per_sec > 0 && n > 0 {
             let started = *self.started.get_or_insert_with(Instant::now);
             let due = Duration::from_secs_f64((self.at + n) as f64 / self.bytes_per_sec as f64);
@@ -269,7 +307,7 @@ pub fn main(words: &[&str]) -> Result<(), String> {
         Ok(())
     };
     match rest.as_slice() {
-        ["serve"] | [] => {
+        ["serve"] => {
             let fake = FakeReleases::start(port, mode, expert_size).map_err(|e| e.to_string())?;
             println!("fake_releases listening {}", fake.url);
             loop {
@@ -298,17 +336,46 @@ pub fn main(words: &[&str]) -> Result<(), String> {
     }
 }
 
-pub const FAKE_USAGE: &str = "usage: beamarium-drive fake-releases [serve] [--port <n>] [--delay-ms <ms>]
+pub const FAKE_USAGE: &str =
+    "usage: beamarium-drive fake-releases serve [--port <n>] [--delay-ms <ms>]
                                    [--bytes-per-sec <n>] [--expert-size <bytes>]
        (the fake Expert is padded to the real binary's size unless --expert-size says)
        beamarium-drive fake-releases publish <expert|elp> <version> [--bad-digest] [--url <url>]
-       beamarium-drive fake-releases mode [delay_ms=<ms>] [bytes_per_sec=<n>] [down|up] [--url <url>]
+       beamarium-drive fake-releases mode [delay_ms=<ms>] [bytes_per_sec=<n>] [down|up]
+                                          [limit_secs=<n>] [stall_after=<bytes>] [--url <url>]
+       (limit_secs answers release requests with GitHub's rate-limit 403 for n seconds;
+        stall_after stops every asset body after that many bytes, 0 for never)
        beamarium-drive fake-releases log [--url <url>]
 --url defaults to $BEAMARIUM_RELEASES_URL.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_fake_releases_prints_usage_instead_of_serving() {
+        assert_eq!(main(&[]), Err(FAKE_USAGE.to_string()));
+        assert_eq!(main(&["--port", "0"]), Err(FAKE_USAGE.to_string()));
+    }
+
+    #[test]
+    fn a_rate_limit_answers_403_with_githubs_headers_until_it_lifts() {
+        let fake = FakeReleases::start(0, Mode::default(), 0).unwrap();
+        fake.set_mode(Mode {
+            limited_until: unix_secs() + 60,
+            ..Mode::default()
+        });
+        let latest = format!("{}/repos/expert-lsp/expert/releases/latest", fake.url);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let response = agent.get(&latest).call().unwrap();
+        assert_eq!(response.status().as_u16(), 403);
+        assert_eq!(response.headers()["x-ratelimit-remaining"], "0");
+        fake.set_mode(Mode::default());
+        assert_eq!(agent.get(&latest).call().unwrap().status().as_u16(), 200);
+    }
 
     #[test]
     fn the_padded_binary_still_answers_its_version() {

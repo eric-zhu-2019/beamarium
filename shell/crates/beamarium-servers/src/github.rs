@@ -154,13 +154,14 @@ struct RawAsset {
 pub fn parse_release(kind: ServerKind, json: &[u8]) -> Result<Release, String> {
     let raw: RawRelease = serde_json::from_slice(json).map_err(|e| format!("release JSON: {e}"))?;
     let version = match (kind, raw.tag_name.as_str()) {
+        // The nightly tag moves, and two builds can land on one day, so the version is the
+        // full publish time with the colons dropped to keep it one safe path component.
         (ServerKind::Expert, "nightly") => {
-            let date = raw
+            let published = raw
                 .published_at
                 .as_deref()
-                .and_then(|p| p.get(..10))
                 .ok_or("nightly release without published_at")?;
-            format!("nightly-{date}")
+            format!("nightly-{}", published.replace(':', ""))
         }
         (ServerKind::Expert, tag) => tag.strip_prefix('v').unwrap_or(tag).to_string(),
         (ServerKind::Elp, tag) => tag.to_string(),
@@ -261,6 +262,22 @@ mod tests {
         assert!(parse_digest(hex).is_none());
         assert!(parse_digest("sha256:abc").is_none());
         assert!(parse_digest(&format!("sha512:{hex}")).is_none());
+    }
+
+    #[test]
+    fn two_nightlies_on_one_day_are_two_versions() {
+        let nightly = |published: &str| {
+            let json =
+                format!(r#"{{"tag_name":"nightly","published_at":"{published}","assets":[]}}"#);
+            parse_release(ServerKind::Expert, json.as_bytes())
+                .unwrap()
+                .version
+        };
+        let morning = nightly("2026-12-01T03:04:05Z");
+        let evening = nightly("2026-12-01T19:30:00Z");
+        assert_ne!(morning, evening);
+        assert_eq!(morning.as_str(), "nightly-2026-12-01T030405Z");
+        assert!(Version::parse(evening.as_str()).is_ok());
     }
 
     #[test]

@@ -1,5 +1,5 @@
-# The pin tests need mise and an Erlang that mise installed. CI has neither, so it runs the
-# PATH fallback tests only.
+# The one real-mise smoke test needs mise and an Erlang that mise installed. The pin tests
+# use a fake mise and run everywhere.
 mise_erlang? =
   System.find_executable("mise") != nil and
     match?({out, 0} when out != "\n", System.cmd("mise", ["latest", "--installed", "erlang"]))

@@ -1,6 +1,8 @@
 //! `beamarium-drive run perf-servers`: first paint while an update check waits on a slow
-//! release server, and the longest frame while a 43 MB install downloads, verifies, and
-//! runs. Needs a debug shell, since release builds ignore `BEAMARIUM_RELEASES_URL`.
+//! release server, and the longest main-thread stall while a 43 MB install downloads,
+//! verifies, and runs. The stall comes from a main-thread timer, which runs whether or not
+//! the window draws; frame counts are printed beside it to show whether it drew. Needs a
+//! debug shell, since release builds ignore `BEAMARIUM_RELEASES_URL`.
 
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ use crate::fake_releases::{EXPERT_SIZE, FakeReleases, Mode};
 use crate::{REPLY_TIMEOUT, request};
 
 const FIRST_PAINT_SLACK_MS: u64 = 20;
-const FRAME_BUDGET_MS: f64 = 32.0;
+const STALL_BUDGET_MS: f64 = 32.0;
 
 pub const USAGE: &str = "usage: beamarium-drive run perf-servers [--bin <debug beamarium>]
            [--baseline-bin <trunk beamarium>] [--runs <n>] [--installs <n>] [<folder>]";
@@ -165,7 +167,12 @@ fn wait_for(
     Err(format!("no {what} within 120 s; last {query}: {last}"))
 }
 
-fn install_once(bin: &Path, folder: &Path, releases: &str, run: usize) -> Result<f64, String> {
+struct Install {
+    stall_ms: f64,
+    frame_ms: f64,
+}
+
+fn install_once(bin: &Path, folder: &Path, releases: &str, run: usize) -> Result<Install, String> {
     let data = scratch(&format!("install-{run}"));
     let socket = data.join("drive.sock");
     let shell = Shell::launch(bin, folder, &data, releases, Some(&socket))?;
@@ -182,12 +189,24 @@ fn install_once(bin: &Path, folder: &Path, releases: &str, run: usize) -> Result
     drop(shell);
     let _ = std::fs::remove_dir_all(&data);
     let frames: serde_json::Value = serde_json::from_str(&frames).map_err(|e| e.to_string())?;
-    let max = frames["max_ms"].as_f64().ok_or("frames without max_ms")?;
+    let number = |key: &str| {
+        frames[key]
+            .as_f64()
+            .ok_or_else(|| format!("frames without {key}"))
+    };
+    let install = Install {
+        stall_ms: number("stall_max_ms")?,
+        frame_ms: number("max_ms")?,
+    };
     println!(
-        "  install {run}  frames {}  longest {max:.1} ms",
-        frames["count"]
+        "  install {run}  stall {:.1} ms over {} ticks  frames {} at {:.0} fps  longest frame {:.1} ms",
+        install.stall_ms,
+        frames["stall_ticks"],
+        frames["count"],
+        number("fps")?,
+        install.frame_ms,
     );
-    Ok(max)
+    Ok(install)
 }
 
 pub fn main(words: &[&str]) -> Result<(), String> {
@@ -259,16 +278,19 @@ pub fn main(words: &[&str]) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&data);
 
     let fast = FakeReleases::start(0, Mode::default(), EXPERT_SIZE).map_err(|e| e.to_string())?;
-    println!("install a {EXPERT_SIZE}-byte Expert with the frame timer running");
-    let mut longest: f64 = 0.0;
+    println!("install a {EXPERT_SIZE}-byte Expert with the stall and frame timers running");
+    let (mut stall, mut frame): (f64, f64) = (0.0, 0.0);
     for run in 1..=installs {
-        longest = longest.max(install_once(&bin, &folder, &fast.url, run)?);
+        let install = install_once(&bin, &folder, &fast.url, run)?;
+        stall = stall.max(install.stall_ms);
+        frame = frame.max(install.frame_ms);
     }
     let downloads = fast.asset_log().len();
     println!("asset requests {downloads} for {installs} installs");
     pass &= downloads == installs;
-    println!("longest frame {longest:.1} ms  budget {FRAME_BUDGET_MS} ms");
-    pass &= longest <= FRAME_BUDGET_MS;
+    println!("longest frame {frame:.1} ms (shown, not judged: a covered window does not draw)");
+    println!("longest main-thread stall {stall:.1} ms  budget {STALL_BUDGET_MS} ms");
+    pass &= stall <= STALL_BUDGET_MS;
     println!("{}", if pass { "PASS" } else { "FAIL" });
     if pass {
         Ok(())

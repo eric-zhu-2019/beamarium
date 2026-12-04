@@ -1,17 +1,20 @@
 //! Keeps one status item per language server the workspace needs. Each server kind has a
 //! worker thread that runs the store's blocking calls in order; the UI only reads snapshots.
+//!
+//! Automatic checks ask GitHub at most once per server per launch and every 24 hours after;
+//! Check now, Retry, Download, and a changed source always ask.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beamarium_servers::settings::SourceSetting;
 use beamarium_servers::{
-    Channel, CheckError, Checked, Choice, Resolved, ServerId, ServerKind, Settings, Source, Stage,
-    Store, Unavailable, Version,
+    Channel, CheckError, Checked, Choice, Reported, Resolved, ServerId, ServerKind, Settings,
+    Source, Stage, Store, Trigger, Unavailable, Version,
 };
 
 pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -20,6 +23,12 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Checking,
+    /// Another Beamarium process holds the install lock.
+    Waiting,
+    /// GitHub's rate limit answered; the worker asks again after `until`.
+    RateLimited {
+        until: SystemTime,
+    },
     /// The first-download prompt is up.
     Prompt {
         version: Version,
@@ -57,6 +66,10 @@ pub enum Status {
     NoOtp,
     Unavailable(Unavailable),
     Own {
+        exe: PathBuf,
+    },
+    /// The user's own binary reached `Failed`. It is theirs, so it stays.
+    OwnFailed {
         exe: PathBuf,
     },
     NeedsBinary,
@@ -123,6 +136,18 @@ fn mb(bytes: u64) -> u64 {
     (bytes + 500_000) / 1_000_000
 }
 
+/// `14:05`, local time.
+pub fn clock(at: SystemTime) -> String {
+    let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as libc::time_t;
+    // SAFETY: an all-zero `tm` is a valid value for localtime_r to overwrite.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the duration of the call.
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return "a later time".into();
+    }
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
 impl Item {
     /// `Expert 0.2.4` or `ELP 2026-11-30 (OTP 29)`.
     fn named(&self, version: &Version) -> String {
@@ -136,6 +161,13 @@ impl Item {
         let name = self.kind.name();
         match &self.status {
             Status::Checking => format!("{name} checking"),
+            Status::Waiting => format!("Waiting for another Beamarium window to install {name}"),
+            Status::RateLimited { until } => {
+                format!(
+                    "{name} check limited by GitHub, retrying at {}",
+                    clock(*until)
+                )
+            }
             Status::Prompt { .. } => format!("{name} not installed"),
             Status::Downloading { version, percent } => {
                 format!("Downloading {} ({percent}%)", self.named(version))
@@ -168,6 +200,7 @@ impl Item {
                 Unavailable::NotInstalled => format!("{name} not installed"),
             },
             Status::Own { exe } => format!("{name} from {}", exe.display()),
+            Status::OwnFailed { exe } => format!("{name} from {} failed", exe.display()),
             Status::NeedsBinary => format!("{name} binary not chosen"),
             Status::Failed => format!("{name} install failed"),
         }
@@ -177,9 +210,11 @@ impl Item {
         match &self.status {
             Status::UpdateReady { .. } => &[Button::RestartToUpdate],
             Status::Offline | Status::Failed => &[Button::Retry],
-            Status::NoOtp | Status::NeedsBinary | Status::Bad { .. } | Status::Unavailable(_) => {
-                &[Button::ChooseBinary]
-            }
+            Status::NoOtp
+            | Status::NeedsBinary
+            | Status::Bad { .. }
+            | Status::OwnFailed { .. }
+            | Status::Unavailable(_) => &[Button::ChooseBinary],
             _ => &[],
         }
     }
@@ -189,9 +224,12 @@ impl Item {
         let Status::Prompt { version, size } = &self.status else {
             return None;
         };
+        let what = match self.id {
+            Some(ServerId::Elp { otp_major }) => format!("ELP {version} for OTP {otp_major}"),
+            _ => format!("{} {version}", self.kind.name()),
+        };
         Some(format!(
-            "Download {} {version} ({} MB) from github.com/{}? Beamarium keeps it updated.",
-            self.kind.name(),
+            "Download {what} ({} MB) from github.com/{}? Beamarium keeps it updated.",
             mb(*size),
             self.kind.repo()
         ))
@@ -209,22 +247,47 @@ pub struct SettingsRow {
 }
 
 enum Cmd {
-    /// Resolve from settings and disk, then check or prompt.
+    /// Show what is on disk, then check unless this launch already did.
     Open,
+    /// Check now, Retry, Download, or a changed source: always asks.
     Check,
+    /// The rate limit lifted: ask again.
+    Recheck,
     /// The running server would restart here; for now the item just picks up `current`.
     Restart,
+    ReportFailed(Version),
 }
 
 type MakeStore = Box<dyn FnOnce() -> Option<Store> + Send>;
+type Outcome = Result<Checked, CheckError>;
+
+enum Claim {
+    Mine,
+    Running,
+    Done(Outcome),
+}
 
 struct Shared {
     /// Built on first use, off the UI thread: the HTTP client loads TLS roots.
     store: OnceLock<Option<Store>>,
     make_store: Mutex<Option<MakeStore>>,
     settings: Mutex<Settings>,
-    items: Mutex<BTreeMap<ServerKind, Item>>,
+    shown: Mutex<BTreeMap<ServerKind, Item>>,
+    /// This launch's automatic check per server: `None` while it runs, then its outcome.
+    checks: Mutex<HashMap<ServerId, Option<Outcome>>>,
+    checked: Condvar,
     notify: Box<dyn Fn() + Send + Sync>,
+}
+
+fn stage_status(stage: Stage) -> Status {
+    match stage {
+        Stage::Waiting => Status::Waiting,
+        Stage::Downloading { version, fraction } => Status::Downloading {
+            version,
+            percent: (fraction * 100.0) as u8,
+        },
+        Stage::Verifying { version } => Status::Verifying { version },
+    }
 }
 
 impl Shared {
@@ -237,8 +300,41 @@ impl Shared {
             .as_ref()
     }
 
+    fn claim(&self, id: ServerId) -> Claim {
+        let mut checks = self.checks.lock().unwrap();
+        match checks.get(&id) {
+            None => {
+                checks.insert(id, None);
+                Claim::Mine
+            }
+            Some(None) => Claim::Running,
+            Some(Some(outcome)) => Claim::Done(outcome.clone()),
+        }
+    }
+
+    fn finish(&self, id: ServerId, outcome: &Outcome) {
+        self.checks
+            .lock()
+            .unwrap()
+            .insert(id, Some(outcome.clone()));
+        self.checked.notify_all();
+    }
+
+    /// The outcome of the check another thread runs for `id`, or `None` if it was forgotten.
+    fn wait(&self, id: ServerId) -> Option<Outcome> {
+        let mut checks = self.checks.lock().unwrap();
+        loop {
+            match checks.get(&id) {
+                Some(Some(outcome)) => return Some(outcome.clone()),
+                Some(None) => checks = self.checked.wait(checks).unwrap(),
+                None => return None,
+            }
+        }
+    }
+
     /// Checks every managed server that has an install, whether or not this workspace needs
-    /// it, so updates download in the background at start.
+    /// it, so updates download in the background at start. A server whose check already ran
+    /// or runs is skipped.
     fn check_installed(&self) {
         let Some(store) = self.store() else { return };
         for kind in ServerKind::ALL {
@@ -248,15 +344,24 @@ impl Shared {
                 continue;
             };
             for id in store.installed(kind) {
-                if let Err(e) = store.check_updates(id, &source, &mut |_| {}) {
+                if !matches!(self.claim(id), Claim::Mine) {
+                    continue;
+                }
+                let outcome = store.check_updates(id, &source, &mut |stage| {
+                    if self.item(kind).and_then(|item| item.id) == Some(id) {
+                        self.set(kind, stage_status(stage));
+                    }
+                });
+                if let Err(e) = &outcome {
                     eprintln!("beamarium: {id} update check failed: {e}");
                 }
+                self.finish(id, &outcome);
             }
         }
     }
 
     fn set(&self, kind: ServerKind, status: Status) {
-        if let Some(item) = self.items.lock().unwrap().get_mut(&kind) {
+        if let Some(item) = self.shown.lock().unwrap().get_mut(&kind) {
             if item.status == status {
                 return;
             }
@@ -266,7 +371,7 @@ impl Shared {
     }
 
     fn item(&self, kind: ServerKind) -> Option<Item> {
-        self.items.lock().unwrap().get(&kind).cloned()
+        self.shown.lock().unwrap().get(&kind).cloned()
     }
 }
 
@@ -288,7 +393,9 @@ impl Servers {
                 store: OnceLock::new(),
                 make_store: Mutex::new(Some(Box::new(make_store))),
                 settings: Mutex::new(settings),
-                items: Mutex::default(),
+                shown: Mutex::default(),
+                checks: Mutex::default(),
+                checked: Condvar::new(),
                 notify: Box::new(notify),
             }),
             workers: Mutex::default(),
@@ -303,10 +410,11 @@ impl Servers {
                 let Some(servers) = weak.upgrade() else {
                     return;
                 };
-                servers.shared.check_installed();
+                servers.shared.checks.lock().unwrap().clear();
                 for kind in ServerKind::ALL {
-                    servers.send(kind, Cmd::Check);
+                    servers.send(kind, Cmd::Open);
                 }
+                servers.shared.check_installed();
             }
         });
         servers
@@ -320,7 +428,7 @@ impl Servers {
             ServerKind::Elp => otp_major.map(|otp_major| ServerId::Elp { otp_major }),
         };
         {
-            let mut items = self.shared.items.lock().unwrap();
+            let mut items = self.shared.shown.lock().unwrap();
             if items.get(&kind).is_some_and(|item| item.id == id) {
                 return;
             }
@@ -346,7 +454,7 @@ impl Servers {
 
     pub fn items(&self) -> Vec<Item> {
         self.shared
-            .items
+            .shown
             .lock()
             .unwrap()
             .values()
@@ -358,8 +466,7 @@ impl Servers {
         match button {
             Button::Download => self.set_source(kind, SourceSetting::Managed),
             Button::UseMyOwn => self.set_source(kind, SourceSetting::Path(None)),
-            Button::Retry => self.send(kind, Cmd::Open),
-            Button::CheckNow => self.send(kind, Cmd::Check),
+            Button::Retry | Button::CheckNow => self.send(kind, Cmd::Check),
             Button::RestartToUpdate => self.send(kind, Cmd::Restart),
             // The view opens a file picker and calls `set_source` with the answer.
             Button::ChooseBinary => {}
@@ -368,12 +475,19 @@ impl Servers {
 
     pub fn set_source(&self, kind: ServerKind, source: SourceSetting) {
         self.save(|s| s.set_source(kind, source));
-        self.send(kind, Cmd::Open);
+        self.send(kind, Cmd::Check);
     }
 
     pub fn set_channel(&self, kind: ServerKind, channel: Channel) {
         self.save(|s| s.set_channel(kind, channel));
-        self.send(kind, Cmd::Open);
+        self.send(kind, Cmd::Check);
+    }
+
+    /// Reports that the server reached `Failed` running `version`. Returns at once: the store
+    /// call waits on the install lock, so it runs on the server's worker thread, never on the
+    /// caller's. The item shows the rollback, or the failure for a pinned or own binary.
+    pub fn report_failed(&self, kind: ServerKind, version: Version) {
+        self.send(kind, Cmd::ReportFailed(version));
     }
 
     pub fn settings_rows(&self) -> Vec<SettingsRow> {
@@ -427,6 +541,8 @@ struct Worker {
     shared: Arc<Shared>,
     /// The version the running server uses. A newer `current` shows as ready to restart.
     in_use: Option<Version>,
+    /// When to ask again after GitHub's rate limit.
+    retry_at: Option<SystemTime>,
 }
 
 impl Worker {
@@ -435,11 +551,29 @@ impl Worker {
             kind,
             shared,
             in_use: None,
+            retry_at: None,
+        }
+    }
+
+    fn next(&mut self, rx: &Receiver<Cmd>) -> Option<Cmd> {
+        let Some(at) = self.retry_at else {
+            return rx.recv().ok();
+        };
+        // A second past the reset, so the store's own gate has lifted too.
+        let wait = at
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .saturating_add(Duration::from_secs(1));
+        match rx.recv_timeout(wait) {
+            Ok(cmd) => Some(cmd),
+            Err(RecvTimeoutError::Timeout) => Some(Cmd::Recheck),
+            Err(RecvTimeoutError::Disconnected) => None,
         }
     }
 
     fn run(mut self, rx: Receiver<Cmd>) {
-        while let Ok(cmd) = rx.recv() {
+        while let Some(cmd) = self.next(&rx) {
+            self.retry_at = None;
             let Some(item) = self.shared.item(self.kind) else {
                 continue;
             };
@@ -453,16 +587,21 @@ impl Worker {
             };
             match cmd {
                 Cmd::Open => self.open(store, id),
-                Cmd::Check => self.check(store, id),
+                Cmd::Check => self.check(store, id, Trigger::Explicit),
+                Cmd::Recheck => self.check(store, id, Trigger::Automatic),
                 Cmd::Restart => {
                     self.in_use = None;
                     self.open(store, id);
                 }
+                Cmd::ReportFailed(version) => self.report_failed(store, id, version),
             }
         }
     }
 
-    fn set(&self, status: Status) {
+    fn set(&mut self, status: Status) {
+        if let Status::RateLimited { until } = &status {
+            self.retry_at = Some(*until);
+        }
         self.shared.set(self.kind, status);
     }
 
@@ -475,30 +614,37 @@ impl Worker {
             Choice::Ask => {
                 self.set(Status::Checking);
                 let channel = self.shared.settings.lock().unwrap().channel(self.kind);
-                self.set(match store.offer(id, channel) {
+                let status = match store.offer(id, channel) {
                     Ok(Ok(offer)) => Status::Prompt {
                         version: offer.version,
                         size: offer.size,
                     },
                     Ok(Err(reason)) => Status::Unavailable(reason),
+                    Err(CheckError::RateLimited { until }) => Status::RateLimited { until },
                     Err(e) => {
                         eprintln!("beamarium: {id} release check failed: {e}");
                         Status::Offline
                     }
-                });
+                };
+                self.set(status);
             }
             Choice::NeedsBinary => self.set(Status::NeedsBinary),
-            Choice::Use(source) => match self.resolved(store, id, &source) {
-                Some(status) if matches!(source, Source::Path(_)) => self.set(status),
-                Some(status) => {
-                    self.set(status);
-                    self.check(store, id);
+            Choice::Use(source) => {
+                let status = self.resolved(store, id, &source);
+                self.set(status.unwrap_or(Status::Checking));
+                if matches!(source, Source::Path(_)) {
+                    return;
                 }
-                None => {
-                    self.set(Status::Checking);
-                    self.check(store, id);
-                }
-            },
+                let outcome = match self.shared.claim(id) {
+                    Claim::Mine => return self.check(store, id, Trigger::Automatic),
+                    Claim::Running => match self.shared.wait(id) {
+                        Some(outcome) => outcome,
+                        None => return self.check(store, id, Trigger::Automatic),
+                    },
+                    Claim::Done(outcome) => outcome,
+                };
+                self.show(store, id, &source, Trigger::Automatic, outcome);
+            }
         }
     }
 
@@ -524,27 +670,36 @@ impl Worker {
         }
     }
 
-    /// Runs the store's check. Only news changes the item: a new version, a rollback, or a
-    /// failed install. A failed check is logged and shown only when nothing is installed.
-    fn check(&mut self, store: &Store, id: ServerId) {
+    /// Runs the store's check and records it as this launch's check of `id`.
+    fn check(&mut self, store: &Store, id: ServerId, trigger: Trigger) {
         let Choice::Use(source) = self.choice() else {
             return self.open(store, id);
         };
         let mut shown = None;
-        let result = store.check_updates(id, &source, &mut |stage| {
-            let status = match stage {
-                Stage::Downloading { version, fraction } => Status::Downloading {
-                    version,
-                    percent: (fraction * 100.0) as u8,
-                },
-                Stage::Verifying { version } => Status::Verifying { version },
-            };
+        let outcome = store.check(id, &source, trigger, &mut |stage| {
+            let status = stage_status(stage);
             if shown.as_ref() != Some(&status) {
                 shown = Some(status.clone());
                 self.shared.set(self.kind, status);
             }
         });
-        let status = match result {
+        if !matches!(source, Source::Path(_)) {
+            self.shared.finish(id, &outcome);
+        }
+        self.show(store, id, &source, trigger, outcome);
+    }
+
+    /// Only news changes the item: a new version, a rollback, or a failed install. A failed
+    /// automatic check is logged and shown only when nothing is installed.
+    fn show(
+        &mut self,
+        store: &Store,
+        id: ServerId,
+        source: &Source,
+        trigger: Trigger,
+        outcome: Outcome,
+    ) {
+        let status = match outcome {
             Ok(Checked::UpToDate { current }) => self.current_status(current),
             Ok(Checked::Installed { version, .. }) => {
                 self.in_use.get_or_insert(version.clone());
@@ -557,14 +712,21 @@ impl Worker {
                 },
                 None => Status::Bad { version: latest },
             },
-            Ok(Checked::Fixed) => match self.resolved(store, id, &source) {
+            Ok(Checked::Fixed) => match self.resolved(store, id, source) {
                 Some(status) => status,
                 None => return,
             },
             Ok(Checked::Unavailable(reason)) => Status::Unavailable(reason),
             Err(CheckError::Offline(e)) => {
                 eprintln!("beamarium: {id} update check failed: {e}");
-                self.resolved(store, id, &source).unwrap_or(Status::Offline)
+                self.resolved(store, id, source).unwrap_or(Status::Offline)
+            }
+            Err(CheckError::RateLimited { until }) => {
+                eprintln!("beamarium: {id} update check rate limited by GitHub");
+                match (trigger, self.resolved(store, id, source)) {
+                    (Trigger::Automatic, Some(status)) => status,
+                    _ => Status::RateLimited { until },
+                }
             }
             Err(CheckError::Verification { version, reason }) => {
                 eprintln!("beamarium: {id} {version} failed verification: {reason}");
@@ -576,6 +738,33 @@ impl Worker {
             }
             Err(CheckError::Local(e)) => {
                 eprintln!("beamarium: {id} install failed: {e}");
+                Status::Failed
+            }
+        };
+        self.set(status);
+    }
+
+    fn report_failed(&mut self, store: &Store, id: ServerId, version: Version) {
+        let Choice::Use(source) = self.choice() else {
+            return;
+        };
+        let status = match store.report_failed(id, &source, &version) {
+            Ok(Reported::RolledBack {
+                current: Some(current),
+            }) => {
+                self.in_use = Some(current.clone());
+                Status::RolledBack {
+                    bad: version,
+                    current,
+                }
+            }
+            Ok(Reported::RolledBack { current: None }) => Status::Bad { version },
+            Ok(Reported::Kept) => match source {
+                Source::Path(exe) => Status::OwnFailed { exe },
+                _ => Status::Bad { version },
+            },
+            Err(e) => {
+                eprintln!("beamarium: cannot record that {id} {version} failed: {e}");
                 Status::Failed
             }
         };
@@ -674,6 +863,64 @@ mod tests {
         for (item, text) in cases {
             assert_eq!(item.text(), text);
         }
+    }
+
+    #[test]
+    fn waiting_and_rate_limit_items_say_what_is_happening() {
+        assert_eq!(
+            item(ServerId::Expert, Status::Waiting).text(),
+            "Waiting for another Beamarium window to install Expert"
+        );
+        let until = SystemTime::now() + Duration::from_secs(600);
+        let text = item(ServerId::Expert, Status::RateLimited { until }).text();
+        assert_eq!(
+            text,
+            format!(
+                "Expert check limited by GitHub, retrying at {}",
+                clock(until)
+            )
+        );
+        let hhmm = clock(until);
+        assert!(
+            hhmm.len() == 5 && hhmm.as_bytes()[2] == b':',
+            "{hhmm} is a clock time"
+        );
+        assert_eq!(
+            item(
+                ServerId::Expert,
+                Status::OwnFailed {
+                    exe: "/opt/expert".into()
+                }
+            )
+            .text(),
+            "Expert from /opt/expert failed"
+        );
+    }
+
+    #[test]
+    fn the_clock_shows_the_minute() {
+        let minute = UNIX_EPOCH + Duration::from_secs(1_800_000_000 / 60 * 60);
+        assert_eq!(clock(minute), clock(minute + Duration::from_secs(59)));
+        assert_ne!(clock(minute), clock(minute - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn the_elp_prompt_names_the_otp_build() {
+        let prompt = item(
+            ServerId::Elp { otp_major: 29 },
+            Status::Prompt {
+                version: v("2026-11-30"),
+                size: 18_000_000,
+            },
+        )
+        .prompt();
+        assert_eq!(
+            prompt.as_deref(),
+            Some(
+                "Download ELP 2026-11-30 for OTP 29 (18 MB) from \
+                 github.com/WhatsApp/erlang-language-platform? Beamarium keeps it updated."
+            )
+        );
     }
 
     #[test]

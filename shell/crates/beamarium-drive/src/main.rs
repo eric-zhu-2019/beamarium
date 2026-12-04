@@ -22,22 +22,26 @@ commands:
   resize <width> <height>
   query <what>                    status, title, notice, regions, projects, core_pid,
                                   socket_dir, actions, servers, prompt, settings, frames,
-                                  or state
+                                  paints, or state
   press <server> <button>         server expert or elp; button download, use-my-own,
                                   check-now, retry, restart-to-update, choose-binary
   set-source <server> <source>    managed, pinned:<version>, path:<file>, or path:
   set-channel <server> <channel>  stable or nightly
-  frames start|stop               time every frame; read with `query frames`
+  frames start|stop               time every frame and main-thread stalls; read with
+                                  `query frames`
+  mark-paint                      ask for a frame; prints the paint count it will reach
   state                           same as `query state`
   window-id                       the CGWindowID for screencapture -l
-  shot <out.png>                  capture the window
+  minimize | activate             minimize the window, or bring it back to the front
+  shot <out.png>                  wait for a frame painted after the latest change, then
+                                  capture the window; fails if the window is not drawing
   sleep <ms>
   run <scenario>                  run a file of these commands, one per line, # for comments
   run perf-servers [...]          the E2a perf probe; needs no --socket
 
 without --socket:
   servers <install|check|report-failed|state> ...
-  fake-releases [serve|publish|mode|log] ...";
+  fake-releases <serve|publish|mode|log> ...";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -86,6 +90,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
         }
         ["state"] => print(request(socket, "query state", REPLY_TIMEOUT)?),
         ["shot", out] => {
+            await_paint(socket, PAINT_TIMEOUT)?;
             let id = request(socket, "window-id", REPLY_TIMEOUT)?;
             let status = Command::new("screencapture")
                 .args(["-x", "-o", "-l", &id, out])
@@ -115,10 +120,40 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
         }
         [
             "dispatch" | "key" | "click" | "resize" | "query" | "window-id" | "press"
-            | "set-source" | "set-channel" | "frames",
+            | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),
+    }
+}
+
+/// How long `shot` waits for a painted frame.
+const PAINT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Asks the shell for a frame and waits until one is painted, so a capture shows the latest
+/// state. A covered macOS window stops drawing; capturing it would save a stale image.
+fn await_paint(socket: &Path, timeout: Duration) -> Result<(), String> {
+    let number = |reply: String| {
+        reply
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("not a paint count: {reply:?}"))
+    };
+    let target = number(request(socket, "mark-paint", REPLY_TIMEOUT)?)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if number(request(socket, "query paints", REPLY_TIMEOUT)?)? >= target {
+            // One more frame interval for the compositor to show what was painted.
+            thread::sleep(Duration::from_millis(20));
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "window is not drawing; it is probably covered (no frame painted within \
+                 {timeout:?}), so no shot was saved"
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -169,6 +204,35 @@ fn wait_ready(socket: &Path, timeout: Duration) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shot_refuses_a_window_that_does_not_draw() {
+        let socket =
+            std::env::temp_dir().join(format!("bm-drive-shot-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let reply = match line.as_str() {
+                        "mark-paint" => "5",
+                        "query paints" => "4",
+                        _ => "error unexpected",
+                    };
+                    writeln!(writer, "{reply}").unwrap();
+                }
+            }
+        });
+        let out = std::env::temp_dir().join(format!("bm-drive-shot-{}.png", std::process::id()));
+        let started = Instant::now();
+        let result = run(&socket, &["shot", out.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&socket);
+        let err = result.unwrap_err();
+        assert!(err.contains("window is not drawing"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!out.exists(), "no stale image saved");
+    }
 
     #[test]
     fn request_gives_up_on_a_shell_that_never_replies() {

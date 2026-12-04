@@ -5,12 +5,13 @@ mod support {
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use beamarium_servers::github::{Pick, Platform, Releases, parse_release};
 use beamarium_servers::http::{Fetched, Http, HttpError};
 use beamarium_servers::{
-    Channel, CheckError, Checked, Offer, Resolved, ServerId, ServerKind, Source, Store,
-    Unavailable, Version,
+    Channel, CheckError, Checked, Offer, Reported, Resolved, ServerId, ServerKind, Source, Stage,
+    Store, Unavailable, Version,
 };
 use support::fake_github::{ELP_JSON, EXPERT_BINARY, EXPERT_JSON, FakeGithub};
 
@@ -22,6 +23,8 @@ struct Log {
     releases: Vec<(String, Option<String>, bool)>,
     /// Paths of asset downloads.
     assets: Vec<String>,
+    /// Every release API call, answered or not.
+    gets: usize,
 }
 
 #[derive(Clone)]
@@ -29,6 +32,10 @@ struct FakeHttp {
     github: Arc<Mutex<FakeGithub>>,
     log: Arc<Mutex<Log>>,
     offline: Arc<Mutex<bool>>,
+    /// Answers every release request with GitHub's rate limit until this time.
+    limited: Arc<Mutex<Option<SystemTime>>>,
+    /// Downloads send half the bytes, then fail the way a read timeout does.
+    stall: Arc<Mutex<bool>>,
 }
 
 impl FakeHttp {
@@ -41,6 +48,8 @@ impl FakeHttp {
             github: Arc::new(Mutex::new(FakeGithub::new(BASE, binary))),
             log: Arc::default(),
             offline: Arc::default(),
+            limited: Arc::default(),
+            stall: Arc::default(),
         }
     }
 
@@ -62,6 +71,10 @@ impl FakeHttp {
 
 impl Http for FakeHttp {
     fn get(&self, url: &str, if_none_match: Option<&str>) -> Result<Fetched, HttpError> {
+        self.log.lock().unwrap().gets += 1;
+        if let Some(until) = *self.limited.lock().unwrap() {
+            return Err(HttpError::RateLimited { until });
+        }
         if *self.offline.lock().unwrap() {
             return Err(HttpError::Unreachable("connection refused".into()));
         }
@@ -103,6 +116,10 @@ impl Http for FakeHttp {
             .to_vec();
         if !path.ends_with("checksums.txt") {
             self.log.lock().unwrap().assets.push(path.to_string());
+        }
+        if *self.stall.lock().unwrap() {
+            out.write_all(&bytes[..bytes.len() / 2]).unwrap();
+            return Err(HttpError::Unreachable("timed out reading response".into()));
         }
         out.write_all(&bytes).unwrap();
         on_bytes(bytes.len() as u64);
@@ -309,7 +326,7 @@ fn elp_extracts_the_binary_from_its_tarball() {
 fn a_digest_mismatch_installs_nothing_and_keeps_current() {
     let f = Fixture::new();
     f.check(ServerId::Expert, &managed()).unwrap();
-    let before = f.state_bytes("state.json");
+    let before = f.store().state(ServerId::Expert).unwrap();
     f.http.publish("expert", "0.2.6", true);
 
     let result = f.check(ServerId::Expert, &managed());
@@ -318,7 +335,11 @@ fn a_digest_mismatch_installs_nothing_and_keeps_current() {
         "{result:?}"
     );
     assert_eq!(f.dirs("expert"), ["0.2.4"], "no 0.2.6 and no .partial");
-    assert_eq!(f.state_bytes("state.json"), before);
+    let after = f.store().state(ServerId::Expert).unwrap();
+    assert_eq!(
+        (after.current, after.previous),
+        (before.current, before.previous)
+    );
 }
 
 #[test]
@@ -422,10 +443,15 @@ fn report_failed_rolls_back_and_the_bad_version_is_not_retried() {
     );
     assert_eq!(f.dirs("expert"), ["0.2.4", "0.2.5"]);
 
-    let state = f
-        .store()
-        .report_failed(ServerId::Expert, &v("0.2.5"))
-        .unwrap();
+    assert_eq!(
+        f.store()
+            .report_failed(ServerId::Expert, &managed(), &v("0.2.5"))
+            .unwrap(),
+        Reported::RolledBack {
+            current: Some(v("0.2.4"))
+        }
+    );
+    let state = f.store().state(ServerId::Expert).unwrap();
     assert_eq!(state.current, Some(v("0.2.4")));
     assert_eq!(state.previous, None);
     assert_eq!(state.bad, [v("0.2.5")]);
@@ -568,6 +594,231 @@ fn a_path_source_resolves_without_the_store() {
         Ok(Checked::Fixed)
     );
     assert!(f.http.release_requests().is_empty());
+}
+
+#[test]
+fn a_failed_pinned_version_keeps_its_files_and_never_downloads_again() {
+    let f = Fixture::new();
+    let pinned = Source::Pinned(v("0.2.4"));
+    f.check(ServerId::Expert, &pinned).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            f.store()
+                .report_failed(ServerId::Expert, &pinned, &v("0.2.4"))
+                .unwrap(),
+            Reported::Kept
+        );
+        assert_eq!(f.check(ServerId::Expert, &pinned), Ok(Checked::Fixed));
+    }
+    assert_eq!(f.dirs("expert"), ["0.2.4"]);
+    assert!(f.store().state(ServerId::Expert).unwrap().bad.is_empty());
+    assert_eq!(f.http.asset_requests().len(), 1, "one download in all");
+
+    let exe = f.servers.join("expert/0.2.4/expert");
+    let own = Source::Path(exe.clone());
+    assert_eq!(
+        f.store()
+            .report_failed(ServerId::Expert, &own, &v("0.2.4"))
+            .unwrap(),
+        Reported::Kept
+    );
+    assert!(exe.is_file());
+}
+
+#[test]
+fn a_pin_keeps_the_managed_versions_for_the_return_to_managed() {
+    let f = Fixture::new();
+    f.http.publish("expert", "0.2.3", false);
+    f.http.publish("expert", "0.2.4", false);
+    f.check(ServerId::Expert, &managed()).unwrap();
+    f.http.publish("expert", "0.2.5", false);
+    assert_eq!(
+        f.check(ServerId::Expert, &managed()),
+        Ok(installed("0.2.5", Some("0.2.4")))
+    );
+
+    let pinned = Source::Pinned(v("0.2.3"));
+    f.check(ServerId::Expert, &pinned).unwrap();
+    assert_eq!(f.dirs("expert"), ["0.2.3", "0.2.4", "0.2.5"]);
+    let downloads = f.http.asset_requests().len();
+
+    assert_eq!(
+        f.check(ServerId::Expert, &managed()),
+        Ok(Checked::UpToDate {
+            current: v("0.2.5")
+        })
+    );
+    let state = f.store().state(ServerId::Expert).unwrap();
+    assert_eq!(
+        (state.current, state.previous, state.pinned),
+        (Some(v("0.2.5")), Some(v("0.2.4")), None)
+    );
+    assert_eq!(f.dirs("expert"), ["0.2.4", "0.2.5"], "the pin is gone");
+    assert_eq!(
+        f.store()
+            .report_failed(ServerId::Expert, &managed(), &v("0.2.5"))
+            .unwrap(),
+        Reported::RolledBack {
+            current: Some(v("0.2.4"))
+        },
+        "the rollback target survived the pin"
+    );
+    assert_eq!(f.http.asset_requests().len(), downloads, "no download");
+}
+
+#[test]
+fn a_release_that_failed_verification_is_not_downloaded_again_until_it_changes() {
+    let f = Fixture::new();
+    f.check(ServerId::Expert, &managed()).unwrap();
+    f.http.publish("expert", "0.2.6", true);
+    let failed = |r: &Result<Checked, CheckError>| matches!(r, Err(CheckError::Verification { version, .. }) if *version == v("0.2.6"));
+
+    assert!(failed(&f.check(ServerId::Expert, &managed())));
+    let downloads = f.http.asset_requests().len();
+    for _ in 0..3 {
+        assert!(failed(&f.check(ServerId::Expert, &managed())));
+    }
+    assert_eq!(
+        f.http.asset_requests().len(),
+        downloads,
+        "automatic checks skip it"
+    );
+
+    let store = f.store();
+    assert!(failed(&store.check_now(
+        ServerId::Expert,
+        &managed(),
+        &mut |_| {}
+    )));
+    assert_eq!(
+        f.http.asset_requests().len(),
+        downloads + 1,
+        "Check now tries once more"
+    );
+
+    f.http.publish("expert", "0.2.6", false);
+    assert_eq!(
+        f.check(ServerId::Expert, &managed()),
+        Ok(installed("0.2.6", Some("0.2.4"))),
+        "a release with another digest is tried"
+    );
+    assert_eq!(f.store().state(ServerId::Expert).unwrap().rejected, None);
+}
+
+#[test]
+fn a_rate_limit_is_not_offline_and_nothing_is_asked_before_it_lifts() {
+    let f = Fixture::new();
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let until = SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms + 600);
+    *f.http.limited.lock().unwrap() = Some(until);
+    assert_eq!(
+        f.check(ServerId::Expert, &managed()),
+        Err(CheckError::RateLimited { until })
+    );
+    assert_eq!(f.store().rate_limited_until(), Some(until));
+
+    *f.http.limited.lock().unwrap() = None;
+    let gets = f.http.log.lock().unwrap().gets;
+    assert_eq!(
+        f.store().offer(ServerId::Expert, Channel::Stable),
+        Err(CheckError::RateLimited { until })
+    );
+    assert!(matches!(
+        f.check(ServerId::Expert, &managed()),
+        Err(CheckError::RateLimited { .. })
+    ));
+    assert_eq!(
+        f.http.log.lock().unwrap().gets,
+        gets,
+        "another store, as another process would, asks nothing before the reset"
+    );
+
+    std::thread::sleep(until.duration_since(SystemTime::now()).unwrap_or_default());
+    assert_eq!(
+        f.check(ServerId::Expert, &managed()),
+        Ok(installed("0.2.4", None))
+    );
+}
+
+#[test]
+fn a_download_that_stalls_leaves_no_partial_and_can_be_retried() {
+    let f = Fixture::new();
+    *f.http.stall.lock().unwrap() = true;
+    assert!(matches!(
+        f.check(ServerId::Expert, &managed()),
+        Err(CheckError::Offline(_))
+    ));
+    assert!(f.dirs("expert").is_empty(), "no .partial left");
+    *f.http.stall.lock().unwrap() = false;
+    assert_eq!(
+        f.store()
+            .check_now(ServerId::Expert, &managed(), &mut |_| {}),
+        Ok(installed("0.2.4", None))
+    );
+}
+
+#[test]
+fn a_store_waiting_on_another_process_says_so() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(&f.servers).unwrap();
+    let mut holder = std::process::Command::new("perl")
+        .arg("-e")
+        .arg(
+            r#"use Fcntl ":flock"; open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die;
+               $| = 1; print "locked
+"; sleep 1;"#,
+        )
+        .arg(f.servers.join(".lock"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(holder.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert_eq!(
+        line,
+        "locked
+"
+    );
+
+    let started = Instant::now();
+    let mut stages = Vec::new();
+    let result = f
+        .store()
+        .check_updates(ServerId::Expert, &managed(), &mut |stage| {
+            if stages.last() != Some(&stage) {
+                stages.push(stage)
+            }
+        });
+    holder.wait().unwrap();
+    assert_eq!(result, Ok(installed("0.2.4", None)));
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert_eq!(stages.first(), Some(&Stage::Waiting), "{stages:?}");
+    assert!(matches!(stages.get(1), Some(Stage::Downloading { .. })));
+}
+
+#[test]
+fn a_state_file_that_does_not_parse_is_repaired_and_stale_temps_are_removed() {
+    let f = Fixture::new();
+    let dir = f.servers.join("expert");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("state.json"), b"{\"current\": ").unwrap();
+    std::fs::write(dir.join(".state.json.tmp-99999"), b"half").unwrap();
+    assert_eq!(
+        f.check(ServerId::Expert, &managed()),
+        Ok(installed("0.2.4", None))
+    );
+    assert_eq!(
+        f.store().state(ServerId::Expert).unwrap().current,
+        Some(v("0.2.4"))
+    );
+    assert!(!dir.join(".state.json.tmp-99999").exists());
 }
 
 fn make_executable(path: &Path) {

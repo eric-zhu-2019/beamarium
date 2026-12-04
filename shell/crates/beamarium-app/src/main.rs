@@ -73,28 +73,89 @@ pub struct Workspace {
     pub core: Arc<CoreClient>,
     pub servers: Arc<Servers>,
     pub settings_open: bool,
-    /// Frame intervals while the automation socket's frame timer runs.
+    /// Frame intervals and main-thread stalls while the automation socket's frame timer runs.
     pub frames: Option<FrameStats>,
+    /// Which `frames start` the running stall timer belongs to.
+    frames_generation: u64,
+    /// Frames painted since launch, so automation can wait for one before a screenshot.
+    pub paints: u64,
     /// Painted bounds of each region by name, for automation queries.
     pub regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
     first_frame_logged: bool,
 }
 
-/// The longest gap between two painted frames while the window redraws every frame.
-#[derive(Debug, Default, Clone, Copy)]
+/// How often the stall timer asks the main thread to run.
+const STALL_TICK: Duration = Duration::from_millis(8);
+
+/// The longest gap between two painted frames while the window redraws every frame, and the
+/// longest a main-thread timer ran late. A covered window stops drawing, so only the timer
+/// shows a stall then; the frame rate says whether the window drew.
+#[derive(Debug, Clone, Copy)]
 pub struct FrameStats {
+    started: Instant,
     last: Option<Instant>,
     pub count: u64,
     pub max: Duration,
+    pub ticks: u64,
+    pub max_late: Duration,
 }
 
 impl FrameStats {
+    fn new(now: Instant) -> FrameStats {
+        FrameStats {
+            started: now,
+            last: None,
+            count: 0,
+            max: Duration::ZERO,
+            ticks: 0,
+            max_late: Duration::ZERO,
+        }
+    }
+
     fn tick(&mut self, now: Instant) {
         if let Some(last) = self.last {
             self.count += 1;
             self.max = self.max.max(now - last);
         }
         self.last = Some(now);
+    }
+
+    fn late(&mut self, by: Duration) {
+        self.ticks += 1;
+        self.max_late = self.max_late.max(by);
+    }
+
+    pub fn fps(&self, now: Instant) -> f64 {
+        self.count as f64 / (now - self.started).as_secs_f64().max(1e-3)
+    }
+}
+
+impl Workspace {
+    /// Starts the frame timer and a main-thread timer every 8 ms that records how late it
+    /// runs, which is the main thread's stall whether or not the window draws.
+    pub fn start_frames(&mut self, cx: &mut Context<Self>) {
+        self.frames = Some(FrameStats::new(Instant::now()));
+        self.frames_generation += 1;
+        let generation = self.frames_generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let asked = Instant::now();
+                cx.background_executor().timer(STALL_TICK).await;
+                let late = asked.elapsed().saturating_sub(STALL_TICK);
+                let running = this.update(cx, |ws, _| match &mut ws.frames {
+                    Some(frames) if ws.frames_generation == generation => {
+                        frames.late(late);
+                        true
+                    }
+                    _ => false,
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
     }
 }
 
@@ -264,6 +325,7 @@ impl Render for Workspace {
                     |_, _, _| {},
                     move |_, _, window, cx| {
                         entity.update(cx, |ws, _| {
+                            ws.paints += 1;
                             if !ws.first_frame_logged {
                                 ws.first_frame_logged = true;
                                 log_milestone("first_frame");
@@ -366,6 +428,8 @@ fn main() {
                         servers,
                         settings_open: false,
                         frames: None,
+                        frames_generation: 0,
+                        paints: 0,
                         regions: Default::default(),
                         first_frame_logged: false,
                     });

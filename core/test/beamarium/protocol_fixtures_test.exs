@@ -19,6 +19,26 @@ defmodule Beamarium.ProtocolFixturesTest do
     end
   end
 
+  test "a toolchain's otp_major must fit the shell's u8" do
+    frame = fn major ->
+      JSON.encode!(%{
+        "type" => "toolchain",
+        "id" => 1,
+        "project" => "/p",
+        "env" => %{},
+        "otp_major" => major
+      })
+    end
+
+    for major <- [nil, 0, 29, 255] do
+      assert {:ok, %Protocol.Toolchain{otp_major: ^major}} = Protocol.decode(frame.(major))
+    end
+
+    for major <- [-1, 256, 1.5, "29"] do
+      assert {:error, {:bad_message, _}} = Protocol.decode(frame.(major)), inspect(major)
+    end
+  end
+
   test "a frame of an unknown type is an error, not a crash" do
     assert {:error, {:bad_message, _}} = Protocol.decode(~s({"type":"nope"}))
   end

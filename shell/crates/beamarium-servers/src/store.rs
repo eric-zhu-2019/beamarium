@@ -4,13 +4,20 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::github::{Pick, Platform, Release, Releases, parse_release};
 use crate::http::{Fetched, Http, HttpError};
 use crate::install::{self, Download, InstallError, Layout, Stage};
 use crate::state::{
-    Channel, Etag, Resolved, ServerId, ServerKind, ServerState, Source, Unavailable, Version,
+    self, Channel, Etag, RejectReason, Rejected, Resolved, ServerId, ServerKind, ServerState,
+    Source, Unavailable, Version, write_atomically,
 };
+
+/// Where the store remembers GitHub's rate limit, so no process asks again before it lifts.
+const RATE_LIMIT_FILE: &str = "rate-limit.json";
 
 pub struct Store {
     layout: Layout,
@@ -19,6 +26,31 @@ pub struct Store {
     http: Box<dyn Http>,
     /// Installs running in this process, for `resolve`.
     installing: Mutex<HashMap<ServerId, (Version, f32)>>,
+    /// Serializes this process's writes of the rate-limit file.
+    rate_limit: Mutex<()>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RateLimit {
+    until_unix_ms: u64,
+}
+
+/// Why a check runs. Only an explicit one retries a release that failed before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// At start, every 24 hours, or when a workspace needs the server.
+    Automatic,
+    /// The user pressed Check now, Retry, or Download.
+    Explicit,
+}
+
+/// What `report_failed` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reported {
+    /// The version is marked bad and deleted, and `current` is what runs now.
+    RolledBack { current: Option<Version> },
+    /// A pinned or path source: nothing is marked bad, deleted, or downloaded again.
+    Kept,
 }
 
 /// What a check did.
@@ -48,6 +80,10 @@ pub enum CheckError {
     /// The release server or the download did not answer. Logged, never shown, unless
     /// nothing is installed.
     Offline(String),
+    /// GitHub's rate limit. Nothing is asked again before `until`.
+    RateLimited {
+        until: SystemTime,
+    },
     Verification {
         version: Version,
         reason: String,
@@ -63,6 +99,9 @@ impl std::fmt::Display for CheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CheckError::Offline(e) => write!(f, "offline: {e}"),
+            CheckError::RateLimited { until } => {
+                write!(f, "{}", HttpError::RateLimited { until: *until })
+            }
             CheckError::Verification { version, reason } => {
                 write!(f, "{version} failed verification: {reason}")
             }
@@ -96,6 +135,7 @@ impl Store {
             platform,
             http,
             installing: Mutex::default(),
+            rate_limit: Mutex::default(),
         }
     }
 
@@ -180,7 +220,7 @@ impl Store {
         channel: Channel,
     ) -> Result<Result<Offer, Unavailable>, CheckError> {
         let url = self.releases.latest_url(id.kind(), channel);
-        let release = self.release(id, self.http.get(&url, None))?;
+        let release = self.release(id, self.api_get(&url, None))?;
         Ok(match release.pick(id, self.platform) {
             Pick::Build { asset, .. } => Ok(Offer {
                 version: release.version.clone(),
@@ -191,11 +231,33 @@ impl Store {
     }
 
     /// Brings a managed server up to the latest release, or installs a pinned version that is
-    /// missing. Blocks on the network and on the install lock; never call it on the UI thread.
+    /// missing. Skips a release that failed verification or did not run before. Blocks on the
+    /// network and on the install lock; never call it on the UI thread.
     pub fn check_updates(
         &self,
         id: ServerId,
         source: &Source,
+        progress: &mut dyn FnMut(Stage),
+    ) -> Result<Checked, CheckError> {
+        self.check(id, source, Trigger::Automatic, progress)
+    }
+
+    /// `check_updates` for Check now, Retry, and Download: it tries a release that failed
+    /// before once more.
+    pub fn check_now(
+        &self,
+        id: ServerId,
+        source: &Source,
+        progress: &mut dyn FnMut(Stage),
+    ) -> Result<Checked, CheckError> {
+        self.check(id, source, Trigger::Explicit, progress)
+    }
+
+    pub fn check(
+        &self,
+        id: ServerId,
+        source: &Source,
+        trigger: Trigger,
         progress: &mut dyn FnMut(Stage),
     ) -> Result<Checked, CheckError> {
         match source {
@@ -203,19 +265,22 @@ impl Store {
             Source::Pinned(version) if self.layout.is_installed(id, version) => Ok(Checked::Fixed),
             Source::Pinned(version) => {
                 let url = self.releases.tag_url(id.kind(), version);
-                match self.http.get(&url, None) {
+                match self.api_get(&url, None) {
                     Err(HttpError::Status(404)) => Ok(Checked::Unavailable(
                         Unavailable::NoSuchVersion(version.clone()),
                     )),
                     answer => {
                         let release = self.release(id, answer)?;
-                        self.apply(id, &release, None, true, progress)
+                        self.apply(id, &release, None, true, trigger, progress)
                     }
                 }
             }
             Source::Managed { channel } => {
                 let url = self.releases.latest_url(id.kind(), *channel);
-                let state = self.state(id).map_err(local)?;
+                let mut state = self.state(id).map_err(local)?;
+                if state.pinned.is_some() {
+                    state = self.forget_pin(id).map_err(local)?;
+                }
                 let current = state
                     .current
                     .clone()
@@ -224,7 +289,7 @@ impl Store {
                     .etag
                     .filter(|e| e.url == url && current.is_some())
                     .map(|e| e.value);
-                match (self.http.get(&url, etag.as_deref()), current) {
+                match (self.api_get(&url, etag.as_deref()), current) {
                     (Ok(Fetched::NotModified), Some(current)) => Ok(Checked::UpToDate { current }),
                     (answer, _) => {
                         let etag = match &answer {
@@ -233,20 +298,76 @@ impl Store {
                         };
                         let release = self.release(id, answer)?;
                         let etag = etag.map(|value| Etag { url, value });
-                        self.apply(id, &release, etag, false, progress)
+                        self.apply(id, &release, etag, false, trigger, progress)
                     }
                 }
             }
         }
     }
 
-    /// Marks `version` bad, rolls back to the previous version, and deletes the bad one.
-    pub fn report_failed(&self, id: ServerId, version: &Version) -> io::Result<ServerState> {
+    /// Reports that `version` reached `Failed` for a server run from `source`. A managed version
+    /// is marked bad, rolled back to the previous one, and deleted. A pinned or path source is
+    /// the user's choice, so its files stay and nothing downloads again.
+    ///
+    /// Blocks on `servers/.lock`, which another Beamarium process may hold for a whole install.
+    /// Never call it on the UI thread: the app calls `Servers::report_failed`, which runs it on
+    /// that server's worker thread.
+    pub fn report_failed(
+        &self,
+        id: ServerId,
+        source: &Source,
+        version: &Version,
+    ) -> io::Result<Reported> {
+        if !matches!(source, Source::Managed { .. }) {
+            return Ok(Reported::Kept);
+        }
         let _lock = install::lock(&self.layout.root)?;
+        state::remove_stale_temps(&self.layout.server_dir(id))?;
         let mut state = self.state(id)?;
         state.mark_bad(version);
         state.write(&self.layout.state_path(id))?;
         install::prune(&self.layout, id, &state)?;
+        Ok(Reported::RolledBack {
+            current: state.current,
+        })
+    }
+
+    /// When GitHub's rate limit lifts, if a request hit it and it has not lifted yet.
+    pub fn rate_limited_until(&self) -> Option<SystemTime> {
+        let bytes = std::fs::read(self.layout.root.join(RATE_LIMIT_FILE)).ok()?;
+        let limit: RateLimit = serde_json::from_slice(&bytes).ok()?;
+        let until = UNIX_EPOCH + Duration::from_millis(limit.until_unix_ms);
+        (until > SystemTime::now()).then_some(until)
+    }
+
+    /// A release API request, unless GitHub's rate limit has not lifted yet.
+    fn api_get(&self, url: &str, if_none_match: Option<&str>) -> Result<Fetched, HttpError> {
+        if let Some(until) = self.rate_limited_until() {
+            return Err(HttpError::RateLimited { until });
+        }
+        let answer = self.http.get(url, if_none_match);
+        if let Err(HttpError::RateLimited { until }) = &answer {
+            let until_unix_ms = until
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let bytes = serde_json::to_vec(&RateLimit { until_unix_ms }).expect("serializes");
+            let _guard = self.rate_limit.lock().unwrap();
+            if let Err(e) = write_atomically(&self.layout.root.join(RATE_LIMIT_FILE), &bytes) {
+                eprintln!("beamarium: cannot record the rate limit: {e}");
+            }
+        }
+        answer
+    }
+
+    /// Drops the pinned version from the state and the disk once the source is managed again.
+    fn forget_pin(&self, id: ServerId) -> io::Result<ServerState> {
+        let _lock = install::lock(&self.layout.root)?;
+        let mut state = self.state(id)?;
+        if state.pinned.take().is_some() {
+            state.write(&self.layout.state_path(id))?;
+            install::prune(&self.layout, id, &state)?;
+        }
         Ok(state)
     }
 
@@ -262,6 +383,7 @@ impl Store {
             Ok(Fetched::NotModified) => {
                 Err(CheckError::Offline("304 without a current version".into()))
             }
+            Err(HttpError::RateLimited { until }) => Err(CheckError::RateLimited { until }),
             Err(e) => Err(CheckError::Offline(e.to_string())),
         }
     }
@@ -279,6 +401,7 @@ impl Store {
         release: &Release,
         etag: Option<Etag>,
         pinned: bool,
+        trigger: Trigger,
         progress: &mut dyn FnMut(Stage),
     ) -> Result<Checked, CheckError> {
         let (asset, packaging, checksums) = match release.pick(id, self.platform) {
@@ -290,7 +413,13 @@ impl Store {
             Pick::NoBuild { oldest } => return Ok(Checked::Unavailable(self.no_build(id, oldest))),
         };
         let version = &release.version;
-        let _lock = install::lock(&self.layout.root).map_err(local)?;
+        let digest = asset
+            .sha256
+            .map(|d| install::hex(&d))
+            .unwrap_or_else(|| "none".into());
+        let _lock = install::lock_or_wait(&self.layout.root, &mut || progress(Stage::Waiting))
+            .map_err(local)?;
+        state::remove_stale_temps(&self.layout.server_dir(id)).map_err(local)?;
         let state_path = self.layout.state_path(id);
         let mut state = self.state(id).map_err(local)?;
         let installed = |v: &Option<Version>| {
@@ -305,14 +434,31 @@ impl Store {
                 current: state.current,
             });
         }
-        if installed(&state.current) {
+        if !pinned && installed(&state.current) {
             state.etag = etag.or(state.etag);
             state.write(&state_path).map_err(local)?;
             return Ok(Checked::UpToDate {
                 current: version.clone(),
             });
         }
-        if !installed(&state.previous) {
+        if let Some(rejected) = &state.rejected
+            && trigger == Trigger::Automatic
+            && rejected.version == *version
+            && rejected.sha256 == digest
+        {
+            let reason = "failed before; skipped until the release changes".to_string();
+            return Err(match rejected.reason {
+                RejectReason::Verification => CheckError::Verification {
+                    version: version.clone(),
+                    reason,
+                },
+                RejectReason::Broken => CheckError::Broken {
+                    version: version.clone(),
+                    reason,
+                },
+            });
+        }
+        if !self.layout.is_installed(id, version) {
             self.installing
                 .lock()
                 .unwrap()
@@ -339,22 +485,58 @@ impl Store {
             self.installing.lock().unwrap().remove(&id);
             if let Err(e) = result {
                 let _ = install::remove_partials(&self.layout.server_dir(id));
+                let reject = |reason| {
+                    let mut state = state.clone();
+                    state.rejected = Some(Rejected {
+                        version: version.clone(),
+                        sha256: digest.clone(),
+                        reason,
+                    });
+                    if let Err(e) = state.write(&state_path) {
+                        eprintln!("beamarium: cannot record the failed {id} {version}: {e}");
+                    }
+                };
                 return Err(match e {
+                    InstallError::Download(HttpError::RateLimited { until }) => {
+                        CheckError::RateLimited { until }
+                    }
                     InstallError::Download(e) => CheckError::Offline(e.to_string()),
-                    InstallError::Verification(reason) => CheckError::Verification {
-                        version: version.clone(),
-                        reason,
-                    },
-                    InstallError::Broken(reason) => CheckError::Broken {
-                        version: version.clone(),
-                        reason,
-                    },
+                    InstallError::Verification(reason) => {
+                        reject(RejectReason::Verification);
+                        CheckError::Verification {
+                            version: version.clone(),
+                            reason,
+                        }
+                    }
+                    InstallError::Broken(reason) => {
+                        reject(RejectReason::Broken);
+                        CheckError::Broken {
+                            version: version.clone(),
+                            reason,
+                        }
+                    }
                     InstallError::Io(e) => local(e),
                 });
             }
         }
+        if state
+            .rejected
+            .as_ref()
+            .is_some_and(|r| r.version == *version)
+        {
+            state.rejected = None;
+        }
+        if pinned {
+            state.pinned = Some(version.clone());
+            state.write(&state_path).map_err(local)?;
+            return Ok(Checked::Installed {
+                version: version.clone(),
+                previous: None,
+            });
+        }
         let previous = state.current.clone();
         state.promote(version.clone());
+        state.pinned = None;
         state.etag = etag;
         state.write(&state_path).map_err(local)?;
         install::prune(&self.layout, id, &state).map_err(local)?;

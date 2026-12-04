@@ -48,7 +48,7 @@ Tests alone are not sufficient verification. A PR is verified only when its unit
   - [ ] E6 after E5. It needs the agent and `ProjectNode` from E5.
   - [ ] E7 after E6. It needs saves from E3 and `ProjectNode` from E5.
 - [ ] Hold the file boundaries.
-  - [ ] E2a touches only `shell/crates/beamarium-servers/**`, `shell/crates/beamarium-drive/src/fake_releases.rs`, `shell/crates/beamarium-app/src/servers_view.rs`, `core/lib/beamarium/toolchain.ex`, and the `toolchain_env` message in `shell/crates/beamarium-protocol/**`.
+  - [ ] E2a touches only `shell/crates/beamarium-servers/**`, `shell/crates/beamarium-drive/src/fake_releases.rs`, `shell/crates/beamarium-drive/src/servers.rs`, `shell/crates/beamarium-drive/src/perf_servers.rs`, `shell/crates/beamarium-app/src/servers.rs`, `shell/crates/beamarium-app/src/servers_view.rs`, `shell/crates/beamarium-app/tests/servers.rs`, `core/lib/beamarium/toolchain.ex`, and the `toolchain_env` message in `shell/crates/beamarium-protocol/**`, `core/lib/beamarium/protocol.ex`, and `core/lib/beamarium/protocol_server.ex`.
   - [ ] E2 touches only `shell/crates/beamarium-lsp/**`, `spikes/p2-lsp/**`, and its own section of `docs/experiments.md`.
   - [ ] E3 touches only `shell/crates/beamarium-buffers/**`, `shell/crates/beamarium-app/src/editor/**`, `shell/crates/beamarium-app/src/tree/**`, and `core/lib/beamarium/workspace*`.
   - [ ] E5 touches only `core/lib/beamarium/project_node.ex`, `core/lib/beamarium/agent.ex`, `core/priv/agent/**`, `shell/crates/beamarium-app/src/runtime/**`, and node messages in `shell/crates/beamarium-protocol/**`.

@@ -33,14 +33,16 @@ fn settings_source(id: ServerId) -> Source {
 fn check(id: ServerId, source: &Source) -> Result<(), String> {
     let store = store()?;
     let mut last = None;
-    let result = store.check_updates(id, source, &mut |stage| {
-        if let Stage::Downloading { version, fraction } = &stage {
+    let result = store.check_now(id, source, &mut |stage| match &stage {
+        Stage::Waiting => eprintln!("waiting for another Beamarium process to install"),
+        Stage::Downloading { version, fraction } => {
             let tenth = (fraction * 10.0) as u8;
             if last != Some(tenth) {
                 last = Some(tenth);
                 eprintln!("downloading {id} {version} {}%", tenth * 10);
             }
         }
+        Stage::Verifying { .. } => {}
     });
     match result {
         Ok(checked) => {
@@ -66,9 +68,13 @@ pub fn main(words: &[&str]) -> Result<(), String> {
         }
         ["report-failed", spec, version] => {
             let version = Version::parse(version)?;
-            let state = store()?
-                .report_failed(id(spec)?, &version)
+            let id = id(spec)?;
+            let store = store()?;
+            let reported = store
+                .report_failed(id, &settings_source(id), &version)
                 .map_err(|e| e.to_string())?;
+            eprintln!("{reported:?}");
+            let state = store.state(id).map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string(&state).expect("state serializes")
