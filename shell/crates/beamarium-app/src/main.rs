@@ -18,7 +18,7 @@ use beamarium_app::log_milestone;
 use beamarium_app::servers::{Button as ItemButton, ServerHost, Servers};
 use beamarium_app::workspace_lock::{self, Claim};
 use beamarium_lsp::{Binary, Config, Host, LspClient, Published, Status as LspStatus};
-use beamarium_protocol::{Project, ProjectKind};
+use beamarium_protocol::{Project, ProjectKind, ToShell};
 use beamarium_servers::{ServerKind, Settings};
 use editor::EditorPane;
 use editor::watch::Watch;
@@ -33,6 +33,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_component::{ActiveTheme as _, Root, Sizable as _};
 use runtime::RuntimePanel;
+use runtime::diagram_tabs::DiagramTabs;
 use tree::FileTree;
 
 actions!(beamarium, [Quit, RestartCore, OpenSettings, Save]);
@@ -107,6 +108,7 @@ pub struct Workspace {
     pub editor: Entity<EditorPane>,
     pub tree: Entity<FileTree>,
     pub runtime: Entity<RuntimePanel>,
+    pub diagrams: Entity<DiagramTabs>,
     /// Watches the workspace folder until the window closes. `None` if watching failed.
     watch: Option<Rc<Watch>>,
 }
@@ -206,6 +208,8 @@ impl Workspace {
                 let connected = matches!(status, CoreStatus::Connected { .. });
                 self.runtime
                     .update(cx, |panel, cx| panel.core_status(connected, cx));
+                self.diagrams
+                    .update(cx, |d, cx| d.core_status(connected, cx));
                 self.status = status;
             }
             CoreUpdate::Workspace(projects) => {
@@ -220,7 +224,8 @@ impl Workspace {
                 // The panel shows the first project's node until the window can pick one.
                 let first = projects.first().map(|p| p.path.clone());
                 self.runtime
-                    .update(cx, |panel, cx| panel.set_project(first, cx));
+                    .update(cx, |panel, cx| panel.set_project(first.clone(), cx));
+                self.diagrams.update(cx, |d, cx| d.set_project(first, cx));
                 self.projects = Some(projects);
             }
             CoreUpdate::Toolchain(toolchain) => {
@@ -234,8 +239,19 @@ impl Workspace {
                 }
                 self.envs.insert(toolchain.project, toolchain.env);
             }
+            CoreUpdate::Runtime(
+                msg @ (ToShell::Snapshot { .. } | ToShell::Diff { .. } | ToShell::Ended { .. }),
+            ) => {
+                self.diagrams.update(cx, |d, cx| d.message(&msg, cx));
+                return;
+            }
             CoreUpdate::Runtime(msg) => {
+                let node = matches!(msg, ToShell::Node { .. });
                 self.runtime.update(cx, |panel, cx| panel.message(msg, cx));
+                if node {
+                    let up = self.runtime.read(cx).model.up_node().map(str::to_string);
+                    self.diagrams.update(cx, |d, cx| d.node(up, cx));
+                }
                 return;
             }
         }
@@ -449,13 +465,23 @@ impl Render for Workspace {
                     .map(|notice| div().px_2().text_sm().child(notice)),
             )
             .child(self.tree.clone());
-        let pane = editor_content.is_none().then(|| self.editor.clone());
+        let diagram = self.diagrams.read(cx).shown_view();
+        let pane = editor_content.is_none().then(|| match diagram {
+            Some(view) => self.region("diagram").flex_1().min_h_0().child(view),
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.editor.clone()),
+        });
         let editor = self
             .region("editor")
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
+            .child(self.diagrams.clone())
             .children(prompt)
             .children(editor_content)
             .children(pane);
@@ -672,14 +698,18 @@ fn main() {
                         );
                         pane
                     });
+                    let runtime = cx.new(|cx| RuntimePanel::new(core.clone(), cx));
+                    let diagrams = cx.new(|_| DiagramTabs::new(core.clone(), runtime.downgrade()));
+                    runtime.update(cx, |panel, _| panel.diagrams = Some(diagrams.clone()));
                     let open: tree::OpenFile = Rc::new({
                         let editor = editor.clone();
+                        let diagrams = diagrams.clone();
                         move |path, window, cx| {
+                            diagrams.update(cx, |d, cx| d.show(None, cx));
                             editor.update(cx, |pane, cx| pane.open(path, window, cx))
                         }
                     });
                     let tree = cx.new(|cx| FileTree::new(folder, open, cx));
-                    let runtime = cx.new(|cx| RuntimePanel::new(core.clone(), cx));
                     let ws = cx.new(|_| Workspace {
                         status: CoreStatus::Starting,
                         projects: None,
@@ -700,6 +730,7 @@ fn main() {
                         editor,
                         tree,
                         runtime,
+                        diagrams,
                         watch,
                     });
                     workspace = Some(ws.clone());

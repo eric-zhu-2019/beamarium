@@ -6,6 +6,7 @@
 //! that is up now, so nothing from before a restart is ever shown.
 
 mod detail;
+pub mod diagram_tabs;
 mod procs;
 
 use std::cell::RefCell;
@@ -20,7 +21,7 @@ use beamarium_protocol::{ToCore, ToShell};
 use gpui::{
     App, AppContext as _, Bounds, Context, Div, ElementId, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
-    Window, canvas, div,
+    Window, canvas, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
@@ -415,6 +416,8 @@ pub struct RuntimePanel {
     /// Painted bounds of the panel's buttons and process rows, for automation.
     pub regions: Regions,
     pub perf: Perf,
+    /// The diagram tabs, which hold the cluster miniature this panel shows.
+    pub diagrams: Option<Entity<diagram_tabs::DiagramTabs>>,
 }
 
 impl RuntimePanel {
@@ -438,6 +441,7 @@ impl RuntimePanel {
             attach: None,
             regions: Rc::default(),
             perf: Perf::default(),
+            diagrams: None,
         }
     }
 
@@ -601,6 +605,7 @@ impl Render for RuntimePanel {
         self.regions.borrow_mut().clear();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let border = theme.border;
         let buttons = self.model.buttons().iter().map(|&button| {
             region(&self.regions, format!("runtime_{}", button.key())).child(
                 Button::new(ElementId::Name(format!("runtime-{}", button.key()).into()))
@@ -666,6 +671,31 @@ impl Render for RuntimePanel {
         let detail = shown
             .then(|| self.model.detail.as_ref().map(|d| detail::view(d, cx)))
             .flatten();
+        let diagrams = shown.then(|| self.diagrams.clone()).flatten();
+        let miniature = diagrams
+            .as_ref()
+            .and_then(|d| d.read(cx).miniature())
+            .map(|mini| {
+                region(&self.regions, "runtime_cluster".into())
+                    .h(px(130.))
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(border)
+                    .overflow_hidden()
+                    .child(mini)
+            });
+        let tree_button = diagrams.map(|diagrams| {
+            region(&self.regions, "runtime_tree".into()).child(
+                Button::new("runtime-tree")
+                    .label("Supervision tree")
+                    .xsmall()
+                    .outline()
+                    .on_click(move |_, _, cx| {
+                        diagrams.update(cx, |d, cx| d.open_tree(None, diagram_tabs::PAGE_SIZE, cx))
+                    }),
+            )
+        });
         let entity = cx.entity();
 
         div()
@@ -683,8 +713,9 @@ impl Render for RuntimePanel {
                     .node_text()
                     .map(|t| div().text_xs().text_color(muted).truncate().child(t)),
             )
-            .child(div().flex().gap_1().children(buttons))
+            .child(div().flex().gap_1().children(buttons).children(tree_button))
             .children(attach)
+            .children(miniature)
             .children(log_tail)
             .children(list)
             .children(detail)

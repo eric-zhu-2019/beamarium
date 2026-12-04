@@ -470,6 +470,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "beamarium-buffers",
+ "beamarium-diagrams",
  "beamarium-lsp",
  "beamarium-protocol",
  "beamarium-servers",
@@ -500,6 +501,15 @@ dependencies = [
  "ropey",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "beamarium-diagrams"
+version = "0.1.0"
+dependencies = [
+ "beamarium-protocol",
+ "gpui-pre",
+ "serde_json",
 ]
 
 [[package]]

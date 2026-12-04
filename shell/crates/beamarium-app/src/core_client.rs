@@ -43,7 +43,8 @@ pub enum CoreUpdate {
     Status(CoreStatus),
     Workspace(Vec<Project>),
     Toolchain(Toolchain),
-    /// A `node`, `proc_list`, or `proc_view` message, for the runtime panel.
+    /// A `node`, `proc_list`, or `proc_view` message for the runtime panel, or a `snapshot`,
+    /// `diff`, or `ended` message for the diagrams.
     Runtime(ToShell),
 }
 
@@ -523,7 +524,12 @@ impl Supervisor {
             Event::Message {
                 conn,
                 msg:
-                    msg @ (ToShell::Node { .. } | ToShell::ProcList { .. } | ToShell::ProcView { .. }),
+                    msg @ (ToShell::Node { .. }
+                    | ToShell::ProcList { .. }
+                    | ToShell::ProcView { .. }
+                    | ToShell::Snapshot { .. }
+                    | ToShell::Diff { .. }
+                    | ToShell::Ended { .. }),
             } if self.is_current(conn) => {
                 (self.on_update)(CoreUpdate::Runtime(msg));
                 None

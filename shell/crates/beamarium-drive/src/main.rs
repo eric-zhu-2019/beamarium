@@ -3,6 +3,7 @@
 
 mod fake_releases;
 mod perf_diagnostics;
+mod perf_diagrams;
 mod perf_lsp;
 mod perf_runtime;
 mod perf_servers;
@@ -41,7 +42,7 @@ commands:
   query <what>                    status, title, notice, regions, projects, core_pid,
                                   socket_dir, actions, servers, lsp, prompt, settings,
                                   frames, paints, editor, problems, tree, runtime,
-                                  or state
+                                  diagrams, or state
   press <server> <button>         server expert or elp; button download, use-my-own,
                                   check-now, retry, restart-to-update, choose-binary,
                                   view-log, restart
@@ -65,6 +66,20 @@ commands:
                                   cycles and 20 completions, checked against Expert's time
   run perf-runtime start|refresh  the E5 perf probe: 10 Starts of the open project, or 20
                                   refreshes of its process list, checked against budgets
+  run perf-diagrams               the E6 perf probe, on a shell showing fixtures/many_procs:
+                                  20 tree refreshes, 10 opens of a 500-vertex tree, and a
+                                  5 s pan, checked against budgets
+  diagram open cluster|tree [<app>|- [page size]]|neighborhood <name|pid>
+                                  open a diagram tab, or show the open one of that kind
+  diagram show editor|<index>     show the editor or a diagram tab; also close <index>
+  diagram toggle-dir              flip the shown tree between left to right and top down
+  diagram click <id|label|pid>    click a painted card of the shown diagram
+  diagram center <id|label|pid>   window coordinates of a painted card's center
+  diagram panbench <secs>         pan the shown diagram in a circle, timing each frame
+  wheel <x> <y> <dy>              a scroll wheel event at window coordinates
+  drag <x0> <y0> <x1> <y1>        press, move with the button held, and release
+  wait-diagram <what> [secs]      wait until the shown diagram has `vertices>=N`,
+                                  `seq>=N`, `flash`, or `card=<label>`
   runtime <button>                press start, attach, stop, detach, connect, or refresh
   runtime sort <key>              sort the process list by memory, mailbox, or reductions
   runtime select <name|pid>       click a process row
@@ -146,6 +161,12 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
         ["run", "perf-typing", file] => perf_typing::main(socket, file),
         ["run", "perf-diagnostics", file] => perf_diagnostics::main(socket, file),
         ["run", "perf-runtime", what] => perf_runtime::main(socket, what),
+        ["run", "perf-diagrams"] => perf_diagrams::main(socket),
+        ["wait-diagram", what] => wait_diagram(socket, what, Duration::from_secs(60)),
+        ["wait-diagram", what, secs] => {
+            let secs = secs.parse().map_err(|_| format!("bad timeout {secs:?}"))?;
+            wait_diagram(socket, what, Duration::from_secs(secs))
+        }
         ["wait-runtime", what] => wait_runtime(socket, what, Duration::from_secs(120)),
         ["wait-runtime", what, secs] => {
             let secs = secs.parse().map_err(|_| format!("bad timeout {secs:?}"))?;
@@ -167,7 +188,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
             "dispatch" | "key" | "post-key" | "click" | "resize" | "query" | "window-id" | "press"
             | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate"
             | "click-tree" | "open" | "type" | "goto" | "keylat" | "move" | "point" | "lang"
-            | "runtime",
+            | "runtime" | "diagram" | "wheel" | "drag",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),
@@ -211,6 +232,55 @@ fn wait_runtime(socket: &Path, what: &str, timeout: Duration) -> Result<(), Stri
         state => s["state"]["state"] == state,
     })?;
     print(format!("runtime {what}: {}", state["status"]))
+}
+
+/// A test on the shown diagram tab.
+type TabTest = Box<dyn Fn(&serde_json::Value) -> bool>;
+
+fn wait_diagram(socket: &Path, what: &str, timeout: Duration) -> Result<(), String> {
+    let at_least = |key: &'static str, rest: &str| -> Result<TabTest, String> {
+        let n: u64 = rest.parse().map_err(|_| format!("bad count {rest:?}"))?;
+        Ok(Box::new(move |t| t[key].as_u64() >= Some(n)))
+    };
+    let done: TabTest = match what.split_once(">=") {
+        Some(("vertices", n)) => at_least("vertices", n)?,
+        Some(("seq", n)) => at_least("seq", n)?,
+        _ if what == "flash" => {
+            Box::new(|t| t["flashing"].as_array().is_some_and(|f| !f.is_empty()))
+        }
+        _ => match what.strip_prefix("card=") {
+            Some(label) => {
+                let label = label.to_string();
+                Box::new(move |t| {
+                    t["cards"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().any(|c| c["label"] == label.as_str()))
+                })
+            }
+            None => return Err(format!("wait-diagram cannot wait for {what:?}")),
+        },
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        let state: serde_json::Value =
+            serde_json::from_str(&request(socket, "query diagrams", REPLY_TIMEOUT)?)
+                .map_err(|e| e.to_string())?;
+        let tab = state["tabs"]
+            .as_array()
+            .and_then(|tabs| tabs.iter().find(|t| t["shown"] == true));
+        if let Some(tab) = tab
+            && done(tab)
+        {
+            return print(format!(
+                "diagram {what}: {} vertices, seq {}",
+                tab["vertices"], tab["seq"]
+            ));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("no {what} within {timeout:?}"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn print(line: String) -> Result<(), String> {

@@ -16,13 +16,15 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
     AnyWindowHandle, App, Entity, Focusable as _, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent, Window,
+    point, px, size,
 };
 use gpui_component::input::RopeExt as _;
 use serde_json::json;
 
 use crate::Workspace;
 use crate::runtime::PanelButton;
+use crate::runtime::diagram_tabs::PAGE_SIZE;
 
 type Request = (String, mpsc::Sender<String>);
 
@@ -380,6 +382,27 @@ fn execute(
         }
         ["runtime", button] => click_runtime(window, workspace, &format!("runtime_{button}"), cx),
         ["query", "runtime"] => Ok(runtime_state(workspace.read(cx), cx).to_string()),
+        ["query", "diagrams"] => Ok(diagrams_state(workspace.read(cx), cx).to_string()),
+        ["diagram", rest @ ..] => diagram(rest, window, workspace, cx),
+        ["wheel", x, y, dy] => {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(number(x)?), px(number(y)?)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(number(dy)?))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            Ok("ok".into())
+        }
+        ["drag", x0, y0, x1, y1] => {
+            let (a, b) = (
+                point(px(number(x0)?), px(number(y0)?)),
+                point(px(number(x1)?), px(number(y1)?)),
+            );
+            drag(window, a, b, cx);
+            Ok("ok".into())
+        }
         ["query", what] => query(what, window, workspace.read(cx), cx),
         _ => Err(format!("unknown command {line:?}")),
     }
@@ -523,6 +546,136 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
         _ => return Err(format!("unknown query {what:?}")),
     };
     Ok(value.to_string())
+}
+
+fn diagram(
+    words: &[&str],
+    window: &mut Window,
+    workspace: &Entity<Workspace>,
+    cx: &mut App,
+) -> Result<String, String> {
+    let tabs = workspace.read(cx).diagrams.clone();
+    match words {
+        ["open", "cluster"] => tabs.update(cx, |t, cx| t.open_cluster(cx)),
+        ["open", "tree"] => tabs.update(cx, |t, cx| t.open_tree(None, PAGE_SIZE, cx)),
+        ["open", "tree", app, rest @ ..] => {
+            let page_size = match rest {
+                [] => PAGE_SIZE,
+                [n] => n.parse().map_err(|_| format!("bad page size {n:?}"))?,
+                _ => return Err("diagram open tree <app|-> [page size]".into()),
+            };
+            let app = (*app != "-").then(|| app.to_string());
+            tabs.update(cx, |t, cx| t.open_tree(app, page_size, cx))
+        }
+        ["open", "neighborhood", who] => {
+            let panel = workspace.read(cx).runtime.read(cx);
+            let (pid, label) = panel
+                .model
+                .list
+                .iter()
+                .flat_map(|l| l.rows.iter())
+                .find(|r| r.name == *who || r.pid == *who)
+                .map(|r| (r.pid.clone(), r.name.clone()))
+                .unwrap_or_else(|| (who.to_string(), who.to_string()));
+            tabs.update(cx, |t, cx| t.open_neighborhood(pid, label, cx))
+        }
+        ["show", "editor"] => tabs.update(cx, |t, cx| t.show(None, cx)),
+        ["show", i] => {
+            let i = i.parse().map_err(|_| format!("bad tab {i:?}"))?;
+            tabs.update(cx, |t, cx| t.show(Some(i), cx))
+        }
+        ["close", i] => {
+            let i = i.parse().map_err(|_| format!("bad tab {i:?}"))?;
+            tabs.update(cx, |t, cx| t.close(i, cx))
+        }
+        ["toggle-dir"] => tabs.update(cx, |t, cx| t.toggle_dir(cx)),
+        ["panbench", secs] => {
+            let secs = number(secs)?;
+            let view = tabs.read(cx).shown_view().ok_or("no diagram is shown")?;
+            view.update(cx, |v, cx| v.pan_bench(secs, cx));
+        }
+        [verb @ ("click" | "center"), who] => {
+            let view = tabs.read(cx).shown_view().ok_or("no diagram is shown")?;
+            let center = view
+                .read(cx)
+                .hit(who)
+                .ok_or_else(|| format!("no card {who:?} is painted"))?
+                .center();
+            if *verb == "click" {
+                let area = workspace.read(cx).regions.borrow().get("diagram").copied();
+                if area.is_some_and(|a| !a.contains(&center)) {
+                    return Err(format!("card {who:?} is outside the visible diagram"));
+                }
+                click(window, center, Modifiers::default(), cx);
+            }
+            return Ok(format!("{} {}", f32::from(center.x), f32::from(center.y)));
+        }
+        _ => return Err(format!("unknown diagram command {words:?}")),
+    }
+    Ok("ok".into())
+}
+
+fn diagrams_state(ws: &Workspace, cx: &App) -> serde_json::Value {
+    let tabs = ws.diagrams.read(cx);
+    json!({
+        "tabs": tabs.tab_views().map(|(kind, title, view, shown)| {
+            let mut v = view.read(cx).describe();
+            v["kind"] = json!(format!("{kind:?}"));
+            v["title"] = json!(title);
+            v["shown"] = json!(shown);
+            v
+        }).collect::<Vec<_>>(),
+        "miniature": tabs.miniature().map(|m| m.read(cx).describe()),
+        "area": ws.regions.borrow().get("diagram").map(|b| {
+            [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from)
+        }),
+    })
+}
+
+/// A press at `from`, ten moves with the button held, and a release at `to`.
+fn drag(
+    window: &mut Window,
+    from: gpui::Point<gpui::Pixels>,
+    to: gpui::Point<gpui::Pixels>,
+    cx: &mut App,
+) {
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: from,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: from,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    for i in 1..=10 {
+        let t = i as f32 / 10.;
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: from + (to - from) * t,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: to,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }),
+        cx,
+    );
 }
 
 fn parse_modifiers(words: &[&str]) -> Result<Modifiers, String> {
