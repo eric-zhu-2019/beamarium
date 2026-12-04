@@ -18,6 +18,7 @@ use gpui::{
     AnyWindowHandle, App, Entity, Focusable as _, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px, size,
 };
+use gpui_component::input::RopeExt as _;
 use serde_json::json;
 
 use crate::Workspace;
@@ -168,9 +169,64 @@ fn execute(
             });
             Ok("ok".into())
         }
-        ["click", x, y] => {
-            click(window, point(px(number(x)?), px(number(y)?)), cx);
+        ["click", x, y, modifiers @ ..] => {
+            let modifiers = parse_modifiers(modifiers)?;
+            click(window, point(px(number(x)?), px(number(y)?)), modifiers, cx);
             Ok("ok".into())
+        }
+        ["move", x, y, modifiers @ ..] => {
+            let modifiers = parse_modifiers(modifiers)?;
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(number(x)?), px(number(y)?)),
+                    modifiers,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            Ok("ok".into())
+        }
+        ["point", line, column] => {
+            let line: u32 = line.parse().map_err(|_| format!("bad line {line:?}"))?;
+            let column: u32 = column
+                .parse()
+                .map_err(|_| format!("bad column {column:?}"))?;
+            let state = workspace.read(cx).editor.read(cx).active_state().cloned();
+            let state = state.ok_or("no file is open")?.read(cx);
+            let offset = state
+                .text()
+                .position_to_offset(&gpui_component::input::Position::new(line, column));
+            let bounds = state
+                .range_to_bounds(&(offset..offset + 1))
+                .ok_or("that position is not on screen")?;
+            let center = bounds.center();
+            Ok(format!("{} {}", f32::from(center.x), f32::from(center.y)))
+        }
+        ["lang", "reset"] => {
+            workspace.update(cx, |ws, cx| {
+                ws.editor.update(cx, |pane, _| pane.perf.clear_language())
+            });
+            Ok("ok".into())
+        }
+        ["query", "problems"] => {
+            let rows = workspace.update(cx, |ws, cx| {
+                let root = ws.root.clone();
+                ws.editor.update(cx, |pane, _| {
+                    pane.problems()
+                        .into_iter()
+                        .map(|p| {
+                            json!({
+                                "path": p.path.strip_prefix(&root).unwrap_or(&p.path),
+                                "line": p.line,
+                                "column": p.column,
+                                "severity": p.severity,
+                                "message": p.message,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
+            Ok(json!(rows).to_string())
         }
         ["click-tree", path] => {
             let ws = workspace.read(cx);
@@ -178,7 +234,7 @@ fn execute(
             let bounds = ws.tree.read(cx).row_bounds.borrow().get(&path).copied();
             let bounds =
                 bounds.ok_or_else(|| format!("no visible tree row for {}", path.display()))?;
-            click(window, bounds.center(), cx);
+            click(window, bounds.center(), Modifiers::default(), cx);
             Ok("ok".into())
         }
         ["open", path] => {
@@ -408,10 +464,34 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
     Ok(value.to_string())
 }
 
-fn click(window: &mut Window, position: gpui::Point<gpui::Pixels>, cx: &mut App) {
+fn parse_modifiers(words: &[&str]) -> Result<Modifiers, String> {
+    let mut modifiers = Modifiers::default();
+    for word in words {
+        match *word {
+            "cmd" => modifiers.platform = true,
+            "shift" => modifiers.shift = true,
+            "alt" => modifiers.alt = true,
+            "ctrl" => modifiers.control = true,
+            _ => {
+                return Err(format!(
+                    "no modifier {word:?}; use cmd, shift, alt, or ctrl"
+                ));
+            }
+        }
+    }
+    Ok(modifiers)
+}
+
+fn click(
+    window: &mut Window,
+    position: gpui::Point<gpui::Pixels>,
+    modifiers: Modifiers,
+    cx: &mut App,
+) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position,
+            modifiers,
             ..Default::default()
         }),
         cx,
@@ -420,7 +500,7 @@ fn click(window: &mut Window, position: gpui::Point<gpui::Pixels>, cx: &mut App)
         PlatformInput::MouseDown(MouseDownEvent {
             button: MouseButton::Left,
             position,
-            modifiers: Modifiers::default(),
+            modifiers,
             click_count: 1,
             first_mouse: false,
         }),
@@ -430,7 +510,7 @@ fn click(window: &mut Window, position: gpui::Point<gpui::Pixels>, cx: &mut App)
         PlatformInput::MouseUp(MouseUpEvent {
             button: MouseButton::Left,
             position,
-            modifiers: Modifiers::default(),
+            modifiers,
             click_count: 1,
         }),
         cx,
@@ -455,9 +535,44 @@ fn editor(ws: &Workspace, window: &Window, cx: &App) -> serde_json::Value {
         .collect();
     let active = pane.active_state().map(|state| {
         let state = state.read(cx);
+        let text = state.text();
+        let at = |offset: usize| {
+            let p = text.offset_to_position(offset);
+            json!([p.line, p.character])
+        };
+        let diagnostics: Vec<_> = state
+            .diagnostics()
+            .map(|set| {
+                set.iter()
+                    .map(|entry| {
+                        json!({
+                            "start": at(entry.range.start),
+                            "end": at(entry.range.end),
+                            "text": text.slice(entry.range.clone()).to_string(),
+                            "message": entry.message.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hover = state.hover_popover().map(|popover| {
+            json!({
+                "range": [at(popover.symbol_range.start), at(popover.symbol_range.end)],
+                "contents": serde_json::to_value(&popover.hover.contents).unwrap_or_default(),
+            })
+        });
+        let menu = state.completion_menu_state();
+        let cursor = state.cursor_position();
         json!({
-            "len": state.text().len(),
+            "len": text.len(),
             "focused": state.focus_handle(cx).is_focused(window),
+            "cursor": [cursor.line, cursor.character],
+            "diagnostics": diagnostics,
+            "hover": hover,
+            "completion": {
+                "open": menu.open,
+                "labels": menu.items.iter().take(50).map(|i| i.label.clone()).collect::<Vec<_>>(),
+            },
         })
     });
     let stats = |samples: &std::collections::VecDeque<f64>| {
@@ -473,6 +588,11 @@ fn editor(ws: &Workspace, window: &Window, cx: &App) -> serde_json::Value {
         "open_ms": pane.perf.open_ms,
         "keys": stats(&pane.perf.key_ms),
         "key_cpu": stats(&pane.perf.key_cpu_ms),
+        "diagnostics_ms": stats(&pane.perf.diagnostics_ms),
+        "diagnostics_server_ms": stats(&pane.perf.diagnostics_server_ms),
+        "completion_ms": stats(&pane.perf.completion_ms),
+        "completion_server_ms": stats(&pane.perf.completion_server_ms),
+        "completion_added_ms": stats(&pane.perf.completion_added_ms),
         "key_wait": stats(
             &pane.perf.key_ms.iter().zip(&pane.perf.key_cpu_ms).map(|(ms, cpu)| ms - cpu).collect()
         ),

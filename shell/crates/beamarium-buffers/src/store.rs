@@ -203,6 +203,12 @@ impl Buffer {
         self.conflict.as_ref()
     }
 
+    /// Whether the editor has yet to report edits the store accepted, so its text still
+    /// trails the store's.
+    pub fn awaiting_echo(&self) -> bool {
+        !self.echo.is_empty()
+    }
+
     pub fn is_saving(&self) -> bool {
         self.writing.is_some()
     }

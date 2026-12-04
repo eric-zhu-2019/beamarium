@@ -2,6 +2,7 @@
 //! and a fake release server for live checks.
 
 mod fake_releases;
+mod perf_diagnostics;
 mod perf_lsp;
 mod perf_servers;
 mod perf_typing;
@@ -23,7 +24,13 @@ commands:
   key <keystroke>                 e.g. cmd-q
   post-key <key>                  send a key without modifiers through AppKit's sendEvent:,
                                   as typing does, so the frame draws right after it
-  click <x> <y>                   window coordinates, as `query regions` reports them
+  click <x> <y> [cmd|shift|alt|ctrl ...]
+                                  window coordinates, as `query regions` reports them
+  move <x> <y> [cmd|shift|alt|ctrl ...]
+                                  move the pointer there, as for a hover
+  point <line> <column>           window coordinates of a character in the active editor,
+                                  both 0-based, the column in characters
+  lang reset                      forget the diagnostic and completion timings
   click-tree <path>               click the tree row of a path relative to the folder
   open <path>                     open a file as a tree click would, without the mouse
   type <text>                     type each character, emoji and CJK included
@@ -32,7 +39,7 @@ commands:
   resize <width> <height>
   query <what>                    status, title, notice, regions, projects, core_pid,
                                   socket_dir, actions, servers, lsp, prompt, settings,
-                                  frames, paints, editor, tree, or state
+                                  frames, paints, editor, problems, tree, or state
   press <server> <button>         server expert or elp; button download, use-my-own,
                                   check-now, retry, restart-to-update, choose-binary,
                                   view-log, restart
@@ -52,6 +59,8 @@ commands:
   run perf-lsp-ready [...]        the E2 perf probe; needs no --socket
   run perf-typing <path>          the E3 perf probe: open <path> from the tree, type 1,000
                                   characters at 20 per second, check the frame budgets
+  run perf-diagnostics <path>     the E4 perf probe: in an Elixir file, 20 break and fix
+                                  cycles and 20 completions, checked against Expert's time
 
 without --socket:
   servers <install|check|report-failed|state> ...
@@ -122,6 +131,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
             Ok(())
         }
         ["run", "perf-typing", file] => perf_typing::main(socket, file),
+        ["run", "perf-diagnostics", file] => perf_diagnostics::main(socket, file),
         ["run", scenario] => {
             let text = std::fs::read_to_string(scenario).map_err(|e| format!("{scenario}: {e}"))?;
             for line in text.lines().map(str::trim) {
@@ -137,7 +147,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
         [
             "dispatch" | "key" | "post-key" | "click" | "resize" | "query" | "window-id" | "press"
             | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate"
-            | "click-tree" | "open" | "type" | "goto" | "keylat",
+            | "click-tree" | "open" | "type" | "goto" | "keylat" | "move" | "point" | "lang",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),

@@ -7,7 +7,7 @@ use beamarium_lsp::lsp_types::{
     HoverContents, HoverParams, MarkedString, Position, TextDocumentIdentifier,
     TextDocumentPositionParams,
 };
-use beamarium_lsp::{Binary, Config, Host, LspClient, Status, file_uri};
+use beamarium_lsp::{Binary, Config, Host, LspClient, Status, TextChange, file_uri};
 use beamarium_servers::Version;
 use serde_json::Value;
 
@@ -114,6 +114,15 @@ impl Fixture {
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     }
 
+    fn replace(&self, version: i32, text: &str) {
+        let change = TextChange {
+            range: None,
+            text: text.into(),
+        };
+        self.client
+            .change(uri(), version, vec![change], text.into());
+    }
+
     fn received(&self) -> Vec<Value> {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
@@ -130,15 +139,15 @@ fn uri() -> beamarium_lsp::lsp_types::Uri {
 #[test]
 fn a_crash_restarts_and_reopens_the_current_text() {
     let f = start("crash", "ok", 300, None);
-    f.client.open(uri(), "elixir", "v1".into());
+    f.client.open(uri(), "elixir", 1, "v1".into());
     f.readies(1);
-    f.client.change(uri(), "v2".into());
+    f.replace(2, "v2");
     let first_pid = f.client.pid().unwrap();
     f.kill();
     f.wait("Restarting(1)", |s| {
         s.last() == Some(&Status::Restarting(1))
     });
-    f.client.change(uri(), "v3".into());
+    f.replace(3, "v3");
     f.readies(2);
 
     let statuses = f.probe.statuses.lock().unwrap().clone();
@@ -175,6 +184,10 @@ fn a_crash_restarts_and_reopens_the_current_text() {
     assert_eq!(doc["text"], "v3", "reopen sends the current text");
     assert_eq!(doc["version"], 3);
     assert_eq!(doc["uri"], "file:///project/lib/a%20b.ex");
+    assert_eq!(
+        beamarium_lsp::file_path(&uri()).unwrap(),
+        std::path::Path::new("/project/lib/a b.ex")
+    );
     assert!(f.probe.reported.lock().unwrap().is_empty());
 }
 
@@ -252,16 +265,13 @@ fn requests_parse_into_lsp_types() {
         },
         work_done_progress_params: Default::default(),
     };
-    let hover = f
-        .client
-        .request::<HoverRequest>(params)
-        .recv_timeout(Duration::from_secs(5))
+    let hover = futures::executor::block_on(f.client.request::<HoverRequest>(None, params))
         .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(
         hover.contents,
-        HoverContents::Scalar(MarkedString::String("fake hover".into()))
+        HoverContents::Scalar(MarkedString::String("fake hover at null".into()))
     );
     assert!(f.client.capabilities().unwrap().hover_provider.is_some());
 }
@@ -338,9 +348,9 @@ fn a_failed_initialize_clears_the_pid_while_restarting() {
 #[test]
 fn opening_an_open_document_again_changes_it() {
     let f = start("reopen", "ok", 5, None);
-    f.client.open(uri(), "elixir", "v1".into());
+    f.client.open(uri(), "elixir", 1, "v1".into());
     f.readies(1);
-    f.client.open(uri(), "elixir", "v2".into());
+    f.client.open(uri(), "elixir", 2, "v2".into());
     let deadline = Instant::now() + Duration::from_secs(5);
     let changed = loop {
         let received = f.received();
@@ -370,11 +380,11 @@ fn big(n: usize) -> String {
 #[test]
 fn a_server_that_stops_reading_cannot_hang_stop() {
     let f = start("deaf", "deaf", 5, None);
-    f.client.open(uri(), "elixir", "v1".into());
+    f.client.open(uri(), "elixir", 1, "v1".into());
     f.readies(1);
     let pid = f.client.pid().unwrap() as i32;
-    for _ in 0..5 {
-        f.client.change(uri(), big(200 * 1024));
+    for version in 2..7 {
+        f.replace(version, &big(200 * 1024));
     }
     let (done_tx, done) = std::sync::mpsc::channel();
     let client = f.client;
@@ -391,11 +401,11 @@ fn a_server_that_stops_reading_cannot_hang_stop() {
 #[test]
 fn a_server_that_stops_reading_restarts_past_the_queue_bound() {
     let f = start("deafmax", "deaf", 5, None);
-    f.client.open(uri(), "elixir", "v1".into());
+    f.client.open(uri(), "elixir", 1, "v1".into());
     f.readies(1);
     let chunk = 1024 * 1024;
-    for _ in 0..=beamarium_lsp::client::MAX_QUEUED / chunk {
-        f.client.change(uri(), big(chunk));
+    for version in 0..=beamarium_lsp::client::MAX_QUEUED / chunk {
+        f.replace(version as i32 + 2, &big(chunk));
     }
     f.wait("Restarting(1)", |s| s.contains(&Status::Restarting(1)));
     f.readies(2);

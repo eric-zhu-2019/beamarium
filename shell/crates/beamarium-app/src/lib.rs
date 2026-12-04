@@ -1,4 +1,8 @@
 pub mod core_client;
+#[path = "editor/diagnostics.rs"]
+pub mod diagnostics;
+#[path = "editor/outbox.rs"]
+pub mod outbox;
 pub mod servers;
 pub mod workspace_lock;
 

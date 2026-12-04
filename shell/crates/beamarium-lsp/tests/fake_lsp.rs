@@ -4,6 +4,9 @@
 //! - `fail-init` refuses `initialize`.
 //! - `hang-init` never answers `initialize`.
 //! - `deaf` answers `initialize`, then stops reading its input for 30 s and exits.
+//! - `diagnose` publishes one diagnostic, at line 0 columns 3 to 4, for each `didChange`.
+//!
+//! It takes ranged changes, and answers hover with the version it last saw.
 
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
@@ -23,6 +26,7 @@ fn main() {
     let mut stdout = std::io::stdout();
     let mut decoder = Decoder::default();
     let mut buf = [0; 8192];
+    let mut version = json!(null);
     loop {
         let n = stdin.read(&mut buf).expect("read stdin");
         if n == 0 {
@@ -47,8 +51,34 @@ fn main() {
                     code: -32603,
                     message: "fake refuses".into(),
                 }),
-                "initialize" => Ok(json!({"capabilities": {"hoverProvider": true}})),
-                "textDocument/hover" => Ok(json!({"contents": "fake hover"})),
+                "initialize" => Ok(json!({
+                    "capabilities": {"hoverProvider": true, "textDocumentSync": 2}
+                })),
+                "textDocument/hover" => Ok(json!({"contents": format!("fake hover at {version}")})),
+                "textDocument/didOpen" | "textDocument/didChange" => {
+                    version = params["textDocument"]["version"].clone();
+                    if method == "textDocument/didChange" && mode == "diagnose" {
+                        let publish = Message::notification(
+                            "textDocument/publishDiagnostics",
+                            json!({
+                                "uri": params["textDocument"]["uri"],
+                                "version": version,
+                                "diagnostics": [{
+                                    "range": {
+                                        "start": {"line": 0, "character": 3},
+                                        "end": {"line": 0, "character": 4}
+                                    },
+                                    "message": "fake error"
+                                }]
+                            }),
+                        );
+                        stdout
+                            .write_all(&beamarium_lsp::wire::encode(&publish))
+                            .unwrap();
+                        stdout.flush().unwrap();
+                    }
+                    continue;
+                }
                 "exit" => return,
                 _ => Ok(json!(null)),
             };

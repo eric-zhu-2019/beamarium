@@ -13,6 +13,7 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
+anyhow = "1"
 beamarium-protocol.workspace = true
 beamarium-servers.workspace = true
 beamarium-lsp.workspace = true

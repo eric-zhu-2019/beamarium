@@ -1,6 +1,7 @@
 #[cfg(debug_assertions)]
 mod automation;
 mod editor;
+mod problems;
 mod servers_view;
 mod tree;
 
@@ -15,7 +16,7 @@ use beamarium_app::core_client::{Backoff, CoreClient, CoreCommand, CoreStatus, C
 use beamarium_app::log_milestone;
 use beamarium_app::servers::{Button as ItemButton, ServerHost, Servers};
 use beamarium_app::workspace_lock::{self, Claim};
-use beamarium_lsp::{Config, LspClient, Status as LspStatus};
+use beamarium_lsp::{Binary, Config, Host, LspClient, Published, Status as LspStatus};
 use beamarium_protocol::{Project, ProjectKind};
 use beamarium_servers::{ServerKind, Settings};
 use editor::EditorPane;
@@ -86,6 +87,8 @@ pub struct Workspace {
     envs: BTreeMap<PathBuf, BTreeMap<String, String>>,
     /// Wakes the UI after a server item or a client changes.
     changed: UnboundedSender<()>,
+    /// Carries each client's diagnostics to the UI, named by their source.
+    diagnostics: UnboundedSender<(String, Published)>,
     pub settings_open: bool,
     /// The server whose log the editor area shows.
     pub log_open: Option<ServerKind>,
@@ -222,13 +225,13 @@ impl Workspace {
                 self.envs.insert(toolchain.project, toolchain.env);
             }
         }
-        self.sync_clients();
+        self.sync_clients(cx);
     }
 
     /// Starts a client for each project server whose binary is in place and whose toolchain
     /// is known, and restarts a stopped client once a rollback or a new path put a different
     /// binary in place. Reads only the items in memory. Safe to call after any change.
-    pub fn sync_clients(&mut self) {
+    pub fn sync_clients(&mut self, cx: &mut Context<Self>) {
         let items = self.servers.items();
         for project in self.projects.iter().flatten() {
             let Some(env) = self.envs.get(&project.path) else {
@@ -244,14 +247,26 @@ impl Workspace {
                     None => {
                         let config = Config::new(server, project.path.clone(), env.clone());
                         let changed = self.changed.clone();
-                        let host = ServerHost {
-                            kind,
-                            servers: self.servers.clone(),
-                            changed: Box::new(move || {
-                                let _ = changed.unbounded_send(());
-                            }),
+                        let host = ClientHost {
+                            server: ServerHost {
+                                kind,
+                                servers: self.servers.clone(),
+                                changed: Box::new(move || {
+                                    let _ = changed.unbounded_send(());
+                                }),
+                            },
+                            source: format!("{}:{}", kind.key(), project.path.display()),
+                            diagnostics: self.diagnostics.clone(),
                         };
-                        self.clients.insert(key, LspClient::start(config, host));
+                        let client = LspClient::start(config, host);
+                        let route = editor::Route {
+                            kind,
+                            root: project.path.clone(),
+                            languages: server.languages,
+                            handle: client.handle(),
+                        };
+                        self.editor.update(cx, |pane, _| pane.attach(route));
+                        self.clients.insert(key, client);
                     }
                     Some(client)
                         if matches!(client.status(), LspStatus::Failed { .. })
@@ -278,7 +293,7 @@ impl Workspace {
             .items()
             .iter()
             .map(|item| {
-                let lsp = self.client(item.kind).map(LspClient::status);
+                let lsp = self.client(item.kind).map(|c| c.status());
                 let (text, buttons) = item.shown(lsp.as_ref());
                 (item.kind, text, buttons)
             })
@@ -335,6 +350,33 @@ impl Workspace {
     }
 }
 
+/// A client's host: the server item's, plus a way for diagnostics to reach the UI.
+struct ClientHost {
+    server: ServerHost,
+    source: String,
+    diagnostics: UnboundedSender<(String, Published)>,
+}
+
+impl Host for ClientHost {
+    fn binary(&self) -> Result<Binary, String> {
+        self.server.binary()
+    }
+
+    fn status(&self, status: &LspStatus) {
+        self.server.status(status);
+    }
+
+    fn diagnostics(&self, published: Published) {
+        let _ = self
+            .diagnostics
+            .unbounded_send((self.source.clone(), published));
+    }
+
+    fn report_failed(&self, binary: &Binary) {
+        self.server.report_failed(binary);
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.regions.borrow_mut().clear();
@@ -363,6 +405,9 @@ impl Render for Workspace {
         } else {
             None
         };
+        let problems = self.editor.update(cx, |pane, _| pane.problems());
+        let problems_heading = problems::heading(problems.len(), cx);
+        let problems_list = problems::list(&self.root, problems, self.editor.clone(), cx);
         let server_items = servers_view::status_items(self.shown_items(), cx);
         let theme = cx.theme();
         let heading = |text: &'static str| {
@@ -412,14 +457,19 @@ impl Render for Workspace {
             .region("bottom")
             .h(px(160.))
             .flex_shrink_0()
+            .flex()
+            .flex_col()
             .border_t_1()
             .border_color(theme.border)
             .child(
                 div()
                     .flex()
                     .gap_1()
-                    .children(["Console", "Problems", "Tests", "Trace"].map(&heading)),
-            );
+                    .child(heading("Console"))
+                    .child(problems_heading)
+                    .children(["Tests", "Trace"].map(&heading)),
+            )
+            .child(problems_list);
         let restart = (self.status == CoreStatus::Stopped).then(|| {
             self.region("restart_button").child(
                 Button::new("restart-core")
@@ -561,6 +611,7 @@ fn main() {
 
         eprintln!("beamarium: data_dir {}", data_dir.display());
         let (servers_tx, mut servers_changed) = futures::channel::mpsc::unbounded();
+        let (diagnostics, mut published) = futures::channel::mpsc::unbounded();
         let changed = servers_tx.clone();
         let servers = Servers::new(
             beamarium_servers::default_store,
@@ -615,6 +666,7 @@ fn main() {
                         clients: BTreeMap::new(),
                         envs: BTreeMap::new(),
                         changed,
+                        diagnostics,
                         settings_open: false,
                         log_open: None,
                         frames: None,
@@ -709,10 +761,27 @@ fn main() {
             while servers_changed.next().await.is_some() {
                 let applied = window.update(cx, |_, window, cx| {
                     ws.update(cx, |ws, cx| {
-                        ws.sync_clients();
+                        ws.sync_clients(cx);
                         cx.notify();
                     });
                     window.refresh();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let ws = workspace.clone();
+        cx.spawn(async move |cx| {
+            while let Some((source, diagnostics)) = published.next().await {
+                let applied = window.update(cx, |_, _, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.editor
+                            .update(cx, |pane, cx| pane.published(&source, diagnostics, cx));
+                        cx.notify();
+                    })
                 });
                 if applied.is_err() {
                     break;

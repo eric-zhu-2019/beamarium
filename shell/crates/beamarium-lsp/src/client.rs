@@ -8,9 +8,13 @@
 //! One supervisor thread owns the process and every open document. On `Ready` it clears its
 //! diagnostics and sends `didOpen` with the current text of every document, which is safe to
 //! repeat, so a restart converges however many edits it missed.
+//!
+//! Document versions are the buffer's own. A request names the version it was asked at and
+//! waits until the server has that version, so its positions mean what the asker meant.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::ops::Range;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,13 +25,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_channel::oneshot;
 use lsp_types::{
-    ClientCapabilities, ClientInfo, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, InitializeParams, InitializeResult, PublishDiagnosticsParams,
-    ServerCapabilities, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    ClientCapabilities, ClientInfo, Diagnostic, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, InitializeParams, InitializeResult,
+    PublishDiagnosticsParams, ServerCapabilities, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentSyncCapability, TextDocumentSyncKind,
     Uri, VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkspaceFolder,
 };
+use ropey::Rope;
 use serde_json::Value;
+
+use crate::position;
 
 use crate::servers::{Binary, Server};
 use crate::wire::{self, Decoder, Id, Message, ResponseError};
@@ -67,12 +76,42 @@ impl Status {
     }
 }
 
+/// One edit to a document: replace the bytes in `range` of the text just before it, or the
+/// whole text when `range` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextChange {
+    pub range: Option<Range<usize>>,
+    pub text: String,
+}
+
+/// Why a request has no answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestError {
+    /// No server is ready: it is starting, restarting, or stopped.
+    Restarting,
+    /// The document moved past the version the request was asked at, or closed.
+    Stale,
+    /// The server answered with an error.
+    Failed(ResponseError),
+}
+
+/// A server's diagnostics for one document, with each range in bytes of the document's text
+/// at `version`. `version` and the ranges are `None` for a document that is not open.
+#[derive(Debug, Clone)]
+pub struct Published {
+    pub uri: Uri,
+    pub version: Option<i32>,
+    pub diagnostics: Vec<(Option<Range<usize>>, Diagnostic)>,
+    /// When the server's message arrived.
+    pub received: Instant,
+}
+
 /// What the client needs from its owner. Every call comes from the supervisor thread.
 pub trait Host: Send + 'static {
     /// The binary to run, asked before every start so a rollback takes effect.
     fn binary(&self) -> Result<Binary, String>;
     fn status(&self, _status: &Status) {}
-    fn diagnostics(&self, _params: PublishDiagnosticsParams) {}
+    fn diagnostics(&self, _published: Published) {}
     /// `binary` could not start, failed `initialize` twice, or exited too often.
     fn report_failed(&self, _binary: &Binary) {}
 }
@@ -122,11 +161,42 @@ pub fn file_uri(path: &Path) -> Uri {
     Uri::from_str(&uri).expect("a percent-encoded path is a valid URI")
 }
 
+/// The path of a `file://` URI, or `None` for any other scheme.
+pub fn file_path(uri: &Uri) -> Option<PathBuf> {
+    let encoded = uri.as_str().strip_prefix("file://")?;
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            bytes[i],
+            bytes.get(i + 1).copied(),
+            bytes.get(i + 2).copied(),
+        ) {
+            (b'%', Some(hi), Some(lo)) if hex(hi).is_some() && hex(lo).is_some() => {
+                decoded.push((hex(hi).unwrap() * 16 + hex(lo).unwrap()) as u8);
+                i += 3;
+            }
+            (byte, _, _) => {
+                decoded.push(byte);
+                i += 1;
+            }
+        }
+    }
+    use std::os::unix::ffi::OsStringExt as _;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+}
+
 const LOG_LINES: usize = 500;
 /// Bytes waiting for a server that stopped reading its input. Past this the server is killed
 /// and restarts, so a stuck server costs bounded memory.
 pub const MAX_QUEUED: usize = 16 * 1024 * 1024;
 const TAIL_LINES: usize = 20;
+/// Texts each document keeps from recent versions, to read diagnostics that name one.
+const HISTORY: usize = 32;
+/// Requests waiting for a version. Past this the oldest is answered `Stale`.
+const MAX_WAITING: usize = 64;
 
 #[derive(Default)]
 struct Shared {
@@ -135,6 +205,8 @@ struct Shared {
     binary: Mutex<Option<Binary>>,
     capabilities: Mutex<Option<ServerCapabilities>>,
     log: Mutex<VecDeque<String>>,
+    /// How long the server took to answer the latest request of each method.
+    answered: Mutex<HashMap<&'static str, Duration>>,
 }
 
 impl Shared {
@@ -155,31 +227,48 @@ impl Shared {
     }
 }
 
-type Reply = Box<dyn FnOnce(Result<Value, ResponseError>) + Send>;
+type Reply = Box<dyn FnOnce(Result<Value, RequestError>) + Send>;
+
+struct Request {
+    method: &'static str,
+    params: Value,
+    reply: Reply,
+    /// Whether the asker dropped its receiver.
+    canceled: Box<dyn Fn() -> bool + Send>,
+}
+
+impl Request {
+    fn canceled(&self) -> bool {
+        (self.canceled)()
+    }
+}
 
 enum Event {
     Open {
         uri: Uri,
         language_id: String,
-        text: String,
+        version: i32,
+        text: Rope,
     },
     Change {
         uri: Uri,
-        text: String,
+        version: i32,
+        changes: Vec<TextChange>,
+        text: Rope,
     },
     Close {
         uri: Uri,
     },
     Request {
-        method: &'static str,
-        params: Value,
-        reply: Reply,
+        at: Option<(Uri, i32)>,
+        request: Request,
     },
     Restart,
     Shutdown,
     Incoming {
         generation: u64,
         msg: Message,
+        received: Instant,
     },
     Exited {
         generation: u64,
@@ -187,9 +276,16 @@ enum Event {
 }
 
 pub struct LspClient {
+    handle: Handle,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Sends documents and requests to a client from anywhere. It does not keep the server
+/// running: once the client is dropped, requests answer `Restarting` and the rest is ignored.
+#[derive(Clone)]
+pub struct Handle {
     tx: Sender<Event>,
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl LspClient {
@@ -203,6 +299,7 @@ impl LspClient {
             rx,
             tx: tx.clone(),
             docs: BTreeMap::new(),
+            waiting: VecDeque::new(),
             diagnosed: BTreeSet::new(),
             exits: VecDeque::new(),
             failed_inits: 0,
@@ -210,12 +307,25 @@ impl LspClient {
         };
         let thread = thread::spawn(move || supervisor.run());
         LspClient {
-            tx,
-            shared,
+            handle: Handle { tx, shared },
             thread: Some(thread),
         }
     }
 
+    pub fn handle(&self) -> Handle {
+        self.handle.clone()
+    }
+}
+
+impl std::ops::Deref for LspClient {
+    type Target = Handle;
+
+    fn deref(&self) -> &Handle {
+        &self.handle
+    }
+}
+
+impl Handle {
     pub fn status(&self) -> Status {
         self.shared
             .status
@@ -244,17 +354,25 @@ impl LspClient {
         self.shared.log.lock().unwrap().iter().cloned().collect()
     }
 
-    pub fn open(&self, uri: Uri, language_id: &str, text: String) {
+    /// Opens a document at `version`. Opening an open document changes it to `text`.
+    pub fn open(&self, uri: Uri, language_id: &str, version: i32, text: Rope) {
         self.send(Event::Open {
             uri,
             language_id: language_id.into(),
+            version,
             text,
         });
     }
 
-    /// The document's whole new text.
-    pub fn change(&self, uri: Uri, text: String) {
-        self.send(Event::Change { uri, text });
+    /// Moves a document to `version` by `changes`, applied in order, after which it reads
+    /// `text`. The server gets the changes when they apply cleanly, else the whole text.
+    pub fn change(&self, uri: Uri, version: i32, changes: Vec<TextChange>, text: Rope) {
+        self.send(Event::Change {
+            uri,
+            version,
+            changes,
+            text,
+        });
     }
 
     pub fn close(&self, uri: Uri) {
@@ -266,27 +384,51 @@ impl LspClient {
         self.send(Event::Restart);
     }
 
-    /// Sends a request once the server is `Ready`; before that it fails at once.
+    /// Sends a request. With `at`, it waits until the server has that version of the
+    /// document, and answers `Stale` once the document moves past it. A request while no
+    /// server is ready answers `Restarting` at once. A dropped receiver cancels the wait.
     pub fn request<R: lsp_types::request::Request>(
         &self,
+        at: Option<(Uri, i32)>,
         params: R::Params,
-    ) -> Receiver<Result<R::Result, ResponseError>> {
-        let (tx, rx) = mpsc::channel();
+    ) -> oneshot::Receiver<Result<R::Result, RequestError>> {
+        let (tx, rx) = oneshot::channel();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let watch = tx.clone();
         let reply: Reply = Box::new(move |result| {
             let typed = result.and_then(|value| {
-                wire::parse(value).map_err(|e| ResponseError {
-                    code: -32700,
-                    message: e.to_string(),
+                wire::parse(value).map_err(|e| {
+                    RequestError::Failed(ResponseError {
+                        code: -32700,
+                        message: e.to_string(),
+                    })
                 })
             });
-            let _ = tx.send(typed);
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(typed);
+            }
         });
         self.send(Event::Request {
-            method: R::METHOD,
-            params: serde_json::to_value(params).expect("LSP params always serialize"),
-            reply,
+            at,
+            request: Request {
+                method: R::METHOD,
+                params: serde_json::to_value(params).expect("LSP params always serialize"),
+                reply,
+                canceled: Box::new(move || {
+                    watch
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_none_or(oneshot::Sender::is_canceled)
+                }),
+            },
         });
         rx
+    }
+
+    /// How long the server took to answer the latest `method` request.
+    pub fn answered_in(&self, method: &str) -> Option<Duration> {
+        self.shared.answered.lock().unwrap().get(method).copied()
     }
 
     fn send(&self, event: Event) {
@@ -296,7 +438,7 @@ impl LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
-        self.send(Event::Shutdown);
+        self.handle.send(Event::Shutdown);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -306,7 +448,69 @@ impl Drop for LspClient {
 struct Doc {
     language_id: String,
     version: i32,
-    text: String,
+    text: Rope,
+    /// Recent versions' texts, oldest first, at most [`HISTORY`].
+    history: VecDeque<(i32, Rope)>,
+}
+
+impl Doc {
+    fn set(&mut self, version: i32, text: Rope) {
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        let old = std::mem::replace(&mut self.text, text);
+        self.history.push_back((self.version, old));
+        self.version = version;
+    }
+
+    fn text_at(&self, version: i32) -> Option<&Rope> {
+        if version == self.version {
+            return Some(&self.text);
+        }
+        self.history
+            .iter()
+            .find_map(|(v, text)| (*v == version).then_some(text))
+    }
+}
+
+/// The server's form of `changes`, or `None` when one does not fit the text it applies to
+/// or together they do not make `after`, so the server never drifts from the buffer.
+fn content_changes(
+    before: &Rope,
+    changes: &[TextChange],
+    after: &Rope,
+) -> Option<Vec<TextDocumentContentChangeEvent>> {
+    let mut text = before.clone();
+    let mut events = Vec::with_capacity(changes.len());
+    for change in changes {
+        let Some(range) = &change.range else {
+            text = Rope::from_str(&change.text);
+            events.push(TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: change.text.clone(),
+            });
+            continue;
+        };
+        let fits = range.start <= range.end
+            && range.end <= text.len()
+            && text.is_char_boundary(range.start)
+            && text.is_char_boundary(range.end);
+        if !fits {
+            return None;
+        }
+        events.push(TextDocumentContentChangeEvent {
+            range: Some(lsp_types::Range {
+                start: position::to_lsp(&text, range.start),
+                end: position::to_lsp(&text, range.end),
+            }),
+            range_length: None,
+            text: change.text.clone(),
+        });
+        text.remove(range.clone());
+        text.insert(range.start, &change.text);
+    }
+    (text.len() == after.len() && text == *after).then_some(events)
 }
 
 struct Running {
@@ -319,7 +523,9 @@ struct Running {
     next_id: i64,
     init_id: i64,
     ready: bool,
-    pending: HashMap<i64, Reply>,
+    /// Whether the server takes ranged changes, from its `initialize` answer.
+    incremental: bool,
+    pending: HashMap<i64, (&'static str, Instant, Reply)>,
 }
 
 impl Running {
@@ -379,17 +585,16 @@ impl Running {
         while Instant::now() < deadline && !self.exited() {
             thread::sleep(Duration::from_millis(20));
         }
-        for (_, reply) in self.pending.drain() {
-            reply(Err(stopped()));
+        for (_, (_, _, reply)) in self.pending.drain() {
+            reply(Err(RequestError::Restarting));
         }
         self.kill();
     }
-}
 
-fn stopped() -> ResponseError {
-    ResponseError {
-        code: -32002,
-        message: "the server is not ready".into(),
+    fn send_request(&mut self, request: Request) {
+        let id = self.request(request.method, request.params);
+        self.pending
+            .insert(id, (request.method, Instant::now(), request.reply));
     }
 }
 
@@ -417,6 +622,8 @@ struct Supervisor {
     rx: Receiver<Event>,
     tx: Sender<Event>,
     docs: BTreeMap<Uri, Doc>,
+    /// Requests waiting for their document to reach a version, oldest first.
+    waiting: VecDeque<(Uri, i32, Request)>,
     /// Documents this server has published diagnostics for, cleared on the next `Ready`.
     diagnosed: BTreeSet<Uri>,
     /// When the server exited, within the last `window`.
@@ -593,8 +800,8 @@ impl Supervisor {
                 Event::Exited { generation } if generation == running.generation => {
                     running.kill();
                     let status = running.child.wait().ok();
-                    for (_, reply) in running.pending.drain() {
-                        reply(Err(stopped()));
+                    for (_, (_, _, reply)) in running.pending.drain() {
+                        reply(Err(RequestError::Restarting));
                     }
                     return End::Exited {
                         init_failed: false,
@@ -604,8 +811,12 @@ impl Supervisor {
                         },
                     };
                 }
-                Event::Incoming { generation, msg } if generation == running.generation => {
-                    if let Err(reason) = self.incoming(&mut running, msg) {
+                Event::Incoming {
+                    generation,
+                    msg,
+                    received,
+                } if generation == running.generation => {
+                    if let Err(reason) = self.incoming(&mut running, msg, received) {
                         running.kill();
                         return End::Exited {
                             init_failed: true,
@@ -648,7 +859,11 @@ impl Supervisor {
                 for msg in decoder.push(&buf[..n]) {
                     match msg {
                         Ok(msg) => {
-                            let _ = tx.send(Event::Incoming { generation, msg });
+                            let _ = tx.send(Event::Incoming {
+                                generation,
+                                msg,
+                                received: Instant::now(),
+                            });
                         }
                         Err(e) => shared.log(format!("{name}: {e}")),
                     }
@@ -683,6 +898,7 @@ impl Supervisor {
             next_id: 1,
             init_id: 0,
             ready: false,
+            incremental: false,
             pending: HashMap::new(),
         })
     }
@@ -718,7 +934,12 @@ impl Supervisor {
     }
 
     /// Handles one message from the server. An `Err` is a failed `initialize`.
-    fn incoming(&mut self, running: &mut Running, msg: Message) -> Result<(), String> {
+    fn incoming(
+        &mut self,
+        running: &mut Running,
+        msg: Message,
+        received: Instant,
+    ) -> Result<(), String> {
         match msg {
             Message::Response {
                 id: Id::Number(id),
@@ -727,15 +948,26 @@ impl Supervisor {
                 let result = result.map_err(|e| format!("initialize failed: {e}"))?;
                 let init: InitializeResult =
                     wire::parse(result).map_err(|e| format!("initialize answered badly: {e}"))?;
+                running.incremental = matches!(
+                    &init.capabilities.text_document_sync,
+                    Some(TextDocumentSyncCapability::Kind(
+                        TextDocumentSyncKind::INCREMENTAL
+                    ))
+                ) || matches!(
+                    &init.capabilities.text_document_sync,
+                    Some(TextDocumentSyncCapability::Options(options))
+                        if options.change == Some(TextDocumentSyncKind::INCREMENTAL)
+                );
                 *self.shared.capabilities.lock().unwrap() = Some(init.capabilities);
                 running.send(&Message::notification("initialized", serde_json::json!({})));
                 running.ready = true;
                 self.failed_inits = 0;
                 for uri in std::mem::take(&mut self.diagnosed) {
-                    self.host.diagnostics(PublishDiagnosticsParams {
+                    self.host.diagnostics(Published {
+                        version: self.docs.get(&uri).map(|d| d.version),
                         uri,
                         diagnostics: vec![],
-                        version: None,
+                        received,
                     });
                 }
                 for (uri, doc) in &self.docs {
@@ -747,8 +979,13 @@ impl Supervisor {
                 id: Id::Number(id),
                 result,
             } => {
-                if let Some(reply) = running.pending.remove(&id) {
-                    reply(result);
+                if let Some((method, sent, reply)) = running.pending.remove(&id) {
+                    self.shared
+                        .answered
+                        .lock()
+                        .unwrap()
+                        .insert(method, received.saturating_duration_since(sent));
+                    reply(result.map_err(RequestError::Failed));
                 }
             }
             Message::Response { .. } => {}
@@ -770,7 +1007,8 @@ impl Supervisor {
                     match wire::parse::<PublishDiagnosticsParams>(params) {
                         Ok(params) => {
                             self.diagnosed.insert(params.uri.clone());
-                            self.host.diagnostics(params);
+                            let published = self.published(params, received);
+                            self.host.diagnostics(published);
                         }
                         Err(e) => self.shared.log(format!("{}: {e}", self.config.name)),
                     }
@@ -786,71 +1024,160 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Reads a server's diagnostics against the text of the version they name, or of the
+    /// newest version when they name none or one too old to keep.
+    fn published(&self, params: PublishDiagnosticsParams, received: Instant) -> Published {
+        let doc = self.docs.get(&params.uri);
+        let at = doc.map(|doc| {
+            params
+                .version
+                .and_then(|v| doc.text_at(v).map(|text| (v, text)))
+                .unwrap_or((doc.version, &doc.text))
+        });
+        Published {
+            version: at.map(|(v, _)| v),
+            diagnostics: params
+                .diagnostics
+                .into_iter()
+                .map(|d| {
+                    let range = at.map(|(_, text)| {
+                        position::from_lsp(text, d.range.start)
+                            ..position::from_lsp(text, d.range.end)
+                    });
+                    (range, d)
+                })
+                .collect(),
+            uri: params.uri,
+            received,
+        }
+    }
+
     /// Applies a document event, and forwards it when a server is ready for it.
     fn document(&mut self, event: Event, running: Option<&mut Running>) {
-        let running = running.filter(|r| r.ready);
+        let mut running = running.filter(|r| r.ready);
         match event {
-            Event::Open { uri, text, .. } if self.docs.contains_key(&uri) => {
-                self.document(Event::Change { uri, text }, running);
+            Event::Open {
+                uri, version, text, ..
+            } if self.docs.contains_key(&uri) => {
+                let changes = vec![TextChange {
+                    range: None,
+                    text: text.to_string(),
+                }];
+                self.document(
+                    Event::Change {
+                        uri,
+                        version,
+                        changes,
+                        text,
+                    },
+                    running,
+                );
             }
             Event::Open {
                 uri,
                 language_id,
+                version,
                 text,
             } => {
                 let doc = Doc {
                     language_id,
-                    version: 1,
+                    version,
                     text,
+                    history: VecDeque::new(),
                 };
-                if let Some(running) = running {
+                if let Some(running) = running.as_deref_mut() {
                     running.send(&did_open(&uri, &doc));
                 }
-                self.docs.insert(uri, doc);
+                self.docs.insert(uri.clone(), doc);
+                self.release(&uri, running);
             }
-            Event::Change { uri, text } => {
-                let Some(doc) = self.docs.get_mut(&uri) else {
+            Event::Change {
+                uri,
+                version,
+                changes,
+                text,
+            } => {
+                // Versions only grow. A change at a version the document already has was
+                // folded into a later open.
+                let Some(doc) = self.docs.get_mut(&uri).filter(|d| version > d.version) else {
                     return;
                 };
-                doc.version += 1;
-                doc.text = text;
-                if let Some(running) = running {
+                if let Some(running) = running.as_deref_mut() {
+                    let content_changes = running
+                        .incremental
+                        .then(|| content_changes(&doc.text, &changes, &text))
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            vec![TextDocumentContentChangeEvent {
+                                range: None,
+                                range_length: None,
+                                text: text.to_string(),
+                            }]
+                        });
                     let params = DidChangeTextDocumentParams {
                         text_document: VersionedTextDocumentIdentifier {
-                            uri,
-                            version: doc.version,
+                            uri: uri.clone(),
+                            version,
                         },
-                        content_changes: vec![TextDocumentContentChangeEvent {
-                            range: None,
-                            range_length: None,
-                            text: doc.text.clone(),
-                        }],
+                        content_changes,
                     };
                     running.send(&Message::notification("textDocument/didChange", params));
                 }
+                doc.set(version, text);
+                self.release(&uri, running);
             }
             Event::Close { uri } => {
                 if self.docs.remove(&uri).is_some()
-                    && let Some(running) = running
+                    && let Some(running) = running.as_deref_mut()
                 {
                     let params = DidCloseTextDocumentParams {
-                        text_document: TextDocumentIdentifier { uri },
+                        text_document: TextDocumentIdentifier { uri: uri.clone() },
                     };
                     running.send(&Message::notification("textDocument/didClose", params));
                 }
+                self.release(&uri, running);
             }
-            Event::Request {
-                method,
-                params,
-                reply,
-            } => match running {
-                Some(running) => {
-                    let id = running.request(method, params);
-                    running.pending.insert(id, reply);
-                }
-                None => reply(Err(stopped())),
+            Event::Request { at: None, request } => match running {
+                Some(running) => running.send_request(request),
+                None => (request.reply)(Err(RequestError::Restarting)),
             },
+            Event::Request {
+                at: Some((uri, version)),
+                request,
+            } => {
+                self.waiting.retain(|(_, _, r)| !r.canceled());
+                if self.waiting.len() == MAX_WAITING
+                    && let Some((_, _, oldest)) = self.waiting.pop_front()
+                {
+                    (oldest.reply)(Err(RequestError::Stale));
+                }
+                self.waiting.push_back((uri.clone(), version, request));
+                self.release(&uri, running);
+            }
             Event::Restart | Event::Shutdown | Event::Incoming { .. } | Event::Exited { .. } => {}
+        }
+    }
+
+    /// Sends the requests waiting on `uri` that its current version satisfies, and answers
+    /// `Stale` to those it moved past or that wait on a closed document.
+    fn release(&mut self, uri: &Uri, mut running: Option<&mut Running>) {
+        let current = self.docs.get(uri).map(|d| d.version);
+        let waiting = std::mem::take(&mut self.waiting);
+        for (waits_on, version, request) in waiting {
+            if waits_on != *uri {
+                self.waiting.push_back((waits_on, version, request));
+                continue;
+            }
+            match current {
+                Some(current) if current < version => {
+                    self.waiting.push_back((waits_on, version, request))
+                }
+                Some(current) if current == version => match running.as_deref_mut() {
+                    Some(running) => running.send_request(request),
+                    None => (request.reply)(Err(RequestError::Restarting)),
+                },
+                _ => (request.reply)(Err(RequestError::Stale)),
+            }
         }
     }
 }
@@ -863,7 +1190,7 @@ fn did_open(uri: &Uri, doc: &Doc) -> Message {
                 uri: uri.clone(),
                 language_id: doc.language_id.clone(),
                 version: doc.version,
-                text: doc.text.clone(),
+                text: doc.text.to_string(),
             },
         },
     )

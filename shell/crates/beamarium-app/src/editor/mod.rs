@@ -4,7 +4,14 @@
 //! from the editor to the store through `InputEditsEvent`. Every other edit is accepted by
 //! the store first and then carried into the editor by `lsp_edits::apply`. Reading, writing,
 //! and diffing files run on the background executor, never on the UI thread.
+//!
+//! Each file's language server sees every edit the editor reports, as one `didChange` at the
+//! store's version. Requests ask at the version whose text the editor showed, and the
+//! diagnostic store maps what servers publish forward to the text on screen.
 
+pub mod completion;
+pub mod goto;
+pub mod hover;
 pub mod languages;
 pub mod watch;
 
@@ -14,22 +21,91 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
+use beamarium_app::diagnostics::{DiagnosticStore, Item};
+use beamarium_app::outbox::{Outbox, Reported};
 use beamarium_buffers::disk::{self, LoadError};
 use beamarium_buffers::save::{self, FORMAT_LIMIT};
-use beamarium_buffers::{Applied, BufferStore, Change, DiskOutcome, Edit, Origin, Rope, lsp_edits};
+use beamarium_buffers::{
+    Applied, BufferStore, Change, DiskOutcome, Edit, Observed, Origin, Rope, Version, lsp_edits,
+};
+use beamarium_lsp::lsp_types::request::{Formatting, Request as _};
+use beamarium_lsp::lsp_types::{
+    self, DocumentFormattingParams, FormattingOptions, OneOf, TextDocumentIdentifier,
+    TextDocumentPositionParams, Uri,
+};
+use beamarium_lsp::{Handle, Published, RequestError, file_path, file_uri, position};
+use beamarium_servers::ServerKind;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
+    AppContext as _, AsyncApp, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, canvas, div, px,
+    Subscription, Task, WeakEntity, Window, canvas, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Editor, EditorState, InputEditsEvent};
+use gpui_component::input::{Editor, EditorState, InputEditsEvent, RopeExt as _};
 use gpui_component::{ActiveTheme as _, Sizable as _};
 
-/// Formats a buffer's text and returns the edits, or `None` when it cannot. E4 plugs the
-/// language server in here; a save waits for it at most [`FORMAT_LIMIT`].
-pub type Formatter = Rc<dyn Fn(&Path, Rope, &mut App) -> Task<Option<Vec<Edit>>>>;
+/// A language server and the files it serves: those under `root` in one of `languages`.
+pub struct Route {
+    pub kind: ServerKind,
+    pub root: PathBuf,
+    pub languages: &'static [&'static str],
+    pub handle: Handle,
+}
+
+/// A request about one file, at the version whose text the editor showed.
+pub struct Ask {
+    pub handle: Handle,
+    pub uri: Uri,
+    pub version: i32,
+}
+
+impl Ask {
+    pub fn position(&self, text: &Rope, offset: usize) -> TextDocumentPositionParams {
+        TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier {
+                uri: self.uri.clone(),
+            },
+            position: position::to_lsp(text, offset),
+        }
+    }
+
+    pub fn request<R: lsp_types::request::Request>(
+        self,
+        params: R::Params,
+    ) -> futures::channel::oneshot::Receiver<Result<R::Result, RequestError>> {
+        self.handle
+            .request::<R>(Some((self.uri, self.version)), params)
+    }
+}
+
+/// The server's version for a buffer version.
+fn lsp_version(version: Version) -> i32 {
+    i32::try_from(version).unwrap_or(i32::MAX)
+}
+
+/// A server's range in the editor's columns, which count characters, not UTF-16 units.
+pub fn to_editor(text: &Rope, range: lsp_types::Range) -> lsp_types::Range {
+    let start = position::from_lsp(text, range.start);
+    let end = position::from_lsp(text, range.end);
+    lsp_types::Range {
+        start: text.offset_to_position(start),
+        end: text.offset_to_position(end),
+    }
+}
+
+/// One row of the Problems tab.
+#[derive(Debug, Clone)]
+pub struct Problem {
+    pub path: PathBuf,
+    /// Where it starts, in the server's line and column.
+    pub at: lsp_types::Position,
+    /// The line and character column, from 1, as shown.
+    pub line: usize,
+    pub column: usize,
+    pub severity: Option<lsp_types::DiagnosticSeverity>,
+    pub message: String,
+}
 
 /// How many keystroke latencies the pane keeps for `query editor`.
 const KEY_SAMPLES: usize = 10_000;
@@ -52,6 +128,19 @@ pub struct Perf {
     pub key_sent: Option<(Instant, Instant)>,
     /// Keystroke queued to painted frame.
     pub key_ms: VecDeque<f64>,
+    /// When the latest diagnostics arrived from a server, until they are painted.
+    pub diagnostics_received: Option<Instant>,
+    /// Diagnostics arriving from the server to painted, and the last typed edit to arriving.
+    pub diagnostics_ms: VecDeque<f64>,
+    pub diagnostics_server_ms: VecDeque<f64>,
+    /// The last typed edit, to time the server's diagnostics.
+    pub typed: Option<Instant>,
+    /// When the editor asked for completions, and the server's own share, until the menu shows.
+    pub completion: Option<(Instant, Option<std::time::Duration>)>,
+    /// Completion asked to menu painted, the server's share of it, and the rest.
+    pub completion_ms: VecDeque<f64>,
+    pub completion_server_ms: VecDeque<f64>,
+    pub completion_added_ms: VecDeque<f64>,
     /// gpui starting to handle the keystroke to the painted frame: the main thread's own
     /// work, plus any wait for the display's next refresh when gpui does not draw at once.
     pub key_cpu_ms: VecDeque<f64>,
@@ -71,6 +160,21 @@ impl Perf {
         self.key_ms.clear();
         self.key_cpu_ms.clear();
     }
+
+    fn sample(samples: &mut VecDeque<f64>, value: f64) {
+        if samples.len() == KEY_SAMPLES {
+            samples.pop_front();
+        }
+        samples.push_back(value);
+    }
+
+    pub fn clear_language(&mut self) {
+        self.diagnostics_ms.clear();
+        self.diagnostics_server_ms.clear();
+        self.completion_ms.clear();
+        self.completion_server_ms.clear();
+        self.completion_added_ms.clear();
+    }
 }
 
 pub struct EditorPane {
@@ -81,7 +185,13 @@ pub struct EditorPane {
     opening: Vec<PathBuf>,
     /// Paths with a disk check running, and whether another was asked for meanwhile.
     checking: BTreeMap<PathBuf, bool>,
-    pub formatter: Option<Formatter>,
+    /// The running language servers.
+    routes: Vec<Route>,
+    /// Edits the editor reported that the file's server has yet to get.
+    outbox: Outbox,
+    pub diagnostics: DiagnosticStore,
+    /// Where to put the cursor once a file being opened for a definition shows.
+    reveal: Option<(PathBuf, lsp_types::Position)>,
     /// Why the last open failed. It has no buffer to belong to, so it shows until the next
     /// tab change. Save and reload errors belong to their buffer.
     open_error: Option<SharedString>,
@@ -100,7 +210,10 @@ impl EditorPane {
             active: None,
             opening: Vec::new(),
             checking: BTreeMap::new(),
-            formatter: None,
+            routes: Vec::new(),
+            outbox: Outbox::default(),
+            diagnostics: DiagnosticStore::default(),
+            reveal: None,
             open_error: None,
             watch: None,
             perf: Perf::default(),
@@ -127,6 +240,228 @@ impl EditorPane {
             .and_then(|b| b.error())
             .map(|e| SharedString::from(e.to_string()))
             .or_else(|| self.open_error.clone())
+    }
+
+    /// The server that serves `path`: the one with the deepest root above it that takes its
+    /// language.
+    fn route(&self, path: &Path) -> Option<&Route> {
+        let language = languages::for_path(path);
+        self.routes
+            .iter()
+            .filter(|r| path.starts_with(&r.root) && r.languages.contains(&language))
+            .max_by_key(|r| r.root.components().count())
+    }
+
+    /// Adds a running server and opens to it every open file it serves.
+    pub fn attach(&mut self, route: Route) {
+        let (kind, root) = (route.kind, route.root.clone());
+        self.routes.retain(|r| !(r.kind == kind && r.root == root));
+        self.routes.push(route);
+        let paths: Vec<PathBuf> = self.store.paths().cloned().collect();
+        for path in paths {
+            if self
+                .route(&path)
+                .is_some_and(|r| r.kind == kind && r.root == root)
+            {
+                self.open_to_server(&path);
+            }
+        }
+    }
+
+    fn open_to_server(&self, path: &Path) {
+        if let (Some(route), Some(buffer)) = (self.route(path), self.store.get(path)) {
+            route.handle.open(
+                file_uri(path),
+                languages::for_path(path),
+                lsp_version(buffer.version()),
+                buffer.text().clone(),
+            );
+        }
+    }
+
+    /// Who to ask about `path` while the editor shows `text`. `None` when no server serves
+    /// the file or the buffer has moved on from `text`. Run from a task, after the edit that
+    /// made `text` reached the store.
+    pub fn ask(
+        pane: &WeakEntity<EditorPane>,
+        path: &Path,
+        text: &Rope,
+        cx: &mut AsyncApp,
+    ) -> Option<Ask> {
+        let ask = |pane: &EditorPane| {
+            let buffer = pane.store.get(path)?;
+            let current = !buffer.awaiting_echo()
+                && buffer.text().len() == text.len()
+                && buffer.text() == text;
+            if !current {
+                return None;
+            }
+            Some(Ask {
+                handle: pane.route(path)?.handle.clone(),
+                uri: file_uri(path),
+                version: lsp_version(buffer.version()),
+            })
+        };
+        pane.read_with(cx, |pane, _| ask(pane)).ok().flatten()
+    }
+
+    /// Whether the buffer for `path` is still at `version`, so an answer asked there still
+    /// describes the text on screen.
+    pub fn still_at(
+        pane: &WeakEntity<EditorPane>,
+        path: &Path,
+        version: i32,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        pane.read_with(cx, |pane, _| {
+            pane.store
+                .get(path)
+                .is_some_and(|b| lsp_version(b.version()) == version && !b.awaiting_echo())
+        })
+        .unwrap_or(false)
+    }
+
+    /// Sends the file's queued edits as one change, once the editor caught up with the store.
+    fn flush(&mut self, path: &Path) {
+        let Some(ready) = self.outbox.take(path, self.store.get(path)) else {
+            return;
+        };
+        if let Some(route) = self.route(path) {
+            route.handle.change(
+                file_uri(path),
+                lsp_version(ready.version),
+                ready.changes,
+                ready.text,
+            );
+        }
+    }
+
+    /// Takes a server's diagnostics for one file.
+    pub fn published(&mut self, source: &str, published: Published, cx: &mut Context<Self>) {
+        let Some(path) = file_path(&published.uri) else {
+            return;
+        };
+        let items = published
+            .diagnostics
+            .into_iter()
+            .map(|(range, diagnostic)| Item { range, diagnostic })
+            .collect();
+        let version = published.version.and_then(|v| u64::try_from(v).ok());
+        self.diagnostics.publish(&path, source, version, items);
+        if self.tabs.iter().any(|t| t.path == path) {
+            if let Some(typed) = self.perf.typed.take() {
+                let ms = published.received.saturating_duration_since(typed);
+                Perf::sample(
+                    &mut self.perf.diagnostics_server_ms,
+                    ms.as_secs_f64() * 1000.0,
+                );
+            }
+            self.perf.diagnostics_received = Some(published.received);
+        }
+        self.show_diagnostics(&path, cx);
+        cx.notify();
+    }
+
+    /// Puts the file's diagnostics, at the current version, into its editor. The editor
+    /// clears its own on every edit.
+    fn show_diagnostics(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.path == path) else {
+            return;
+        };
+        let buffer = self.store.get(path);
+        if buffer.is_some_and(|b| b.awaiting_echo()) {
+            return;
+        }
+        let items: Vec<(std::ops::Range<usize>, lsp_types::Diagnostic)> = self
+            .diagnostics
+            .current(path, buffer)
+            .into_iter()
+            .filter_map(|item| Some((item.range.clone()?, item.diagnostic.clone())))
+            .collect();
+        tab.state.update(cx, |state, cx| {
+            let text = state.text().clone();
+            if let Some(set) = state.diagnostics_mut() {
+                set.reset(&text);
+                for (range, diagnostic) in items {
+                    let mut diagnostic = gpui_component::highlighter::Diagnostic::from(diagnostic);
+                    diagnostic.range =
+                        text.offset_to_position(range.start)..text.offset_to_position(range.end);
+                    set.push(diagnostic);
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    /// Every diagnostic, by file and line.
+    pub fn problems(&mut self) -> Vec<Problem> {
+        let paths: Vec<PathBuf> = self.diagnostics.paths().cloned().collect();
+        let mut problems = Vec::new();
+        for path in paths {
+            let buffer = self.store.get(&path);
+            for item in self.diagnostics.current(&path, buffer) {
+                let d = &item.diagnostic;
+                let (at, line, column) = match (&item.range, buffer) {
+                    (Some(range), Some(buffer)) => {
+                        let shown = buffer.text().offset_to_position(range.start);
+                        (
+                            position::to_lsp(buffer.text(), range.start),
+                            shown.line as usize + 1,
+                            shown.character as usize + 1,
+                        )
+                    }
+                    _ => (
+                        d.range.start,
+                        d.range.start.line as usize + 1,
+                        d.range.start.character as usize + 1,
+                    ),
+                };
+                problems.push(Problem {
+                    path: path.clone(),
+                    at,
+                    line,
+                    column,
+                    severity: d.severity,
+                    message: d.message.clone(),
+                });
+            }
+        }
+        problems.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
+        problems
+    }
+
+    /// Opens `path` with the cursor at the server's position `at`.
+    pub fn reveal(
+        &mut self,
+        path: PathBuf,
+        at: lsp_types::Position,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.tabs.iter().position(|t| t.path == path) {
+            Some(ix) => {
+                self.activate(ix, window, cx);
+                self.place_cursor(ix, at, window, cx);
+            }
+            None => {
+                self.reveal = Some((path.clone(), at));
+                self.open(path, window, cx);
+            }
+        }
+    }
+
+    fn place_cursor(
+        &self,
+        ix: usize,
+        at: lsp_types::Position,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tabs[ix].state.update(cx, |state, cx| {
+            let offset = position::from_lsp(state.text(), at);
+            let shown = state.text().offset_to_position(offset);
+            state.set_cursor_position(shown, window, cx);
+        });
     }
 
     /// Opens `path` in a tab, or focuses its tab when it is open or opening. Tabs and buffers
@@ -197,6 +532,23 @@ impl EditorPane {
                 .language(language)
                 .default_value(text)
         });
+        let pane = cx.entity().downgrade();
+        state.update(cx, |state, _| {
+            let lsp = state.lsp_mut();
+            lsp.hover_provider = Some(Rc::new(hover::Hover {
+                pane: pane.clone(),
+                path: path.clone(),
+            }));
+            lsp.completion_provider = Some(Rc::new(completion::Completion {
+                pane: pane.clone(),
+                path: path.clone(),
+            }));
+            lsp.definition_provider = Some(Rc::new(goto::Definition {
+                pane: pane.clone(),
+                path: path.clone(),
+            }));
+            lsp.show_document = Some(goto::show_document(pane));
+        });
         let edits = cx.subscribe(&state, {
             let path = path.clone();
             move |pane: &mut EditorPane, _, event: &InputEditsEvent, cx| {
@@ -206,8 +558,19 @@ impl EditorPane {
                         old_end: edit.old_end_byte,
                         new_end: edit.new_end_byte,
                     };
-                    pane.store.observe(&path, change, after);
+                    let observed = pane.store.observe(&path, change, after);
+                    if matches!(observed, Some(Observed::Typed(_) | Observed::Resynced(_))) {
+                        pane.perf.typed = Some(Instant::now());
+                    }
+                    let reported = Reported {
+                        start: edit.start_byte,
+                        old_end: edit.old_end_byte,
+                        new_end: edit.new_end_byte,
+                    };
+                    pane.outbox.queue(&path, observed, reported, after);
                 }
+                pane.flush(&path);
+                pane.show_diagnostics(&path, cx);
                 cx.notify();
             }
         });
@@ -217,7 +580,15 @@ impl EditorPane {
             state,
             _edits: edits,
         });
+        self.open_to_server(&path);
+        self.show_diagnostics(&path, cx);
         self.activate(self.tabs.len() - 1, window, cx);
+        if let Some((_, at)) = self
+            .reveal
+            .take_if(|(wanted, _)| *wanted == asked || *wanted == path)
+        {
+            self.place_cursor(self.tabs.len() - 1, at, window, cx);
+        }
         // The file may have changed after the read and before the buffer existed to notice.
         self.check_disk(path, window, cx);
     }
@@ -261,12 +632,14 @@ impl EditorPane {
         let Some(buffer) = self.store.get(&path) else {
             return;
         };
-        let Some(formatter) = self.formatter.clone().filter(|_| !buffer.is_saving()) else {
+        let version = buffer.version();
+        let format = (!buffer.is_saving())
+            .then(|| self.format(&path, version, buffer.text().clone(), cx))
+            .flatten();
+        let Some(format) = format else {
             self.write(path, window, cx);
             return;
         };
-        let version = buffer.version();
-        let format = formatter(&path, buffer.text().clone(), cx);
         let limit = cx.background_executor().timer(FORMAT_LIMIT);
         cx.spawn_in(window, async move |this, cx| {
             let edits = save::within(format, limit).await.flatten();
@@ -280,6 +653,43 @@ impl EditorPane {
             });
         })
         .detach();
+    }
+
+    /// Asks the file's server to format the text at `version`, when it formats at all.
+    fn format(
+        &self,
+        path: &Path,
+        version: Version,
+        text: Rope,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Option<Vec<Edit>>>> {
+        let route = self.route(path)?;
+        let formats = route
+            .handle
+            .capabilities()?
+            .document_formatting_provider
+            .is_some_and(|p| !matches!(p, OneOf::Left(false)));
+        if !formats {
+            return None;
+        }
+        let uri = file_uri(path);
+        let params = DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            options: FormattingOptions {
+                tab_size: 2,
+                insert_spaces: true,
+                ..Default::default()
+            },
+            work_done_progress_params: Default::default(),
+        };
+        let answer = route
+            .handle
+            .request::<Formatting>(Some((uri, lsp_version(version))), params);
+        debug_assert_eq!(Formatting::METHOD, "textDocument/formatting");
+        Some(cx.background_executor().spawn(async move {
+            let edits = answer.await.ok()?.ok()??;
+            Some(lsp_edits::from_lsp(&text, &edits))
+        }))
     }
 
     fn write(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -503,11 +913,30 @@ impl Render for EditorPane {
                 canvas(
                     |_, _, _| {},
                     move |_, _, _, cx| {
-                        entity.update(cx, |pane, _| {
+                        entity.update(cx, |pane, cx| {
                             let now = Instant::now();
+                            let ms = |from: Instant| (now - from).as_secs_f64() * 1000.0;
                             if let Some((posted, began)) = pane.perf.key_sent.take() {
-                                let ms = |from: Instant| (now - from).as_secs_f64() * 1000.0;
                                 pane.perf.record_key(ms(posted), ms(began));
+                            }
+                            if let Some(received) = pane.perf.diagnostics_received.take() {
+                                Perf::sample(&mut pane.perf.diagnostics_ms, ms(received));
+                            }
+                            let menu_open = pane
+                                .active_state()
+                                .is_some_and(|state| state.read(cx).completion_menu_state().open);
+                            if menu_open && let Some((asked, server)) = pane.perf.completion.take()
+                            {
+                                let total = ms(asked);
+                                Perf::sample(&mut pane.perf.completion_ms, total);
+                                if let Some(server) = server {
+                                    let server = server.as_secs_f64() * 1000.0;
+                                    Perf::sample(&mut pane.perf.completion_server_ms, server);
+                                    Perf::sample(
+                                        &mut pane.perf.completion_added_ms,
+                                        total - server,
+                                    );
+                                }
                             }
                             if let Some((path, started)) = &pane.perf.open_started
                                 && pane.active_path() == Some(path.as_path())
@@ -521,5 +950,26 @@ impl Render for EditorPane {
                 .absolute()
                 .size_0(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_ranges_become_editor_character_columns() {
+        let text = Rope::from_str("a😀bc\nx");
+        let range = lsp_types::Range::new(
+            lsp_types::Position::new(0, 3),
+            lsp_types::Position::new(0, 4),
+        );
+        assert_eq!(
+            to_editor(&text, range),
+            lsp_types::Range::new(
+                lsp_types::Position::new(0, 2),
+                lsp_types::Position::new(0, 3)
+            )
+        );
     }
 }
