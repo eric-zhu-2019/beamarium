@@ -3,15 +3,17 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use beamarium_app::diagnostics::Anchor;
 use beamarium_lsp::lsp_types::request::Completion as CompletionRequest;
 use beamarium_lsp::lsp_types::{
-    CompletionContext, CompletionItem, CompletionParams, CompletionResponse, CompletionTextEdit,
-    CompletionTriggerKind, InsertTextFormat,
+    self, CompletionContext, CompletionItem, CompletionParams, CompletionResponse,
+    CompletionTextEdit, CompletionTriggerKind, InsertTextFormat,
 };
+use beamarium_lsp::position;
 use gpui::{App, Task, WeakEntity, Window};
-use gpui_component::input::{CompletionProvider, Rope};
+use gpui_component::input::{CompletionProvider, Rope, RopeExt as _};
 
-use super::{EditorPane, to_editor};
+use super::EditorPane;
 
 pub struct Completion {
     pub pane: WeakEntity<EditorPane>,
@@ -19,7 +21,9 @@ pub struct Completion {
 }
 
 impl CompletionProvider for Completion {
-    /// An empty list while the server restarts or the text moved on.
+    /// An empty list while the server restarts or the text moved on. The items' ranges are
+    /// kept in bytes too, so the pane can move them along with typing that outruns the
+    /// next answer.
     fn completions(
         &self,
         text: &Rope,
@@ -46,29 +50,47 @@ impl CompletionProvider for Completion {
                     trigger_character: None,
                 }),
             };
-            let handle = ask.handle.clone();
-            let Ok(Ok(Some(mut response))) = ask.request::<CompletionRequest>(params).await else {
+            let version = ask.version;
+            let answered = ask.request_timed::<CompletionRequest>(params).await;
+            let Ok(answered) = answered else {
                 return Ok(none);
             };
-            let server = handle.answered_in("textDocument/completion");
-            let _ = pane.update(cx, |pane, _| pane.perf.completion = Some((asked, server)));
+            let Ok(Some(mut response)) = answered.result else {
+                return Ok(none);
+            };
+            if !EditorPane::still_at(&pane, &path, version, cx) {
+                return Ok(none);
+            }
             let items = match &mut response {
                 CompletionResponse::Array(items) => items,
                 CompletionResponse::List(list) => &mut list.items,
             };
-            for item in items {
+            let bytes = |range: lsp_types::Range| {
+                position::from_lsp(&text, range.start)..position::from_lsp(&text, range.end)
+            };
+            let mut ranges = Vec::with_capacity(items.len());
+            for item in items.iter_mut() {
                 as_plain_text(item);
-                match &mut item.text_edit {
-                    Some(CompletionTextEdit::Edit(edit)) => {
-                        edit.range = to_editor(&text, edit.range)
-                    }
+                let item_ranges = match &item.text_edit {
+                    Some(CompletionTextEdit::Edit(edit)) => vec![bytes(edit.range)],
                     Some(CompletionTextEdit::InsertAndReplace(edit)) => {
-                        edit.insert = to_editor(&text, edit.insert);
-                        edit.replace = to_editor(&text, edit.replace);
+                        vec![bytes(edit.insert), bytes(edit.replace)]
                     }
-                    None => {}
-                }
+                    None => vec![],
+                };
+                place(item, &item_ranges, &text);
+                ranges.push(item_ranges);
             }
+            let anchor = Anchor {
+                path: path.clone(),
+                version: u64::try_from(version).unwrap_or_default(),
+                labels: items.iter().map(|i| i.label.clone()).collect(),
+                ranges,
+            };
+            let _ = pane.update(cx, |pane, _| {
+                pane.perf.completion = Some((asked, answered.server));
+                pane.completion = Some(anchor);
+            });
             Ok(response)
         })
     }
@@ -78,6 +100,22 @@ impl CompletionProvider for Completion {
             .chars()
             .last()
             .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '@'))
+    }
+}
+
+/// Sets the item's text edit to `ranges`, bytes of `text`, in the editor's columns.
+pub fn place(item: &mut CompletionItem, ranges: &[std::ops::Range<usize>], text: &Rope) {
+    let at = |range: &std::ops::Range<usize>| lsp_types::Range {
+        start: text.offset_to_position(range.start),
+        end: text.offset_to_position(range.end),
+    };
+    match (&mut item.text_edit, ranges) {
+        (Some(CompletionTextEdit::Edit(edit)), [range]) => edit.range = at(range),
+        (Some(CompletionTextEdit::InsertAndReplace(edit)), [insert, replace]) => {
+            edit.insert = at(insert);
+            edit.replace = at(replace);
+        }
+        _ => {}
     }
 }
 

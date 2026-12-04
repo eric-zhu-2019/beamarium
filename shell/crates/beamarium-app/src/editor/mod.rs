@@ -15,8 +15,10 @@ pub mod hover;
 pub mod languages;
 pub mod watch;
 
+use beamarium_app::{format, read_only};
+
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
@@ -24,9 +26,10 @@ use std::time::Instant;
 use beamarium_app::diagnostics::{DiagnosticStore, Item};
 use beamarium_app::outbox::{Outbox, Reported};
 use beamarium_buffers::disk::{self, LoadError};
-use beamarium_buffers::save::{self, FORMAT_LIMIT};
+use beamarium_buffers::save::FORMAT_LIMIT;
 use beamarium_buffers::{
-    Applied, BufferStore, Change, DiskOutcome, Edit, Observed, Origin, Rope, Version, lsp_edits,
+    Applied, BufferStore, Change, DiskOutcome, Edit, EditError, Observed, Origin, Rope, Version,
+    lsp_edits,
 };
 use beamarium_lsp::lsp_types::request::{Formatting, Request as _};
 use beamarium_lsp::lsp_types::{
@@ -42,7 +45,7 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, canvas, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Editor, EditorState, InputEditsEvent, RopeExt as _};
+use gpui_component::input::{Editor, EditorState, GoToDefinition, InputEditsEvent, RopeExt as _};
 use gpui_component::{ActiveTheme as _, Sizable as _};
 
 /// A language server and the files it serves: those under `root` in one of `languages`.
@@ -77,6 +80,14 @@ impl Ask {
         self.handle
             .request::<R>(Some((self.uri, self.version)), params)
     }
+
+    pub fn request_timed<R: lsp_types::request::Request>(
+        self,
+        params: R::Params,
+    ) -> futures::channel::oneshot::Receiver<beamarium_lsp::Answered<R::Result>> {
+        self.handle
+            .request_timed::<R>(Some((self.uri, self.version)), params)
+    }
 }
 
 /// The server's version for a buffer version.
@@ -94,21 +105,15 @@ pub fn to_editor(text: &Rope, range: lsp_types::Range) -> lsp_types::Range {
     }
 }
 
-/// One row of the Problems tab.
-#[derive(Debug, Clone)]
-pub struct Problem {
-    pub path: PathBuf,
-    /// Where it starts, in the server's line and column.
-    pub at: lsp_types::Position,
-    /// The line and character column, from 1, as shown.
-    pub line: usize,
-    pub column: usize,
-    pub severity: Option<lsp_types::DiagnosticSeverity>,
-    pub message: String,
-}
+pub use beamarium_app::diagnostics::Problem;
 
 /// How many keystroke latencies the pane keeps for `query editor`.
 const KEY_SAMPLES: usize = 10_000;
+/// The format a save waits for: the edits, or why there are none.
+type FormatTask = Task<Result<Vec<Edit>, format::Skipped>>;
+
+/// How long a save's notice shows.
+const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Tab {
     path: PathBuf,
@@ -128,14 +133,17 @@ pub struct Perf {
     pub key_sent: Option<(Instant, Instant)>,
     /// Keystroke queued to painted frame.
     pub key_ms: VecDeque<f64>,
-    /// When the latest diagnostics arrived from a server, until they are painted.
-    pub diagnostics_received: Option<Instant>,
-    /// Diagnostics arriving from the server to painted, and the last typed edit to arriving.
+    /// When the latest diagnostics arrived from a server, and the shell's time from the
+    /// keystroke to sending the text they describe, until they are painted.
+    pub diagnostics_received: Option<(Instant, f64)>,
+    /// The shell's part of keystroke to painted diagnostics: keystroke to the server getting
+    /// the text, plus arrival to painted. The server's part is getting the text to arrival.
     pub diagnostics_ms: VecDeque<f64>,
     pub diagnostics_server_ms: VecDeque<f64>,
-    /// The last typed edit, to time the server's diagnostics.
-    pub typed: Option<Instant>,
-    /// When the editor asked for completions, and the server's own share, until the menu shows.
+    /// Recent typed versions and their keystrokes, to time the diagnostics for each.
+    pub typed: VecDeque<(Version, Instant)>,
+    /// When the editor asked for completions, and the server's time for that request, until
+    /// the menu shows.
     pub completion: Option<(Instant, Option<std::time::Duration>)>,
     /// Completion asked to menu painted, the server's share of it, and the rest.
     pub completion_ms: VecDeque<f64>,
@@ -169,6 +177,9 @@ impl Perf {
     }
 
     pub fn clear_language(&mut self) {
+        self.typed.clear();
+        self.diagnostics_received = None;
+        self.completion = None;
         self.diagnostics_ms.clear();
         self.diagnostics_server_ms.clear();
         self.completion_ms.clear();
@@ -197,6 +208,15 @@ pub struct EditorPane {
     open_error: Option<SharedString>,
     /// Watches the folders of open files that live outside the workspace folder.
     pub watch: Option<Rc<watch::Watch>>,
+    /// The workspace folder. Files outside it, or in its dependencies and build output, open
+    /// read-only, so a definition in the toolchain or a dependency is never saved over.
+    pub root: Option<PathBuf>,
+    /// Paths that opened read-only for living outside the workspace.
+    locked: BTreeSet<PathBuf>,
+    /// The version and byte ranges the open completion menu's items were made for.
+    completion: Option<beamarium_app::diagnostics::Anchor>,
+    /// A short message about the last save, and when it was shown.
+    notice: Option<(SharedString, Instant)>,
     pub perf: Perf,
     /// Painted bounds of the conflict banner's buttons, for automation.
     regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
@@ -216,6 +236,10 @@ impl EditorPane {
             reveal: None,
             open_error: None,
             watch: None,
+            root: None,
+            locked: BTreeSet::new(),
+            completion: None,
+            notice: None,
             perf: Perf::default(),
             regions,
         }
@@ -348,15 +372,21 @@ impl EditorPane {
             .collect();
         let version = published.version.and_then(|v| u64::try_from(v).ok());
         self.diagnostics.publish(&path, source, version, items);
-        if self.tabs.iter().any(|t| t.path == path) {
-            if let Some(typed) = self.perf.typed.take() {
-                let ms = published.received.saturating_duration_since(typed);
-                Perf::sample(
-                    &mut self.perf.diagnostics_server_ms,
-                    ms.as_secs_f64() * 1000.0,
-                );
-            }
-            self.perf.diagnostics_received = Some(published.received);
+        if self.tabs.iter().any(|t| t.path == path)
+            && let (Some(version), Some(sent)) = (version, published.sent)
+            && let Some(ix) = self.perf.typed.iter().position(|(v, _)| *v == version)
+        {
+            let typed = self.perf.typed[ix].1;
+            self.perf.typed.drain(..=ix);
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            Perf::sample(
+                &mut self.perf.diagnostics_server_ms,
+                ms(published.received.saturating_duration_since(sent)),
+            );
+            self.perf.diagnostics_received = Some((
+                published.received,
+                ms(sent.saturating_duration_since(typed)),
+            ));
         }
         self.show_diagnostics(&path, cx);
         cx.notify();
@@ -393,41 +423,51 @@ impl EditorPane {
         });
     }
 
+    /// Moves the open completion menu's items along with typing the server has not answered
+    /// yet, so Enter replaces the word as it now reads. A menu whose items cannot follow
+    /// closes.
+    fn reanchor_completion(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let (Some(tab), Some(buffer)) = (
+            self.tabs.iter().find(|t| t.path == path),
+            self.store.get(path),
+        ) else {
+            return;
+        };
+        if buffer.awaiting_echo() {
+            return;
+        }
+        let Some(anchor) = self
+            .completion
+            .as_mut()
+            .filter(|a| a.path == path && a.version != buffer.version())
+        else {
+            return;
+        };
+        let menu = tab.state.read(cx).completion_menu_state();
+        if !menu.open || !menu.items.iter().map(|i| &i.label).eq(anchor.labels.iter()) {
+            self.completion = None;
+            return;
+        }
+        if !anchor.follow(buffer) {
+            self.completion = None;
+            tab.state
+                .update(cx, |state, cx| state.dismiss_completion_overlay(cx));
+            return;
+        }
+        let mut items = menu.items.clone();
+        let (start, query) = (menu.trigger_start_offset, menu.query.clone());
+        for (item, ranges) in items.iter_mut().zip(&anchor.ranges) {
+            completion::place(item, ranges, buffer.text());
+        }
+        tab.state.update(cx, |state, cx| {
+            let start = start.unwrap_or_else(|| state.cursor());
+            state.present_completion_items(start, query, items, cx);
+        });
+    }
+
     /// Every diagnostic, by file and line.
     pub fn problems(&mut self) -> Vec<Problem> {
-        let paths: Vec<PathBuf> = self.diagnostics.paths().cloned().collect();
-        let mut problems = Vec::new();
-        for path in paths {
-            let buffer = self.store.get(&path);
-            for item in self.diagnostics.current(&path, buffer) {
-                let d = &item.diagnostic;
-                let (at, line, column) = match (&item.range, buffer) {
-                    (Some(range), Some(buffer)) => {
-                        let shown = buffer.text().offset_to_position(range.start);
-                        (
-                            position::to_lsp(buffer.text(), range.start),
-                            shown.line as usize + 1,
-                            shown.character as usize + 1,
-                        )
-                    }
-                    _ => (
-                        d.range.start,
-                        d.range.start.line as usize + 1,
-                        d.range.start.character as usize + 1,
-                    ),
-                };
-                problems.push(Problem {
-                    path: path.clone(),
-                    at,
-                    line,
-                    column,
-                    severity: d.severity,
-                    message: d.message.clone(),
-                });
-            }
-        }
-        problems.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
-        problems
+        self.diagnostics.problems(&self.store).to_vec()
     }
 
     /// Opens `path` with the cursor at the server's position `at`.
@@ -503,7 +543,7 @@ impl EditorPane {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let (path, loaded) = match loaded {
+        let (path, mut loaded) = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {
                 self.open_error = Some(format!("Cannot open {title}: {e}").into());
@@ -526,11 +566,21 @@ impl EditorPane {
         }
         let language = languages::for_path(&path);
         let text = loaded.text.clone();
+        let locked = self
+            .root
+            .as_deref()
+            .is_some_and(|root| read_only::outside_project(root, &path));
+        if locked {
+            loaded.read_only = true;
+            self.locked.insert(path.clone());
+        }
         self.store.open(&path, loaded);
         let state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language(language)
-                .default_value(text)
+                .default_value(text);
+            state.set_readonly(locked, cx);
+            state
         });
         let pane = cx.entity().downgrade();
         state.update(cx, |state, _| {
@@ -559,8 +609,11 @@ impl EditorPane {
                         new_end: edit.new_end_byte,
                     };
                     let observed = pane.store.observe(&path, change, after);
-                    if matches!(observed, Some(Observed::Typed(_) | Observed::Resynced(_))) {
-                        pane.perf.typed = Some(Instant::now());
+                    if let Some(Observed::Typed(v) | Observed::Resynced(v)) = observed {
+                        if pane.perf.typed.len() == 64 {
+                            pane.perf.typed.pop_front();
+                        }
+                        pane.perf.typed.push_back((v, Instant::now()));
                     }
                     let reported = Reported {
                         start: edit.start_byte,
@@ -571,6 +624,7 @@ impl EditorPane {
                 }
                 pane.flush(&path);
                 pane.show_diagnostics(&path, cx);
+                pane.reanchor_completion(&path, cx);
                 cx.notify();
             }
         });
@@ -612,9 +666,13 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locked = self.locked.contains(path);
         if let Some(tab) = self.tabs.iter().find(|t| t.path == path) {
             tab.state.update(cx, |state, cx| {
-                lsp_edits::apply(state, &applied.edits, window, cx)
+                // A read-only editor ignores edits, even the store's own.
+                state.set_readonly(false, cx);
+                lsp_edits::apply(state, &applied.edits, window, cx);
+                state.set_readonly(locked, cx);
             });
         }
         cx.notify();
@@ -627,27 +685,44 @@ impl EditorPane {
     }
 
     /// Formats within [`FORMAT_LIMIT`], then writes the buffer off the UI thread. A format
-    /// that comes back after the user typed is stale, and the save goes ahead without it.
+    /// that comes back after the user typed is stale, and the save goes ahead without it. A
+    /// save without formatting says why.
     fn save_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(buffer) = self.store.get(&path) else {
             return;
         };
+        if self.locked.contains(&path) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.show_notice(
+                format!("{name} is outside the project, so it opened read-only"),
+                cx,
+            );
+            return;
+        }
         let version = buffer.version();
         let format = (!buffer.is_saving())
             .then(|| self.format(&path, version, buffer.text().clone(), cx))
             .flatten();
-        let Some(format) = format else {
+        let Some((server, format)) = format else {
             self.write(path, window, cx);
             return;
         };
-        let limit = cx.background_executor().timer(FORMAT_LIMIT);
         cx.spawn_in(window, async move |this, cx| {
-            let edits = save::within(format, limit).await.flatten();
+            let formatted = format.await;
             let _ = this.update_in(cx, |pane, window, cx| {
-                if let Some(edits) = edits
-                    && let Ok(applied) = pane.store.edit(&path, version, edits, Origin::Format)
-                {
-                    pane.apply(&path, &applied, window, cx);
+                let skipped = match formatted {
+                    Ok(edits) => match pane.store.edit(&path, version, edits, Origin::Format) {
+                        Ok(applied) => {
+                            pane.apply(&path, &applied, window, cx);
+                            None
+                        }
+                        Err(EditError::Stale { .. }) => Some(format::Skipped::Moved),
+                        Err(_) => Some(format::Skipped::Refused),
+                    },
+                    Err(skipped) => Some(skipped),
+                };
+                if let Some(skipped) = skipped {
+                    pane.show_notice(skipped.notice(server), cx);
                 }
                 pane.write(path, window, cx);
             });
@@ -655,14 +730,15 @@ impl EditorPane {
         .detach();
     }
 
-    /// Asks the file's server to format the text at `version`, when it formats at all.
+    /// Asks the file's server to format the text at `version`, when it formats at all, and
+    /// names the server.
     fn format(
         &self,
         path: &Path,
         version: Version,
         text: Rope,
         cx: &mut Context<Self>,
-    ) -> Option<Task<Option<Vec<Edit>>>> {
+    ) -> Option<(&'static str, FormatTask)> {
         let route = self.route(path)?;
         let formats = route
             .handle
@@ -686,10 +762,33 @@ impl EditorPane {
             .handle
             .request::<Formatting>(Some((uri, lsp_version(version))), params);
         debug_assert_eq!(Formatting::METHOD, "textDocument/formatting");
-        Some(cx.background_executor().spawn(async move {
-            let edits = answer.await.ok()?.ok()??;
-            Some(lsp_edits::from_lsp(&text, &edits))
-        }))
+        let limit = cx.background_executor().timer(FORMAT_LIMIT);
+        let task = cx
+            .background_executor()
+            .spawn(async move { format::settle(&text, answer, limit).await });
+        Some((route.kind.name(), task))
+    }
+
+    /// Shows `text` above the editor for a few seconds.
+    fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        let shown = Instant::now();
+        self.notice = Some((text.into(), shown));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_FOR).await;
+            let _ = this.update(cx, |pane, cx| {
+                if pane.notice.as_ref().is_some_and(|(_, at)| *at == shown) {
+                    pane.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The short message about the last save, while it shows.
+    pub fn notice(&self) -> Option<&SharedString> {
+        self.notice.as_ref().map(|(text, _)| text)
     }
 
     fn write(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -704,7 +803,11 @@ impl EditorPane {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 format!("Cannot save {name}: {e}")
             });
+            let saved = result.is_ok();
             let _ = this.update_in(cx, |pane, window, cx| {
+                if saved && let Some(route) = pane.route(&path) {
+                    route.handle.saved(file_uri(&path));
+                }
                 if pane.store.finish_save(&path, result) {
                     pane.save_path(path.clone(), window, cx);
                 }
@@ -737,12 +840,19 @@ impl EditorPane {
             let _ = this.update_in(cx, |pane, window, cx| {
                 let mut again = pane.checking.remove(&path).unwrap_or(false);
                 match read {
-                    Ok(Some(read)) => match pane.store.disk_changed(&path, read) {
-                        DiskOutcome::Reloaded(applied) => pane.apply(&path, &applied, window, cx),
-                        DiskOutcome::Stale => again = true,
-                        DiskOutcome::Conflict => cx.notify(),
-                        DiskOutcome::Unchanged | DiskOutcome::Deferred | DiskOutcome::NotOpen => {}
-                    },
+                    Ok(Some(mut read)) => {
+                        read.loaded.read_only |= pane.locked.contains(&path);
+                        match pane.store.disk_changed(&path, read) {
+                            DiskOutcome::Reloaded(applied) => {
+                                pane.apply(&path, &applied, window, cx)
+                            }
+                            DiskOutcome::Stale => again = true,
+                            DiskOutcome::Conflict => cx.notify(),
+                            DiskOutcome::Unchanged
+                            | DiskOutcome::Deferred
+                            | DiskOutcome::NotOpen => {}
+                        }
+                    }
                     // A deleted file keeps its buffer; the next save writes it again.
                     Ok(None) => {}
                     // A file that grew past the limit or stopped being UTF-8 keeps its buffer,
@@ -897,17 +1007,33 @@ impl Render for EditorPane {
                 .text_color(cx.theme().danger_foreground)
                 .child(m)
         });
+        let notice = self.notice().map(|n| {
+            div()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .bg(cx.theme().secondary)
+                .text_color(cx.theme().muted_foreground)
+                .child(n.clone())
+        });
         div()
             .size_full()
             .flex()
             .flex_col()
             .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
             .children(message)
+            .children(notice)
             .children(banner)
-            .children(
-                active
-                    .map(|(_, state)| div().flex_1().min_h_0().child(Editor::new(&state).h_full())),
-            )
+            .children(active.map(|(path, state)| {
+                // The element sets the state's read-only flag on every paint, so the lock
+                // set when the file opened lasts only if the element carries it too.
+                let locked = self.locked.contains(&path);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .capture_any_mouse_down(go_to_definition_on_first_click(state.clone()))
+                    .child(Editor::new(&state).readonly(locked).h_full())
+            }))
             .child(
                 // Painted after the editor in the same frame, so it times what the user sees.
                 canvas(
@@ -919,8 +1045,9 @@ impl Render for EditorPane {
                             if let Some((posted, began)) = pane.perf.key_sent.take() {
                                 pane.perf.record_key(ms(posted), ms(began));
                             }
-                            if let Some(received) = pane.perf.diagnostics_received.take() {
-                                Perf::sample(&mut pane.perf.diagnostics_ms, ms(received));
+                            if let Some((received, before)) = pane.perf.diagnostics_received.take()
+                            {
+                                Perf::sample(&mut pane.perf.diagnostics_ms, before + ms(received));
                             }
                             let menu_open = pane
                                 .active_state()
@@ -953,9 +1080,50 @@ impl Render for EditorPane {
     }
 }
 
+/// The editor goes to a definition on Cmd-click only when the pointer already rested on the
+/// symbol with Cmd held, which asked the server ahead of the click. A first Cmd-click without
+/// that only moves the caret, so this asks for the definition at the caret it moved to.
+fn go_to_definition_on_first_click(
+    state: Entity<EditorState>,
+) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+    move |event, window, cx| {
+        let cmd = event.modifiers.platform
+            && !event.modifiers.alt
+            && !event.modifiers.shift
+            && !event.modifiers.control;
+        if event.button != gpui::MouseButton::Left || event.click_count != 1 || !cmd {
+            return;
+        }
+        let before = state.read(cx).selected_range();
+        let state = state.clone();
+        window.defer(cx, move |window, cx| {
+            let after = state.read(cx).selected_range();
+            // A click the editor took as go to definition leaves the caret where it was.
+            if after != before && after.is_empty() {
+                window.dispatch_action(Box::new(GoToDefinition), cx);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_language_reset_forgets_timings_still_in_flight() {
+        let mut perf = Perf::default();
+        let now = Instant::now();
+        perf.typed.push_back((3, now));
+        perf.diagnostics_received = Some((now, 1.0));
+        perf.completion = Some((now, None));
+        perf.diagnostics_ms.push_back(1.0);
+        perf.clear_language();
+        assert!(perf.typed.is_empty());
+        assert!(perf.diagnostics_received.is_none());
+        assert!(perf.completion.is_none());
+        assert!(perf.diagnostics_ms.is_empty());
+    }
 
     #[test]
     fn server_ranges_become_editor_character_columns() {

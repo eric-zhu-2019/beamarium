@@ -649,6 +649,10 @@ fn main() {
                     let editor = cx.new(|_| {
                         let mut pane = EditorPane::new(regions.clone());
                         pane.watch = watch.clone();
+                        pane.root = Some(
+                            std::fs::canonicalize(&args.folder)
+                                .unwrap_or_else(|_| args.folder.clone()),
+                        );
                         pane
                     });
                     let open: tree::OpenFile = Rc::new({

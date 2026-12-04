@@ -1,8 +1,12 @@
 pub mod core_client;
 #[path = "editor/diagnostics.rs"]
 pub mod diagnostics;
+#[path = "editor/format.rs"]
+pub mod format;
 #[path = "editor/outbox.rs"]
 pub mod outbox;
+#[path = "editor/read_only.rs"]
+pub mod read_only;
 pub mod servers;
 pub mod workspace_lock;
 

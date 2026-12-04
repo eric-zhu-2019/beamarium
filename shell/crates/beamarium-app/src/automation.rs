@@ -585,6 +585,7 @@ fn editor(ws: &Workspace, window: &Window, cx: &App) -> serde_json::Value {
         "tabs": tabs,
         "active": active,
         "message": pane.message().map(|m| m.to_string()),
+        "notice": pane.notice().map(|m| m.to_string()),
         "open_ms": pane.perf.open_ms,
         "keys": stats(&pane.perf.key_ms),
         "key_cpu": stats(&pane.perf.key_cpu_ms),

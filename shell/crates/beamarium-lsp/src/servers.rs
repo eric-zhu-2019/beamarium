@@ -13,6 +13,8 @@ pub struct Server {
     pub languages: &'static [&'static str],
     pub accepts: &'static [ProjectKind],
     pub args: &'static [&'static str],
+    /// Titles of its progress that end in a build, after which it needs open documents again.
+    pub rebuilds: &'static [&'static str],
 }
 
 pub const SERVERS: [Server; 2] = [
@@ -21,12 +23,15 @@ pub const SERVERS: [Server; 2] = [
         languages: &["elixir", "eex", "heex"],
         accepts: &[ProjectKind::Mix, ProjectKind::Umbrella],
         args: &["--stdio"],
+        // Expert builds the project after it starts and drops edits it gets meanwhile.
+        rebuilds: &["Building "],
     },
     Server {
         kind: ServerKind::Elp,
         languages: &["erlang"],
         accepts: &[ProjectKind::Rebar3],
         args: &["server"],
+        rebuilds: &[],
     },
 ];
 

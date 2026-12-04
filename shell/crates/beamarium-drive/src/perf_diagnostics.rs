@@ -1,7 +1,8 @@
 //! The E4 perf probe. In an open Elixir file it breaks and fixes one line 20 times, then asks
-//! for completions after `Enum.` 20 times. The shell times each diagnostic from the moment
-//! the server's message arrived to the frame that shows it, and each completion from the
-//! editor's request to the frame that shows the menu, less the server's own answer time.
+//! for completions after `Enum.` 20 times. The shell's part of each diagnostic is the
+//! keystroke to the server getting that text, plus the server's message arriving to the
+//! frame that shows it. Its part of each completion is the editor's request to the frame that
+//! shows the menu, less the server's time for that same request.
 
 use std::path::Path;
 use std::thread;

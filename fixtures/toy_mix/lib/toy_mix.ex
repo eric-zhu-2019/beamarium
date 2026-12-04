@@ -15,4 +15,6 @@ defmodule ToyMix do
   def hello do
     :world
   end
+
+  def bump_counter, do: ToyMix.Counter.bump()
 end

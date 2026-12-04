@@ -155,3 +155,51 @@ fn sources_keep_their_own_sets_and_an_empty_publish_clears_one() {
     diagnostics.publish(path, "expert", Some(0), vec![]);
     assert_eq!(ranges(&mut diagnostics, &buffers), [(4, 7)]);
 }
+
+#[test]
+fn a_completion_typed_past_before_the_next_answer_replaces_the_whole_word() {
+    let text = "x = Enum.m\n";
+    let mut buffers = store(text);
+    let path = Path::new(PATH);
+    let word = text.rfind('m').unwrap()..text.find('\n').unwrap();
+    let mut anchor = beamarium_app::diagnostics::Anchor {
+        path: path.into(),
+        version: 0,
+        labels: vec!["map".into()],
+        ranges: vec![vec![word.clone()]],
+    };
+    insert(&mut buffers, word.end, "a");
+    let buffer = buffers.get(path).unwrap();
+    assert!(anchor.follow(buffer));
+    let range = anchor.ranges[0][0].clone();
+    let mut after = buffer.text().to_string();
+    after.replace_range(range, "map");
+    assert_eq!(
+        after, "x = Enum.map\n",
+        "Enter replaces `ma`, not the `m` the server saw"
+    );
+}
+
+#[test]
+fn a_completion_whose_word_was_replaced_cannot_follow() {
+    let mut buffers = store("Enum.m\n");
+    let path = Path::new(PATH);
+    let mut anchor = beamarium_app::diagnostics::Anchor {
+        path: path.into(),
+        version: 0,
+        labels: vec!["map".into()],
+        ranges: vec![vec![5..6]],
+    };
+    buffers
+        .edit(
+            path,
+            0,
+            vec![Edit {
+                range: 0..7,
+                text: "other\n".into(),
+            }],
+            Origin::Disk,
+        )
+        .unwrap();
+    assert!(!anchor.follow(buffers.get(path).unwrap()));
+}

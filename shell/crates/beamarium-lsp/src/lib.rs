@@ -7,8 +7,8 @@ pub mod servers;
 pub mod wire;
 
 pub use client::{
-    Config, Handle, Host, LspClient, Published, RequestError, Status, TextChange, file_path,
-    file_uri,
+    Answered, Config, Handle, Host, LspClient, Published, RequestError, Status, TextChange,
+    file_path, file_uri,
 };
 pub use lsp_types;
 pub use ropey::Rope;

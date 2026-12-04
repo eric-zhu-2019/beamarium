@@ -12,7 +12,7 @@ beamarium-servers.workspace = true
 futures-channel = "0.3"
 libc = "0.2"
 lsp-types = "=0.97.0"
-ropey = { version = "=2.0.0-beta.1", default-features = false, features = ["metric_lines_lf", "metric_utf16"] }
+ropey = { version = "=2.0.0-beta.1", default-features = false, features = ["metric_lines_lf", "metric_lines_lf_cr", "metric_utf16"] }
 serde.workspace = true
 serde_json.workspace = true
 

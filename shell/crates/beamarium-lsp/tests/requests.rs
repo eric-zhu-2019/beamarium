@@ -388,3 +388,142 @@ fn a_change_at_a_version_the_document_has_is_not_sent() {
         .collect();
     assert_eq!(changes, [4]);
 }
+
+impl Fixture {
+    /// Every publish the host got within `limit`.
+    fn published_within(&self, limit: Duration) -> Vec<Published> {
+        std::thread::sleep(limit);
+        self.probe.published.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn documents_are_sent_again_when_the_server_finishes_building() {
+    let f = start("build", "build", Duration::from_millis(5));
+    f.client.open(uri(), "elixir", 1, "v1".into());
+    f.ready();
+    f.replace(2, "v2 broken");
+    let received = f.wait_received("the text again after the build", |m| {
+        m["method"] == "textDocument/didChange" && m["params"]["textDocument"]["version"] == 3
+    });
+    let again = received
+        .iter()
+        .find(|m| m["params"]["textDocument"]["version"] == 3)
+        .unwrap();
+    assert_eq!(
+        again["params"]["contentChanges"],
+        serde_json::json!([{"text": "v2 broken"}])
+    );
+    assert_eq!(
+        hover_text(f.hover_at(2).within(Duration::from_secs(5))),
+        "fake hover at 3",
+        "requests at the buffer's version still go out after the text is sent again"
+    );
+    f.replace(3, "v3");
+    let received = f.wait_received("the next edit", |m| {
+        m["params"]["textDocument"]["version"] == 4
+    });
+    let versions: Vec<_> = received
+        .iter()
+        .filter(|m| m["method"] == "textDocument/didChange")
+        .map(|m| m["params"]["textDocument"]["version"].as_i64().unwrap())
+        .collect();
+    assert_eq!(versions, [2, 3, 4], "versions on the wire keep growing");
+}
+
+#[test]
+fn a_save_reaches_the_server() {
+    let f = start("save", "ok", Duration::from_millis(5));
+    f.client.open(uri(), "elixir", 1, "v1".into());
+    f.ready();
+    f.client.saved(uri());
+    let received = f.wait_received("didSave", |m| m["method"] == "textDocument/didSave");
+    let save = received
+        .iter()
+        .find(|m| m["method"] == "textDocument/didSave")
+        .unwrap();
+    assert_eq!(save["params"]["textDocument"]["uri"], uri().as_str());
+}
+
+#[test]
+fn diagnostics_for_a_text_no_longer_kept_are_dropped() {
+    let f = start("old", "diagnose-first", Duration::from_millis(5));
+    f.client.open(uri(), "elixir", 1, "abcdef".into());
+    f.ready();
+    f.replace(2, "abcdef2");
+    let kept = f.published_within(Duration::from_millis(300));
+    assert_eq!(
+        kept.iter().map(|p| p.version).collect::<Vec<_>>(),
+        [Some(1)],
+        "a publish naming a kept version is read at that version"
+    );
+    f.probe.published.lock().unwrap().clear();
+    for version in 3..=40 {
+        f.replace(version, &format!("abcdef{version}"));
+    }
+    f.wait_received("didChange 40", |m| {
+        m["params"]["textDocument"]["version"] == 40
+    });
+    let late = f.published_within(Duration::from_millis(300));
+    assert!(
+        late.iter().all(|p| p.version == Some(1)),
+        "a publish naming version 1 is never read against a newer text: {:?}",
+        late.iter().map(|p| p.version).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn an_unversioned_publish_right_after_a_change_waits_for_the_next() {
+    let f = start(
+        "unversioned",
+        "diagnose-unversioned",
+        Duration::from_millis(5),
+    );
+    f.client.open(uri(), "elixir", 1, "abcdef".into());
+    f.ready();
+    f.replace(2, "xyzabcdef");
+    f.replace(3, "xyzabcdef!");
+    f.wait_received("didChange 3", |m| {
+        m["params"]["textDocument"]["version"] == 3
+    });
+    let published = f.published_within(Duration::from_millis(400));
+    let versions: Vec<_> = published.iter().map(|p| p.version).collect();
+    assert_eq!(
+        versions,
+        [Some(3)],
+        "the publish for version 2 gives way to the one for version 3"
+    );
+    let p = &published[0];
+    assert!(p.sent.is_some_and(|sent| p.received >= sent));
+}
+
+#[test]
+fn each_answer_carries_the_server_time_of_its_own_request() {
+    let f = start("timed", "slow-hover", Duration::from_millis(5));
+    f.client.open(uri(), "elixir", 1, "a\nb".into());
+    f.ready();
+    let hover = |line| {
+        f.client.request_timed::<HoverRequest>(
+            Some((uri(), 1)),
+            HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri() },
+                    position: Position::new(line, 0),
+                },
+                work_done_progress_params: Default::default(),
+            },
+        )
+    };
+    let slow = hover(1);
+    std::thread::sleep(Duration::from_millis(200));
+    let quick = hover(0);
+    let slow = futures::executor::block_on(slow).unwrap();
+    let quick = futures::executor::block_on(quick).unwrap();
+    assert!(slow.result.is_ok() && quick.result.is_ok());
+    let (slow, quick) = (slow.server.unwrap(), quick.server.unwrap());
+    assert!(slow >= Duration::from_millis(250), "slow took {slow:?}");
+    assert!(
+        quick < Duration::from_millis(200),
+        "the quick request waited only behind the slow one: {quick:?}"
+    );
+}
