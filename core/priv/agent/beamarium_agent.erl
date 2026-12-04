@@ -15,17 +15,28 @@ info() ->
 %% names and current functions only for the rows returned.
 procs(#{sort := Sort, limit := Limit}) ->
     Item = sort_item(Sort),
-    Keyed = lists:foldl(
-        fun(Pid, Acc) ->
+    %% Keeps only the top `Limit` while folding, so a node with a million processes costs
+    %% memory for `Limit` entries, not a million.
+    {Total, Top} = lists:foldl(
+        fun(Pid, {N, Set}) ->
             case erlang:process_info(Pid, Item) of
-                {Item, Value} -> [{Value, Pid} | Acc];
-                undefined -> Acc
+                {Item, Value} -> {N + 1, keep_top({Value, Pid}, Set, Limit)};
+                undefined -> {N, Set}
             end
         end,
-        [],
+        {0, gb_sets:empty()},
         erlang:processes()),
-    Top = lists:sublist(lists:reverse(lists:sort(Keyed)), Limit),
-    #{total => length(Keyed), rows => [R || {_, Pid} <- Top, R <- [row(Pid)], R =/= gone]}.
+    Rows = [R || {_, Pid} <- lists:reverse(gb_sets:to_list(Top)), R <- [row(Pid)], R =/= gone],
+    #{total => Total, rows => Rows}.
+
+keep_top(_Entry, Set, 0) ->
+    Set;
+keep_top(Entry, Set, Limit) ->
+    Added = gb_sets:add(Entry, Set),
+    case gb_sets:size(Added) > Limit of
+        true -> gb_sets:delete(gb_sets:smallest(Added), Added);
+        false -> Added
+    end.
 
 sort_item(memory) -> memory;
 sort_item(mailbox) -> message_queue_len;

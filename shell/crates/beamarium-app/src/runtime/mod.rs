@@ -113,7 +113,8 @@ impl Default for Runtime {
 fn node_name(state: &NodeState) -> Option<&str> {
     match state {
         NodeState::Stopped => None,
-        NodeState::Booting { node, .. }
+        NodeState::Stopping { node }
+        | NodeState::Booting { node, .. }
         | NodeState::Up { node, .. }
         | NodeState::Lost { node, .. }
         | NodeState::Exited { node, .. }
@@ -164,7 +165,10 @@ impl Runtime {
         let same_node = self.state.as_ref().and_then(node_name) == node_name(&state);
         let ended = matches!(
             state,
-            NodeState::Stopped | NodeState::Exited { .. } | NodeState::Refused { .. }
+            NodeState::Stopped
+                | NodeState::Stopping { .. }
+                | NodeState::Exited { .. }
+                | NodeState::Refused { .. }
         );
         if !same_node || ended {
             self.list = None;
@@ -306,6 +310,7 @@ impl Runtime {
         match &self.state {
             None => "Checking the node".into(),
             Some(NodeState::Stopped) => "Node stopped".into(),
+            Some(NodeState::Stopping { .. }) => "Node stopping".into(),
             Some(NodeState::Booting { managed: true, .. }) => "Node starting".into(),
             Some(NodeState::Booting { node, .. }) => format!("Attaching to {node}"),
             Some(NodeState::Up { otp_release, .. }) => format!("Node up · OTP {otp_release}"),
@@ -338,7 +343,7 @@ impl Runtime {
 
     pub fn buttons(&self) -> &'static [PanelButton] {
         match (&self.state, self.core_connected && self.reported) {
-            (_, false) | (None, _) => &[],
+            (_, false) | (None, _) | (Some(NodeState::Stopping { .. }), _) => &[],
             (
                 Some(NodeState::Stopped | NodeState::Exited { .. } | NodeState::Refused { .. }),
                 _,
@@ -941,6 +946,25 @@ mod tests {
         );
         assert_eq!(rt.node_text().unwrap(), "ext@host · attached, hot-load off");
         assert_eq!(rt.buttons(), &[PanelButton::Detach]);
+    }
+
+    #[test]
+    fn a_stopping_node_offers_no_button_and_drops_its_list() {
+        let (mut rt, mut send) = model();
+        let asks = rt.node(&P.into(), up("a@localhost"), Instant::now());
+        let id = send(&mut rt, asks)[0];
+        rt.reply(list_reply(id, "a@localhost", &["x"]));
+        rt.node(
+            &P.into(),
+            NodeState::Stopping {
+                node: "a@localhost".into(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(rt.status_text(), "Node stopping");
+        assert_eq!(rt.buttons(), &[] as &[PanelButton]);
+        assert_eq!(rt.list, None);
+        assert_eq!(rt.tick(Instant::now() + REFRESH), vec![]);
     }
 
     #[test]

@@ -67,6 +67,9 @@ defmodule Beamarium.NodeCase do
       if command =~ short, do: System.cmd("kill", ["#{os_pid}"], stderr_to_stdout: true)
       await_gone(os_pid, 100)
     end
+
+    # A state machine ended while its node was stopping leaves the entry for a later core.
+    NodeRegistry.delete(root, project)
   end
 
   def await_gone(_os_pid, 0), do: flunk("the node's OS process did not exit")

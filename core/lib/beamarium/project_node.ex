@@ -5,6 +5,7 @@ defmodule Beamarium.ProjectNode do
 
       :stopped → :booting → :up → :lost → :up
                          ↘ :exited    ↘ :exited
+      :booting | :up | :lost → (stop) → :stopping → :stopped
       :stopped → (attach) → :up | :refused
 
   A managed node runs detached from the core under a small `sh` wrapper that writes the
@@ -42,7 +43,8 @@ defmodule Beamarium.ProjectNode do
     :since_ms,
     :exit,
     :reason,
-    polls: 0
+    polls: 0,
+    agent_failures: 0
   ]
 
   # A node this core talks to. `dir` holds a managed node's log, pid, status, and ready
@@ -134,9 +136,14 @@ defmodule Beamarium.ProjectNode do
     send(data.notify, {:node_state, data.project, shown(state, data)})
 
     case state do
-      :booting -> {:keep_state, %{data | polls: 0}, [{:state_timeout, 0, :poll}]}
-      :lost -> {:keep_state_and_data, [{:state_timeout, @lost_poll, :poll}]}
-      _ -> :keep_state_and_data
+      :booting ->
+        {:keep_state, %{data | polls: 0, agent_failures: 0}, [{:state_timeout, 0, :poll}]}
+
+      :lost ->
+        {:keep_state_and_data, [{:state_timeout, @lost_poll, :poll}]}
+
+      _ ->
+        :keep_state_and_data
     end
   end
 
@@ -155,7 +162,7 @@ defmodule Beamarium.ProjectNode do
 
     case data.pending_start do
       flags when is_list(flags) and state in [:stopped, :exited, :refused] ->
-        again(state, launch(%{data | pending_start: nil}, flags, state))
+        again(state, launch(%{data | pending_start: nil}, flags))
 
       _ ->
         {:keep_state, %{data | pending_start: nil}}
@@ -165,7 +172,7 @@ defmodule Beamarium.ProjectNode do
   def handle_event(:cast, {:start, flags}, state, data)
       when state in [:stopped, :exited, :refused] do
     if data.env,
-      do: again(state, launch(data, flags, state)),
+      do: again(state, launch(data, flags)),
       else: {:keep_state, %{data | pending_start: flags}}
   end
 
@@ -174,10 +181,23 @@ defmodule Beamarium.ProjectNode do
     again(state, attach_node(%{data | pending_start: nil}, name, cookie))
   end
 
+  # A managed node counts as stopped only once its OS process is gone, so a Start cannot
+  # race the old node, and a core that dies meanwhile leaves the registry entry for the next
+  # core to find.
+  def handle_event(:cast, :stop, state, %{target: %Target{managed: true}} = data)
+      when state in [:booting, :up, :lost] do
+    stop_target(data.target, self())
+    {:next_state, :stopping, %{data | info: nil, pending_start: nil}}
+  end
+
   def handle_event(:cast, :stop, state, data) when state in [:booting, :up, :lost] do
-    stop_target(data.target)
-    NodeRegistry.delete(data.root, data.project)
+    :erlang.disconnect_node(node_atom(data.target))
     {:next_state, :stopped, %{data | target: nil, info: nil, pending_start: nil}}
+  end
+
+  def handle_event(:info, {:stopped, node}, :stopping, %{target: %Target{node: node}} = data) do
+    NodeRegistry.delete(data.root, data.project)
+    {:next_state, :stopped, %{data | target: nil}}
   end
 
   def handle_event(:cast, :stop, _state, data),
@@ -212,8 +232,8 @@ defmodule Beamarium.ProjectNode do
 
   ## Starting a managed node
 
-  defp launch(data, flags, state) do
-    if state == :exited, do: remove_dir(data.target)
+  defp launch(data, flags) do
+    sweep(data)
 
     with :ok <- ensure_distributed(),
          {:ok, target} <- spawn_node(data, flags) do
@@ -225,6 +245,13 @@ defmodule Beamarium.ProjectNode do
         message = "Beamarium could not start the node: #{inspect(reason)}"
         exited(%{data | target: %Target{node: "", managed: true}}, {nil, [message]})
     end
+  end
+
+  # Removes the folders of this project's earlier nodes. None is in the registry any more, so
+  # each belongs to a node that has ended.
+  defp sweep(data) do
+    pattern = Path.join([data.root, ".beamarium", "nodes", "beamarium_#{slug(data.project)}_*"])
+    Enum.each(Path.wildcard(pattern), &File.rm_rf/1)
   end
 
   defp remember(data, target) do
@@ -259,7 +286,7 @@ defmodule Beamarium.ProjectNode do
     opts = [:exit_status, args: ["-c", wrapper(), "sh" | argv], cd: data.project, env: port_env]
 
     case open_port(opts) do
-      {:ok, port} -> await_wrapper(port, name, cookie, dir, files, spawned_at)
+      {:ok, port} -> await_wrapper(port, name, cookie, dir, spawned_at)
       error -> error
     end
   end
@@ -271,16 +298,18 @@ defmodule Beamarium.ProjectNode do
     e in ErlangError -> {:error, {:spawn, e.original}}
   end
 
-  defp await_wrapper(port, name, cookie, dir, files, spawned_at) do
+  defp await_wrapper(port, name, cookie, dir, spawned_at) do
     receive do
       {^port, {:exit_status, 0}} ->
+        target = %Target{dir: dir}
+
         {:ok,
          %Target{
            node: name,
            cookie: cookie,
            managed: true,
            dir: dir,
-           os_pid: read_pid(files.pid),
+           os_pid: await_pid(target, 500),
            spawned_at: spawned_at
          }}
 
@@ -414,7 +443,7 @@ defmodule Beamarium.ProjectNode do
     if ready?(data.target) do
       case up(data) do
         {:ok, data} -> {:next_state, :up, data}
-        :error -> {:keep_state, data, [{:state_timeout, @boot_poll, :poll}]}
+        {:error, data} -> {:keep_state, data, [{:state_timeout, backoff(data), :poll}]}
       end
     else
       {:keep_state, data, [{:state_timeout, @boot_poll, :poll}]}
@@ -432,9 +461,15 @@ defmodule Beamarium.ProjectNode do
          {:ok, data} <- up(data) do
       {:next_state, :up, data}
     else
-      _ ->
+      failed ->
+        data =
+          case failed do
+            {:error, data} -> data
+            :error -> data
+          end
+
         if alive?(data.target),
-          do: {:keep_state_and_data, [{:state_timeout, @lost_poll, :poll}]},
+          do: {:keep_state, data, [{:state_timeout, max(@lost_poll, backoff(data)), :poll}]},
           else: exited(data)
     end
   end
@@ -464,13 +499,26 @@ defmodule Beamarium.ProjectNode do
       target = %{target | os_pid: info.os_pid}
       if target.managed, do: remember(data, target)
 
-      {:ok, %{data | target: target, info: Map.put(info, :boot_ms, boot_ms(target))}}
+      info = Map.put(info, :boot_ms, boot_ms(target))
+      {:ok, %{data | target: target, info: info, agent_failures: 0}}
     else
       error ->
-        Logger.warning("node #{target.node} is connected but the agent failed: #{inspect(error)}")
-        :error
+        if data.agent_failures == 0,
+          do:
+            Logger.warning(
+              "node #{target.node} is connected but the agent failed: #{inspect(error)}"
+            )
+
+        {:error, %{data | agent_failures: data.agent_failures + 1}}
     end
   end
+
+  # An agent that keeps failing is tried less and less often, up to every 5 s, so the user's
+  # node is not asked to compile it 40 times a second.
+  defp backoff(%{agent_failures: n}), do: backoff_ms(n)
+
+  @doc false
+  def backoff_ms(failures), do: min(@boot_poll * Integer.pow(2, min(failures, 10)), 5_000)
 
   defp boot_ms(%Target{managed: true, spawned_at: spawned} = target) when is_integer(spawned) do
     case Integer.parse(read(file(target, :ready))) do
@@ -526,7 +574,7 @@ defmodule Beamarium.ProjectNode do
         bytes
         |> String.split(~r/\r?\n/)
         |> then(&if size > @tail_bytes, do: tl(&1), else: &1)
-        |> Enum.map(&String.slice(&1, 0, @line_chars))
+        |> Enum.map(&(&1 |> String.replace_invalid() |> String.slice(0, @line_chars)))
         |> Enum.drop_while(&(&1 == ""))
         |> Enum.reverse()
         |> Enum.drop_while(&(&1 == ""))
@@ -538,24 +586,38 @@ defmodule Beamarium.ProjectNode do
     end
   end
 
-  # Asks a managed node to stop, then kills it after a grace period. Runs apart from the
-  # state machine, which shows the node stopped at once. An attached node is only left.
-  defp stop_target(%Target{managed: false} = target) do
-    :erlang.disconnect_node(node_atom(target))
-  end
-
-  defp stop_target(%Target{} = target) do
-    target = %{target | os_pid: target.os_pid || read_pid(file(target, :pid))}
+  # Asks a managed node to stop, kills it after a grace period, and tells `owner` once it is
+  # gone. Runs apart from the state machine, which shows the node stopping meanwhile, and
+  # reports even if a step fails, so the node never stays stopping.
+  defp stop_target(%Target{} = target, owner) do
     node = node_atom(target)
     :erlang.monitor_node(node, false)
 
     spawn(fn ->
-      if target.connected, do: :erpc.cast(node, :init, :stop, []), else: signal(target, "TERM")
-      await_exit(target, @stop_grace)
-      if alive?(target), do: signal(target, "KILL")
-      :erlang.disconnect_node(node)
-      remove_dir(target)
+      try do
+        target = %{target | os_pid: target.os_pid || await_pid(target, 2_000)}
+        if target.connected, do: :erpc.cast(node, :init, :stop, []), else: signal(target, "TERM")
+        await_exit(target, @stop_grace)
+        if alive?(target), do: signal(target, "KILL")
+        await_exit(target, 1_000)
+        :erlang.disconnect_node(node)
+        remove_dir(target)
+      after
+        send(owner, {:stopped, target.node})
+      end
     end)
+  end
+
+  # The wrapper writes the pid a moment after it starts the node.
+  defp await_pid(target, left) do
+    case read_pid(file(target, :pid)) do
+      nil when left > 0 ->
+        Process.sleep(50)
+        await_pid(target, left - 50)
+
+      pid ->
+        pid
+    end
   end
 
   defp await_exit(target, left) when left > 0 do
@@ -591,6 +653,7 @@ defmodule Beamarium.ProjectNode do
   ## Helpers
 
   defp shown(:stopped, _), do: %{state: :stopped}
+  defp shown(:stopping, %{target: t}), do: %{state: :stopping, node: t.node}
   defp shown(:booting, %{target: t}), do: %{state: :booting, node: t.node, managed: t.managed}
 
   defp shown(:up, %{target: t, info: info}) do
@@ -630,9 +693,11 @@ defmodule Beamarium.ProjectNode do
     end
   end
 
+  # Unlinked, so a state machine that ends mid-probe does not cut the probe's `erl` off its
+  # output, which makes that `erl` write a crash dump into the core's folder.
   defp resolve_toolchain(project) do
     parent = self()
-    spawn_link(fn -> send(parent, {:toolchain, Toolchain.resolve(project).env}) end)
+    spawn(fn -> send(parent, {:toolchain, Toolchain.resolve(project).env}) end)
   end
 
   defp slug(project) do

@@ -48,6 +48,7 @@ defmodule Beamarium.Protocol do
   # state is a map with an atom `:state` and that state's fields.
   @node_states %{
     "stopped" => [],
+    "stopping" => [node: :string],
     "booting" => [node: :string, managed: :bool],
     "up" => [node: :string, managed: :bool, otp_release: :string, boot_ms: {:nullable, :int}],
     "lost" => [node: :string, managed: :bool, since_ms: :int],

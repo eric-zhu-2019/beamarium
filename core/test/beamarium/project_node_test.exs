@@ -4,6 +4,8 @@ defmodule Beamarium.ProjectNodeTest do
 
   import Beamarium.NodeCase
 
+  alias Beamarium.NodeRegistry
+
   @moduletag timeout: 180_000
 
   setup_all do
@@ -39,7 +41,7 @@ defmodule Beamarium.ProjectNodeTest do
              await_state(project, [:exited, :lost])
 
     assert is_list(tail)
-    assert Beamarium.NodeRegistry.lookup(root, project) == nil
+    assert NodeRegistry.lookup(root, project) == nil
   end
 
   test "a dropped connection shows the node lost, then up again", %{root: root, project: project} do
@@ -54,7 +56,7 @@ defmodule Beamarium.ProjectNodeTest do
     assert os_pid(root, project) == os_pid
   end
 
-  test "a node whose application raises on start shows the crash in its log tail",
+  test "a node whose application raises on start shows the crash in its log tail, as text",
        %{project: project} do
     app = Path.join(project, "lib/toy_mix/application.ex")
     original = File.read!(app)
@@ -65,7 +67,7 @@ defmodule Beamarium.ProjectNodeTest do
       String.replace(
         original,
         "def start(_type, _args) do",
-        ~s|def start(_type, _args) do\n    raise "boom"|
+        ~s|def start(_type, _args) do\n    IO.binwrite(:stderr, <<0xFF, 0xFE, "bad bytes\\n">>)\n    raise "boom"|
       )
     )
 
@@ -76,14 +78,36 @@ defmodule Beamarium.ProjectNodeTest do
 
     assert status != 0
     assert Enum.any?(tail, &(&1 =~ "boom")), inspect(tail)
+    assert Enum.all?(tail, &String.valid?/1), inspect(tail)
+    assert Enum.any?(tail, &(&1 =~ "bad bytes"))
   end
 
-  test "stop ends the node's OS process", %{root: root, project: project} do
-    start_up(project)
+  test "a stopping node counts as stopped only once its OS process is gone",
+       %{root: root, project: project} do
+    nodes = Path.join([root, ".beamarium", "nodes"])
+    stale = Path.join(nodes, "beamarium_toy_mix_old123")
+    other = Path.join(nodes, "beamarium_other_old123")
+    Enum.each([stale, other], &File.mkdir_p!/1)
+
+    %{node: node} = start_up(project)
+    refute File.exists?(stale), "a start removes the folders of the project's ended nodes"
+    assert File.exists?(other)
     os_pid = os_pid(root, project)
+
     Beamarium.ProjectNode.stop(project)
+    assert %{state: :stopping, node: ^node} = await_state(project, [:stopping, :stopped])
+    assert NodeRegistry.lookup(root, project).os_pid == os_pid
     assert %{state: :stopped} = await_state(project, [:stopped])
-    await_gone(os_pid, 100)
+    assert {_, status} = System.cmd("kill", ["-0", "#{os_pid}"], stderr_to_stdout: true)
+    assert status != 0, "the OS process is gone when the node shows stopped"
+    assert NodeRegistry.lookup(root, project) == nil
+  end
+
+  test "an agent that keeps failing is tried less often, up to every 5 s" do
+    delays = Enum.map(0..12, &Beamarium.ProjectNode.backoff_ms/1)
+    assert hd(delays) == 25
+    assert delays == Enum.sort(delays)
+    assert List.last(delays) == 5_000
   end
 
   test "each failed attach reports its own reason", %{project: project} do

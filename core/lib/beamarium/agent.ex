@@ -118,7 +118,9 @@ defmodule Beamarium.Agent do
 
   defp loaded_hash(node) do
     if :erpc.call(node, :erlang, :module_loaded, [:beamarium_agent], @timeout) do
-      attributes = :erpc.call(node, :erlang, :get_module_info, [:beamarium_agent, :attributes])
+      attributes =
+        :erpc.call(node, :erlang, :get_module_info, [:beamarium_agent, :attributes], @timeout)
+
       with [hash] <- Keyword.get(attributes, :beamarium_source_hash), do: hash
     end
   end

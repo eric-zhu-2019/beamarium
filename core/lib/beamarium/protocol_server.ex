@@ -65,7 +65,15 @@ defmodule Beamarium.ProtocolServer do
   end
 
   def handle_info({:node_state, project, state}, socket) do
-    _ = :gen_tcp.send(socket, Protocol.encode(%Protocol.Node{project: project, state: state}))
+    message = %Protocol.Node{project: project, state: state}
+
+    # A state the codec refuses is logged, not sent, so it never takes the connection down.
+    try do
+      _ = :gen_tcp.send(socket, Protocol.encode(message))
+    rescue
+      e -> Logger.error("cannot send #{inspect(message, limit: 20)}: #{Exception.message(e)}")
+    end
+
     {:noreply, socket}
   end
 

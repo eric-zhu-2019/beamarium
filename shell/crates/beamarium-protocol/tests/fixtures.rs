@@ -29,6 +29,7 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         ToShell::Toolchain { .. } => "toolchain",
         ToShell::Node { state, .. } => match state {
             NodeState::Stopped => "node_stopped",
+            NodeState::Stopping { .. } => "node_stopping",
             NodeState::Booting { .. } => "node_booting",
             NodeState::Up { .. } => "node_up",
             NodeState::Lost { .. } => "node_lost",
@@ -165,6 +166,7 @@ const NODE: &str = "beamarium_toy_mix_k3x9@localhost";
 fn node_states() -> Vec<NodeState> {
     vec![
         NodeState::Stopped,
+        NodeState::Stopping { node: NODE.into() },
         NodeState::Booting {
             node: NODE.into(),
             managed: true,

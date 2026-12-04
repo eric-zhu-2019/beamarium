@@ -127,6 +127,10 @@ pub enum ProjectKind {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum NodeState {
     Stopped,
+    /// A managed node asked to stop, until its OS process is gone.
+    Stopping {
+        node: String,
+    },
     /// Starting or attaching. A managed node stays here until its applications have started.
     Booting {
         node: String,
