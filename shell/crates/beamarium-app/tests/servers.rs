@@ -247,3 +247,23 @@ fn a_rate_limit_shows_its_own_item_and_retries_after_the_reset() {
     assert!(SystemTime::now() >= until, "the retry came after the reset");
     assert_eq!(f.http.gets(), 2, "one request before the reset, one after");
 }
+
+#[test]
+fn an_install_on_disk_is_used_without_the_first_download_prompt() {
+    let f = Fixture::new("adopt");
+    f.install("0.2.4");
+    std::fs::remove_file(f.dir.join("settings.json")).unwrap();
+
+    let servers = f.servers();
+    servers.need(ServerKind::Expert, None);
+    wait_for(&servers, "installed item", |s| {
+        *s == Status::Installed {
+            version: v("0.2.4"),
+        }
+    });
+    assert_eq!(
+        Settings::load(f.dir.join("settings.json")).source(ServerKind::Expert),
+        Some(&SourceSetting::Managed),
+        "the install counts as the Download answer"
+    );
+}

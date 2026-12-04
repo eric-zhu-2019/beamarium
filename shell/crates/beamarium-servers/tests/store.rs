@@ -119,7 +119,7 @@ impl Http for FakeHttp {
         }
         if *self.stall.lock().unwrap() {
             out.write_all(&bytes[..bytes.len() / 2]).unwrap();
-            return Err(HttpError::Unreachable("timed out reading response".into()));
+            return Err(HttpError::Stalled("timed out reading response".into()));
         }
         out.write_all(&bytes).unwrap();
         on_bytes(bytes.len() as u64);
@@ -747,10 +747,13 @@ fn a_rate_limit_is_not_offline_and_nothing_is_asked_before_it_lifts() {
 fn a_download_that_stalls_leaves_no_partial_and_can_be_retried() {
     let f = Fixture::new();
     *f.http.stall.lock().unwrap() = true;
-    assert!(matches!(
-        f.check(ServerId::Expert, &managed()),
-        Err(CheckError::Offline(_))
-    ));
+    assert!(
+        matches!(
+            f.check(ServerId::Expert, &managed()),
+            Err(CheckError::Stalled { version, .. }) if version == v("0.2.4")
+        ),
+        "a stall is not offline"
+    );
     assert!(f.dirs("expert").is_empty(), "no .partial left");
     *f.http.stall.lock().unwrap() = false;
     assert_eq!(
@@ -819,6 +822,115 @@ fn a_state_file_that_does_not_parse_is_repaired_and_stale_temps_are_removed() {
         Some(v("0.2.4"))
     );
     assert!(!dir.join(".state.json.tmp-99999").exists());
+}
+
+#[test]
+fn a_state_file_that_does_not_parse_keeps_the_valid_installs_through_report_failed() {
+    let f = Fixture::new();
+    f.check(ServerId::Expert, &managed()).unwrap();
+    f.http.publish("expert", "0.2.5", false);
+    f.check(ServerId::Expert, &managed()).unwrap();
+    std::fs::write(f.servers.join("expert/state.json"), b"{\"current\": ").unwrap();
+
+    assert!(matches!(
+        f.store().resolve(ServerId::Expert, &managed()),
+        Resolved::Ready { version, .. } if version == v("0.2.5")
+    ));
+    assert_eq!(
+        f.store()
+            .report_failed(ServerId::Expert, &managed(), &v("0.2.5"))
+            .unwrap(),
+        Reported::RolledBack {
+            current: Some(v("0.2.4"))
+        }
+    );
+    assert_eq!(f.dirs("expert"), ["0.2.4"], "the good install survives");
+}
+
+#[test]
+fn a_new_pin_deletes_the_version_the_old_pin_kept() {
+    let f = Fixture::new();
+    f.check(ServerId::Expert, &managed()).unwrap();
+    f.http.publish("expert", "0.2.5", false);
+    f.http.publish("expert", "0.2.6", false);
+
+    f.check(ServerId::Expert, &Source::Pinned(v("0.2.5")))
+        .unwrap();
+    assert_eq!(f.dirs("expert"), ["0.2.4", "0.2.5"]);
+    f.check(ServerId::Expert, &Source::Pinned(v("0.2.6")))
+        .unwrap();
+    assert_eq!(
+        f.dirs("expert"),
+        ["0.2.4", "0.2.6"],
+        "a download replaces the pin"
+    );
+    assert_eq!(
+        f.check(ServerId::Expert, &Source::Pinned(v("0.2.4"))),
+        Ok(Checked::Fixed)
+    );
+    assert_eq!(
+        f.dirs("expert"),
+        ["0.2.4"],
+        "an installed pin replaces it too"
+    );
+}
+
+#[test]
+fn a_store_waiting_on_another_window_of_this_process_says_so() {
+    let f = Fixture::new();
+    let lock = beamarium_servers::install::lock(&f.servers).unwrap();
+    let store = f.store();
+    let check = std::thread::spawn(move || {
+        let mut stages = Vec::new();
+        let result = store.check_updates(ServerId::Expert, &managed(), &mut |stage| {
+            if stages.last() != Some(&stage) {
+                stages.push(stage)
+            }
+        });
+        (result, stages)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    drop(lock);
+    let (result, stages) = check.join().unwrap();
+    assert_eq!(result, Ok(installed("0.2.4", None)));
+    assert_eq!(stages.first(), Some(&Stage::Waiting), "{stages:?}");
+}
+
+#[test]
+fn temp_files_of_dead_processes_are_removed_from_the_servers_root() {
+    let f = Fixture::new();
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    dead.wait().unwrap();
+    std::fs::create_dir_all(&f.servers).unwrap();
+    let stale = f
+        .servers
+        .join(format!(".rate-limit.json.tmp-{}", dead.id()));
+    let live = f
+        .servers
+        .join(format!(".rate-limit.json.tmp-{}", std::process::id()));
+    std::fs::write(&stale, b"{").unwrap();
+    std::fs::write(&live, b"{").unwrap();
+
+    f.check(ServerId::Expert, &managed()).unwrap();
+    assert!(!stale.exists(), "a dead process's temp file is removed");
+    assert!(live.exists(), "a live process may still be writing its own");
+}
+
+#[test]
+fn a_binary_that_prints_another_version_fails_verification() {
+    let f = Fixture::with(FakeHttp::with_binary(b"#!/bin/sh\necho 0.2.4\n".to_vec()));
+    f.check(ServerId::Expert, &managed()).unwrap();
+    f.http.publish("expert", "0.2.5", false);
+    assert!(matches!(
+        f.check(ServerId::Expert, &managed()),
+        Err(CheckError::Verification { version, reason })
+            if version == v("0.2.5") && reason.contains("--version printed \"0.2.4\"")
+    ));
+    assert_eq!(f.dirs("expert"), ["0.2.4"]);
+    assert_eq!(
+        f.store().state(ServerId::Expert).unwrap().current,
+        Some(v("0.2.4"))
+    );
 }
 
 fn make_executable(path: &Path) {

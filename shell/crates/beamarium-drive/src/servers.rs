@@ -34,7 +34,7 @@ fn check(id: ServerId, source: &Source) -> Result<(), String> {
     let store = store()?;
     let mut last = None;
     let result = store.check_now(id, source, &mut |stage| match &stage {
-        Stage::Waiting => eprintln!("waiting for another Beamarium process to install"),
+        Stage::Waiting => eprintln!("waiting for another Beamarium window"),
         Stage::Downloading { version, fraction } => {
             let tenth = (fraction * 10.0) as u8;
             if last != Some(tenth) {

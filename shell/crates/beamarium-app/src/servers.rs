@@ -41,6 +41,10 @@ pub enum Status {
     Verifying {
         version: Version,
     },
+    /// The download started and then stopped sending bytes.
+    Stalled {
+        version: Version,
+    },
     Installed {
         version: Version,
     },
@@ -161,7 +165,7 @@ impl Item {
         let name = self.kind.name();
         match &self.status {
             Status::Checking => format!("{name} checking"),
-            Status::Waiting => format!("Waiting for another Beamarium window to install {name}"),
+            Status::Waiting => format!("{name} waiting for another Beamarium window"),
             Status::RateLimited { until } => {
                 format!(
                     "{name} check limited by GitHub, retrying at {}",
@@ -173,6 +177,7 @@ impl Item {
                 format!("Downloading {} ({percent}%)", self.named(version))
             }
             Status::Verifying { version } => format!("Verifying {}", self.named(version)),
+            Status::Stalled { version } => format!("{} download stalled", self.named(version)),
             Status::Installed { version } => format!("{} installed", self.named(version)),
             Status::UpdateReady { version } => format!("{} ready", self.named(version)),
             Status::FailedVerification { version } => {
@@ -209,7 +214,7 @@ impl Item {
     pub fn buttons(&self) -> &'static [Button] {
         match &self.status {
             Status::UpdateReady { .. } => &[Button::RestartToUpdate],
-            Status::Offline | Status::Failed => &[Button::Retry],
+            Status::Offline | Status::Stalled { .. } | Status::Failed => &[Button::Retry],
             Status::NoOtp
             | Status::NeedsBinary
             | Status::Bad { .. }
@@ -360,6 +365,16 @@ impl Shared {
         }
     }
 
+    fn save(&self, change: impl FnOnce(&mut Settings)) {
+        let mut settings = self.settings.lock().unwrap();
+        change(&mut settings);
+        if let Err(e) = settings.save() {
+            eprintln!("beamarium: cannot save {}: {e}", settings.path().display());
+        }
+        drop(settings);
+        (self.notify)();
+    }
+
     fn set(&self, kind: ServerKind, status: Status) {
         if let Some(item) = self.shown.lock().unwrap().get_mut(&kind) {
             if item.status == status {
@@ -474,12 +489,12 @@ impl Servers {
     }
 
     pub fn set_source(&self, kind: ServerKind, source: SourceSetting) {
-        self.save(|s| s.set_source(kind, source));
+        self.shared.save(|s| s.set_source(kind, source));
         self.send(kind, Cmd::Check);
     }
 
     pub fn set_channel(&self, kind: ServerKind, channel: Channel) {
-        self.save(|s| s.set_channel(kind, channel));
+        self.shared.save(|s| s.set_channel(kind, channel));
         self.send(kind, Cmd::Check);
     }
 
@@ -517,16 +532,6 @@ impl Servers {
                 }
             })
             .collect()
-    }
-
-    fn save(&self, change: impl FnOnce(&mut Settings)) {
-        let mut settings = self.shared.settings.lock().unwrap();
-        change(&mut settings);
-        if let Err(e) = settings.save() {
-            eprintln!("beamarium: cannot save {}: {e}", settings.path().display());
-        }
-        drop(settings);
-        (self.shared.notify)();
     }
 
     fn send(&self, kind: ServerKind, cmd: Cmd) {
@@ -609,8 +614,25 @@ impl Worker {
         self.shared.settings.lock().unwrap().choice(self.kind)
     }
 
+    /// Whether a managed install of this kind is on disk, for any OTP major. It was a
+    /// Download answer, so the prompt does not ask again.
+    fn installed_managed(&self, store: &Store) -> bool {
+        let channel = self.shared.settings.lock().unwrap().channel(self.kind);
+        store.installed(self.kind).into_iter().any(|id| {
+            matches!(
+                store.resolve(id, &Source::Managed { channel }),
+                Resolved::Ready { .. }
+            )
+        })
+    }
+
     fn open(&mut self, store: &Store, id: ServerId) {
         match self.choice() {
+            Choice::Ask if self.installed_managed(store) => {
+                self.shared
+                    .save(|s| s.set_source(self.kind, SourceSetting::Managed));
+                self.open(store, id);
+            }
             Choice::Ask => {
                 self.set(Status::Checking);
                 let channel = self.shared.settings.lock().unwrap().channel(self.kind);
@@ -721,6 +743,13 @@ impl Worker {
                 eprintln!("beamarium: {id} update check failed: {e}");
                 self.resolved(store, id, source).unwrap_or(Status::Offline)
             }
+            Err(CheckError::Stalled { version, reason }) => {
+                eprintln!("beamarium: {id} {version} download stalled: {reason}");
+                match (trigger, self.resolved(store, id, source)) {
+                    (Trigger::Automatic, Some(status)) => status,
+                    _ => Status::Stalled { version },
+                }
+            }
             Err(CheckError::RateLimited { until }) => {
                 eprintln!("beamarium: {id} update check rate limited by GitHub");
                 match (trigger, self.resolved(store, id, source)) {
@@ -830,6 +859,15 @@ mod tests {
                 "Expert 0.2.5 failed, back on 0.2.4",
             ),
             (
+                item(
+                    ServerId::Expert,
+                    Status::Stalled {
+                        version: v("0.2.4"),
+                    },
+                ),
+                "Expert 0.2.4 download stalled",
+            ),
+            (
                 item(ServerId::Expert, Status::Offline),
                 "Expert unavailable, offline",
             ),
@@ -869,7 +907,7 @@ mod tests {
     fn waiting_and_rate_limit_items_say_what_is_happening() {
         assert_eq!(
             item(ServerId::Expert, Status::Waiting).text(),
-            "Waiting for another Beamarium window to install Expert"
+            "Expert waiting for another Beamarium window"
         );
         let until = SystemTime::now() + Duration::from_secs(600);
         let text = item(ServerId::Expert, Status::RateLimited { until }).text();
@@ -933,6 +971,12 @@ mod tests {
             [Button::RestartToUpdate]
         );
         assert_eq!(buttons(Status::Offline), [Button::Retry]);
+        assert_eq!(
+            buttons(Status::Stalled {
+                version: v("0.2.4")
+            }),
+            [Button::Retry]
+        );
         assert_eq!(
             buttons(Status::Unavailable(Unavailable::NoBuild {
                 otp_major: 26,

@@ -13,6 +13,9 @@ pub enum Fetched {
 pub enum HttpError {
     /// No answer: no network, refused, reset, or timed out.
     Unreachable(String),
+    /// A download answered and then stopped sending bytes: a read timed out or the
+    /// connection dropped mid-body.
+    Stalled(String),
     Status(u16),
     /// GitHub's rate limit answered, and no request should go out before `until`.
     RateLimited {
@@ -26,6 +29,7 @@ impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HttpError::Unreachable(e) => write!(f, "unreachable: {e}"),
+            HttpError::Stalled(e) => write!(f, "stalled: {e}"),
             HttpError::Status(code) => write!(f, "HTTP {code}"),
             HttpError::RateLimited { until } => {
                 let secs = until
@@ -165,7 +169,9 @@ impl Http for Ureq {
         let mut buf = vec![0u8; 256 << 10];
         let mut total = 0u64;
         loop {
-            let n = reader.read(&mut buf).map_err(unreachable)?;
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| HttpError::Stalled(e.to_string()))?;
             if n == 0 {
                 return Ok(());
             }
@@ -209,10 +215,7 @@ mod tests {
             &mut out,
             &mut |_| {},
         );
-        assert!(
-            matches!(result, Err(HttpError::Unreachable(_))),
-            "{result:?}"
-        );
+        assert!(matches!(result, Err(HttpError::Stalled(_))), "{result:?}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "gave up in time"

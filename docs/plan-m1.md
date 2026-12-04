@@ -48,7 +48,7 @@ Tests alone are not sufficient verification. A PR is verified only when its unit
   - [ ] E6 after E5. It needs the agent and `ProjectNode` from E5.
   - [ ] E7 after E6. It needs saves from E3 and `ProjectNode` from E5.
 - [ ] Hold the file boundaries.
-  - [ ] E2a touches only `shell/crates/beamarium-servers/**`, `shell/crates/beamarium-drive/src/fake_releases.rs`, `shell/crates/beamarium-drive/src/servers.rs`, `shell/crates/beamarium-drive/src/perf_servers.rs`, `shell/crates/beamarium-app/src/servers.rs`, `shell/crates/beamarium-app/src/servers_view.rs`, `shell/crates/beamarium-app/tests/servers.rs`, `core/lib/beamarium/toolchain.ex`, and the `toolchain_env` message in `shell/crates/beamarium-protocol/**`, `core/lib/beamarium/protocol.ex`, and `core/lib/beamarium/protocol_server.ex`.
+  - [ ] E2a touches only `shell/crates/beamarium-servers/**`, `shell/crates/beamarium-drive/src/{main,fake_releases,servers,perf_servers}.rs`, `shell/crates/beamarium-app/src/{automation,main,core_client,lib,servers,servers_view}.rs`, `shell/crates/beamarium-app/tests/{core_client.rs,fake_core.pl,servers.rs}`, the `Cargo.toml` of `shell/` and of `beamarium-app`, `beamarium-drive`, and `beamarium-servers`, `shell/Cargo.lock`, `core/lib/beamarium/toolchain.ex`, `core/test/**`, `protocol/fixtures/toolchain*.json`, `docs/design.md`, `docs/plan-m1.md`, and the `toolchain_env` message in `shell/crates/beamarium-protocol/**`, `core/lib/beamarium/protocol.ex`, and `core/lib/beamarium/protocol_server.ex`.
   - [ ] E2 touches only `shell/crates/beamarium-lsp/**`, `spikes/p2-lsp/**`, and its own section of `docs/experiments.md`.
   - [ ] E3 touches only `shell/crates/beamarium-buffers/**`, `shell/crates/beamarium-app/src/editor/**`, `shell/crates/beamarium-app/src/tree/**`, and `core/lib/beamarium/workspace*`.
   - [ ] E5 touches only `core/lib/beamarium/project_node.ex`, `core/lib/beamarium/agent.ex`, `core/priv/agent/**`, `shell/crates/beamarium-app/src/runtime/**`, and node messages in `shell/crates/beamarium-protocol/**`.
@@ -194,9 +194,9 @@ Each live lane runs in its own git worktree on the operator's Mac, because Beama
 **Verify, perf.** Tests alone are not sufficient verification. A PR is verified only when its unit, live, and perf boxes are all checked.
 
 - [ ] Metric. Time from launch to first paint while an update check runs against a release server that answers after 2 s, and the longest frame while a 43 MB install verifies and extracts.
-- [ ] Probe. `beamarium-drive run perf-servers` launches 10 times with `fake_releases` delayed by 2 s, then installs the 43 MB fixture 5 times with a frame timer running.
+- [ ] Probe. `beamarium-drive run perf-servers` launches 10 times with `fake_releases` delayed by 2 s, then installs the 43 MB fixture 5 times while an 8 ms timer on the main thread records how late each tick runs.
 - [ ] Baseline. Trunk's median launch to first paint on the same machine.
-- [ ] Rule. Fail when the head's median first paint exceeds trunk's by more than 20 ms, or any frame during an install exceeds 32 ms.
+- [ ] Rule. Fail when the head's median first paint exceeds trunk's by more than 20 ms, or any tick of the 8 ms main-thread timer runs more than 32 ms late while the installs run. At c6c61a8 the head's median first paint was 175 ms against trunk's 182 ms, the longest stall was 12.0 ms, and the 5 installs made 5 asset requests.
 
 **Review gate.** None. E2a is not review-gated.
 

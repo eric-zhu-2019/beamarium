@@ -251,14 +251,11 @@ pub struct Etag {
 }
 
 impl ServerState {
-    /// A missing file is empty state. So is one that does not parse: it is logged, and the
-    /// next write under the lock repairs it.
+    /// A missing file is empty state. One that does not parse is `InvalidData`.
     pub fn read(path: &Path) -> io::Result<ServerState> {
         match std::fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                eprintln!("beamarium: ignoring {}: {e}", path.display());
-                ServerState::default()
-            })),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ServerState::default()),
             Err(e) => Err(e),
         }
@@ -321,19 +318,32 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Deletes the temp files of state writes that died before their rename. Only called under
-/// the lock, when no state write is in flight.
+/// Deletes the temp files `write_atomically` left in `dir` when its process died before the
+/// rename. A temp file of a live process may be mid-write, so it stays.
 pub(crate) fn remove_stale_temps(dir: &Path) -> io::Result<()> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".state") && name.contains(TMP) && entry.path().is_file() {
+        let Some(pid) = name
+            .split_once(TMP)
+            .filter(|(head, _)| head.starts_with('.'))
+            .and_then(|(_, pid)| pid.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        if !is_alive(pid) && entry.path().is_file() {
             std::fs::remove_file(entry.path())?;
         }
     }
     Ok(())
+}
+
+fn is_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only asks whether `pid` exists; nothing is sent.
+    let answer = unsafe { libc::kill(pid, 0) };
+    answer == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::io::{self, Read as _, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{self, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
@@ -64,9 +64,18 @@ pub fn lock(root: &Path) -> io::Result<Lock> {
     lock_or_wait(root, &mut || {})
 }
 
-/// Takes the lock, calling `waiting` first if another process holds it.
+/// Takes the lock, calling `waiting` once if another window holds it, in this process or in
+/// another one.
 pub fn lock_or_wait(root: &Path, waiting: &mut dyn FnMut()) -> io::Result<Lock> {
-    let in_process = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+    let in_process = match IN_PROCESS.try_lock() {
+        Ok(guard) => guard,
+        Err(sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(sync::TryLockError::WouldBlock) => {
+            waiting();
+            IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    };
+    let mut waiting = Some(waiting);
     fs::create_dir_all(root)?;
     let file = File::options()
         .create(true)
@@ -76,7 +85,9 @@ pub fn lock_or_wait(root: &Path, waiting: &mut dyn FnMut()) -> io::Result<Lock> 
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            waiting();
+            if let Some(waiting) = waiting.take() {
+                waiting();
+            }
             file.lock()?;
         }
         Err(TryLockError::Error(e)) => return Err(e),
@@ -89,7 +100,7 @@ pub fn lock_or_wait(root: &Path, waiting: &mut dyn FnMut()) -> io::Result<Lock> 
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
-    /// Another Beamarium process holds `servers/.lock`, most likely installing.
+    /// Another Beamarium window holds `servers/.lock`: installing, or recording a failure.
     Waiting,
     Downloading {
         version: Version,
@@ -133,6 +144,8 @@ pub struct Download<'a> {
     pub asset: &'a Asset,
     pub packaging: Packaging,
     pub checksums: Option<&'a Asset>,
+    /// The binary's `--version` output names `version`, so a mismatch fails verification.
+    pub prints_version: bool,
 }
 
 /// Downloads into `<version>.partial/`, verifies, extracts, runs `--version`, and renames the
@@ -188,7 +201,15 @@ pub fn install(
         }
     }
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-    run_version(&exe).map_err(InstallError::Broken)?;
+    let printed = run_version(&exe).map_err(InstallError::Broken)?;
+    if d.prints_version && !names_version(&printed, d.version) {
+        return Err(InstallError::Verification(format!(
+            "{} --version printed {:?}, not {}",
+            d.asset.name,
+            printed.trim(),
+            d.version
+        )));
+    }
 
     let target = layout.version_dir(d.id, d.version);
     if target.exists() {
@@ -242,7 +263,17 @@ fn extract_one(tarball: &Path, name: &str, out: &Path) -> Result<(), InstallErro
     )))
 }
 
-/// Runs `<exe> --version` and returns its last output line.
+/// Whether `output` names `version` as a whole word: `elp 1.1.0+build-2026-11-30` names
+/// `2026-11-30`, and `0.2.45` does not name `0.2.4`.
+fn names_version(output: &str, version: &Version) -> bool {
+    let v = version.as_str();
+    let joins = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.');
+    output.match_indices(v).any(|(at, _)| {
+        !joins(output[..at].chars().next_back()) && !joins(output[at + v.len()..].chars().next())
+    })
+}
+
+/// Runs `<exe> --version` and returns its output.
 fn run_version(exe: &Path) -> Result<String, String> {
     let mut child = Command::new(exe)
         .arg("--version")
@@ -277,7 +308,7 @@ fn run_version(exe: &Path) -> Result<String, String> {
         .unwrap_or("")
         .to_string();
     if status.success() {
-        Ok(last)
+        Ok(out)
     } else {
         Err(format!("--version exited with {status}: {last}"))
     }
@@ -296,26 +327,31 @@ pub fn remove_partials(server_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Every version directory of `id` on disk, installed or not.
+pub fn versions(layout: &Layout, id: ServerId) -> Vec<Version> {
+    let Ok(entries) = fs::read_dir(layout.server_dir(id)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = match id {
+                ServerId::Expert => name.as_str(),
+                ServerId::Elp { otp_major } => name.strip_suffix(&format!("-otp{otp_major}"))?,
+            };
+            let version = Version::parse(version).ok()?;
+            (!name.ends_with(PARTIAL) && id.version_dir(&version) == name).then_some(version)
+        })
+        .collect()
+}
+
 /// Deletes every version directory of `id` that `state` does not keep.
 pub fn prune(layout: &Layout, id: ServerId, state: &ServerState) -> io::Result<()> {
-    let Ok(entries) = fs::read_dir(layout.server_dir(id)) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let version = match id {
-            ServerId::Expert => Some(name.as_str()),
-            ServerId::Elp { otp_major } => name.strip_suffix(&format!("-otp{otp_major}")),
-        };
-        let Some(Ok(version)) = version.map(Version::parse) else {
-            continue;
-        };
-        if entry.path().is_dir()
-            && !name.ends_with(PARTIAL)
-            && id.version_dir(&version) == name
-            && !state.keeps(&version)
-        {
-            fs::remove_dir_all(entry.path())?;
+    for version in versions(layout, id) {
+        if !state.keeps(&version) {
+            fs::remove_dir_all(layout.version_dir(id, &version))?;
         }
     }
     Ok(())

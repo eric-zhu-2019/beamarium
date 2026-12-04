@@ -53,8 +53,7 @@ pub const EXPERT_SIZE: usize = 42_744_472;
 /// The fake Expert binary, padded to `size` bytes when that is larger, so a perf run can
 /// install something as big as the real one. The script exits before the padding.
 pub fn expert_binary(size: usize) -> Vec<u8> {
-    let mut bytes =
-        String::from_utf8_lossy(EXPERT_BINARY).replace("echo 0.2.4\n", "echo 0.2.4\nexit 0\n");
+    let mut bytes = String::from_utf8_lossy(EXPERT_BINARY).into_owned();
     let line = "# padding to the size of the real binary\n";
     while bytes.len() + line.len() <= size {
         bytes.push_str(line);
@@ -381,10 +380,16 @@ mod tests {
     fn the_padded_binary_still_answers_its_version() {
         let bytes = expert_binary(4096);
         assert!(bytes.len() <= 4096 && bytes.len() > 4000);
-        let dir = std::env::temp_dir().join(format!("bm-fake-expert-{}", std::process::id()));
-        std::fs::write(&dir, &bytes).unwrap();
-        let out = std::process::Command::new("sh").arg(&dir).output().unwrap();
-        std::fs::remove_file(&dir).unwrap();
+        let dir = std::env::temp_dir()
+            .join(format!("bm-fake-expert-{}", std::process::id()))
+            .join("0.2.4");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("expert"), &bytes).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(dir.join("expert"))
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout), "0.2.4\n");
     }

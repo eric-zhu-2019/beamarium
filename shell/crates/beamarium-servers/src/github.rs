@@ -103,6 +103,9 @@ impl Platform {
 pub struct Release {
     pub version: Version,
     pub assets: Vec<Asset>,
+    /// The binary's `--version` names `version`. A nightly's does not: Beamarium makes its
+    /// version from the publish time.
+    pub prints_version: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +156,7 @@ struct RawAsset {
 
 pub fn parse_release(kind: ServerKind, json: &[u8]) -> Result<Release, String> {
     let raw: RawRelease = serde_json::from_slice(json).map_err(|e| format!("release JSON: {e}"))?;
+    let prints_version = !(kind == ServerKind::Expert && raw.tag_name == "nightly");
     let version = match (kind, raw.tag_name.as_str()) {
         // The nightly tag moves, and two builds can land on one day, so the version is the
         // full publish time with the colons dropped to keep it one safe path component.
@@ -177,7 +181,11 @@ pub fn parse_release(kind: ServerKind, json: &[u8]) -> Result<Release, String> {
             url: a.browser_download_url,
         })
         .collect();
-    Ok(Release { version, assets })
+    Ok(Release {
+        version,
+        assets,
+        prints_version,
+    })
 }
 
 impl Release {
@@ -277,6 +285,13 @@ mod tests {
         let evening = nightly("2026-12-01T19:30:00Z");
         assert_ne!(morning, evening);
         assert_eq!(morning.as_str(), "nightly-2026-12-01T030405Z");
+        let json = r#"{"tag_name":"nightly","published_at":"2026-12-01T03:04:05Z","assets":[]}"#;
+        assert!(
+            !parse_release(ServerKind::Expert, json.as_bytes())
+                .unwrap()
+                .prints_version,
+            "a nightly's --version cannot name a version Beamarium made up"
+        );
         assert!(Version::parse(evening.as_str()).is_ok());
     }
 

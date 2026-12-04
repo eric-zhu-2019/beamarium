@@ -80,6 +80,11 @@ pub enum CheckError {
     /// The release server or the download did not answer. Logged, never shown, unless
     /// nothing is installed.
     Offline(String),
+    /// The download started and then stopped sending bytes.
+    Stalled {
+        version: Version,
+        reason: String,
+    },
     /// GitHub's rate limit. Nothing is asked again before `until`.
     RateLimited {
         until: SystemTime,
@@ -99,6 +104,9 @@ impl std::fmt::Display for CheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CheckError::Offline(e) => write!(f, "offline: {e}"),
+            CheckError::Stalled { version, reason } => {
+                write!(f, "{version} download stalled: {reason}")
+            }
             CheckError::RateLimited { until } => {
                 write!(f, "{}", HttpError::RateLimited { until: *until })
             }
@@ -168,8 +176,38 @@ impl Store {
         ids
     }
 
+    /// The state of `id`. A `state.json` that does not parse is rebuilt from the version
+    /// directories on disk, newest first, so no valid install is lost; the next write under
+    /// the lock repairs the file.
     pub fn state(&self, id: ServerId) -> io::Result<ServerState> {
-        ServerState::read(&self.layout.state_path(id))
+        let path = self.layout.state_path(id);
+        match ServerState::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("beamarium: rebuilding {} from disk: {e}", path.display());
+                Ok(self.state_from_disk(id))
+            }
+            read => read,
+        }
+    }
+
+    fn state_from_disk(&self, id: ServerId) -> ServerState {
+        let mut installed: Vec<(SystemTime, Version)> = install::versions(&self.layout, id)
+            .into_iter()
+            .filter(|v| self.layout.is_installed(id, v))
+            .map(|v| {
+                let modified = std::fs::metadata(self.layout.version_dir(id, &v))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                (modified, v)
+            })
+            .collect();
+        installed.sort_by(|a, b| b.cmp(a));
+        let mut newest = installed.into_iter().map(|(_, v)| v);
+        ServerState {
+            current: newest.next(),
+            previous: newest.next(),
+            ..ServerState::default()
+        }
     }
 
     /// What to run for `id` right now, from disk alone. Never touches the network.
@@ -262,7 +300,10 @@ impl Store {
     ) -> Result<Checked, CheckError> {
         match source {
             Source::Path(_) => Ok(Checked::Fixed),
-            Source::Pinned(version) if self.layout.is_installed(id, version) => Ok(Checked::Fixed),
+            Source::Pinned(version) if self.layout.is_installed(id, version) => {
+                self.set_pin(id, Some(version)).map_err(local)?;
+                Ok(Checked::Fixed)
+            }
             Source::Pinned(version) => {
                 let url = self.releases.tag_url(id.kind(), version);
                 match self.api_get(&url, None) {
@@ -279,7 +320,7 @@ impl Store {
                 let url = self.releases.latest_url(id.kind(), *channel);
                 let mut state = self.state(id).map_err(local)?;
                 if state.pinned.is_some() {
-                    state = self.forget_pin(id).map_err(local)?;
+                    state = self.set_pin(id, None).map_err(local)?;
                 }
                 let current = state
                     .current
@@ -322,7 +363,7 @@ impl Store {
             return Ok(Reported::Kept);
         }
         let _lock = install::lock(&self.layout.root)?;
-        state::remove_stale_temps(&self.layout.server_dir(id))?;
+        self.remove_stale_temps(id)?;
         let mut state = self.state(id)?;
         state.mark_bad(version);
         state.write(&self.layout.state_path(id))?;
@@ -360,15 +401,23 @@ impl Store {
         answer
     }
 
-    /// Drops the pinned version from the state and the disk once the source is managed again.
-    fn forget_pin(&self, id: ServerId) -> io::Result<ServerState> {
+    /// Records `pin` as the pinned version, `None` once the source is managed again, and
+    /// deletes the version an earlier pin kept.
+    fn set_pin(&self, id: ServerId, pin: Option<&Version>) -> io::Result<ServerState> {
         let _lock = install::lock(&self.layout.root)?;
         let mut state = self.state(id)?;
-        if state.pinned.take().is_some() {
+        if state.pinned.as_ref() != pin {
+            state.pinned = pin.cloned();
             state.write(&self.layout.state_path(id))?;
             install::prune(&self.layout, id, &state)?;
         }
         Ok(state)
+    }
+
+    /// Only called under the lock.
+    fn remove_stale_temps(&self, id: ServerId) -> io::Result<()> {
+        state::remove_stale_temps(&self.layout.root)?;
+        state::remove_stale_temps(&self.layout.server_dir(id))
     }
 
     fn release(
@@ -419,7 +468,7 @@ impl Store {
             .unwrap_or_else(|| "none".into());
         let _lock = install::lock_or_wait(&self.layout.root, &mut || progress(Stage::Waiting))
             .map_err(local)?;
-        state::remove_stale_temps(&self.layout.server_dir(id)).map_err(local)?;
+        self.remove_stale_temps(id).map_err(local)?;
         let state_path = self.layout.state_path(id);
         let mut state = self.state(id).map_err(local)?;
         let installed = |v: &Option<Version>| {
@@ -471,6 +520,7 @@ impl Store {
                     asset,
                     packaging,
                     checksums,
+                    prints_version: release.prints_version,
                 },
                 self.http.as_ref(),
                 &mut |stage| {
@@ -497,9 +547,10 @@ impl Store {
                     }
                 };
                 return Err(match e {
-                    InstallError::Download(HttpError::RateLimited { until }) => {
-                        CheckError::RateLimited { until }
-                    }
+                    InstallError::Download(HttpError::Stalled(reason)) => CheckError::Stalled {
+                        version: version.clone(),
+                        reason,
+                    },
                     InstallError::Download(e) => CheckError::Offline(e.to_string()),
                     InstallError::Verification(reason) => {
                         reject(RejectReason::Verification);
@@ -529,6 +580,7 @@ impl Store {
         if pinned {
             state.pinned = Some(version.clone());
             state.write(&state_path).map_err(local)?;
+            install::prune(&self.layout, id, &state).map_err(local)?;
             return Ok(Checked::Installed {
                 version: version.clone(),
                 previous: None,
