@@ -3,9 +3,11 @@
 //! and exits, so the folder's language servers run once.
 //!
 //! The lock is `flock(2)` on a file in the data dir, which the kernel releases when its holder
-//! dies, so a killed shell never leaves the folder locked. The socket lives in the short temp
-//! dir, keyed by the data dir and the folder, because a socket path must fit in 104 bytes and
-//! a data dir can be deeper than that. A stale socket file is replaced by the next holder.
+//! dies, so a killed shell never leaves the folder locked. The socket lives in the user's
+//! temp dir, keyed by the data dir and the folder, because a socket path must fit in 104 bytes
+//! and a data dir can be deeper than that. The temp dir comes from the system, not `TMPDIR`,
+//! so launches from shells with different environments find the same socket. A stale socket
+//! file is replaced by the next holder.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Write as _};
@@ -108,7 +110,31 @@ fn answer(stream: &UnixStream, stop: &AtomicBool, activate: &dyn Fn(Activation))
 
 /// Where the holder of `folder` under `dir` listens.
 pub fn socket_path(dir: &Path, folder: &Path) -> PathBuf {
-    std::env::temp_dir().join(format!("beamarium-w-{}.sock", key(dir, folder)))
+    user_temp_dir().join(format!("beamarium-w-{}.sock", key(dir, folder)))
+}
+
+/// The per-user temp dir every process of this user agrees on, whatever its `TMPDIR`.
+#[cfg(target_os = "macos")]
+fn user_temp_dir() -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: confstr(3) writes at most `buf.len()` bytes, NUL included, into `buf`.
+    let len = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if len == 0 || len > buf.len() {
+        return PathBuf::from("/tmp");
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len - 1]))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn user_temp_dir() -> PathBuf {
+    PathBuf::from("/tmp")
 }
 
 /// Takes `folder` for this process, or asks the process that holds it to bring its window
@@ -149,7 +175,11 @@ pub fn claim(dir: &Path, folder: &Path) -> io::Result<Claim> {
             Err(e) if Instant::now() >= deadline => {
                 return Err(io::Error::new(
                     e.kind(),
-                    format!("the process that has this folder open does not answer: {e}"),
+                    format!(
+                        "another process holds the lock {} but does not answer on {}: {e}",
+                        lock_path.display(),
+                        socket.display()
+                    ),
                 ));
             }
             Err(_) => thread::sleep(Duration::from_millis(50)),

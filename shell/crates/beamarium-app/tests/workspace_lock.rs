@@ -1,5 +1,7 @@
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -145,4 +147,76 @@ fn a_released_holder_removes_its_socket() {
         !socket.exists(),
         "a holder that never served removes it too"
     );
+}
+
+#[test]
+fn a_socket_path_fits_in_104_bytes() {
+    let path = socket_path("/a/data/dir".as_ref(), "/work/toy_mix".as_ref());
+    assert!(path.as_os_str().len() < 104, "{}", path.display());
+}
+
+/// Runs as the holder or the forwarder when re-run by
+/// `a_launch_with_another_tmpdir_still_forwards`; passes trivially otherwise.
+#[test]
+fn launch_as_child() {
+    let Ok(role) = std::env::var("BM_WL_ROLE") else {
+        return;
+    };
+    let dir = PathBuf::from(std::env::var("BM_WL_DIR").unwrap());
+    let claimed = claim(&dir, "/work/toy_mix".as_ref());
+    match (role.as_str(), claimed) {
+        ("hold", Ok(Claim::Holder(mut holder))) => {
+            holder.serve(Activation::shown);
+            // Straight to stdout, past the test harness capture.
+            writeln!(std::io::stdout(), "holding").unwrap();
+            // Holds until the test closes stdin.
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        ("forward", Ok(Claim::Forwarded)) => writeln!(std::io::stdout(), "forwarded").unwrap(),
+        (role, Ok(_)) => panic!("{role}: wrong claim"),
+        (role, Err(e)) => panic!("{role}: {e}"),
+    }
+}
+
+#[test]
+fn a_launch_with_another_tmpdir_still_forwards() {
+    let dir = TempDir::new("tmpdir");
+    let (tmp_a, tmp_b) = (dir.0.join("a"), dir.0.join("b"));
+    std::fs::create_dir_all(&tmp_a).unwrap();
+    std::fs::create_dir_all(&tmp_b).unwrap();
+    let child = |role: &str, tmp: &PathBuf| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "launch_as_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BM_WL_ROLE", role)
+        .env("BM_WL_DIR", dir.0.join("windows"))
+        .env("TMPDIR", tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+        cmd
+    };
+
+    let mut holder = child("hold", &tmp_a).spawn().unwrap();
+    let mut lines = BufReader::new(holder.stdout.take().unwrap()).lines();
+    assert!(
+        lines
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|l| l.ends_with("holding")),
+        "the holder did not take the folder"
+    );
+    let forward = child("forward", &tmp_b).output().unwrap();
+    drop(holder.stdin.take());
+    let held = holder.wait().unwrap();
+
+    let out = String::from_utf8_lossy(&forward.stdout);
+    assert!(
+        forward.status.success() && out.contains("forwarded"),
+        "{out}"
+    );
+    assert!(held.success());
 }
