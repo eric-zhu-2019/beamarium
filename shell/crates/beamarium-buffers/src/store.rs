@@ -105,27 +105,36 @@ pub enum DiskOutcome {
 pub struct Buffer {
     text: Rope,
     version: Version,
-    saved_version: Version,
+    /// The text the file holds as far as the buffer knows. The buffer is dirty when its text
+    /// differs, so undoing back to it clears the dirty mark.
+    saved_text: Rope,
     encoding: Encoding,
+    read_only: bool,
+    /// Why the last save or reload of this file failed, until a save succeeds or the user
+    /// settles a conflict.
+    error: Option<String>,
     /// The bytes the store last loaded, wrote, or was told to keep, by hash.
     disk_hash: Hash,
     conflict: Option<Conflict>,
     deltas: VecDeque<Delta>,
     /// Changes the store accepted and the editor has yet to report back, in order.
     echo: VecDeque<Change>,
-    /// The version a save is writing, and whether another save was asked for meanwhile.
-    writing: Option<(Version, bool)>,
+    /// The text a save is writing, and whether another save was asked for meanwhile.
+    writing: Option<(Rope, bool)>,
     /// Bumped when a save starts and when it ends.
     generation: u64,
 }
 
 impl Buffer {
     fn new(loaded: Loaded) -> Buffer {
+        let text = Rope::from_str(&loaded.text);
         Buffer {
-            text: Rope::from_str(&loaded.text),
+            saved_text: text.clone(),
+            text,
             version: 0,
-            saved_version: 0,
             encoding: loaded.encoding,
+            read_only: loaded.read_only,
+            error: None,
             disk_hash: loaded.hash,
             conflict: None,
             deltas: VecDeque::new(),
@@ -144,7 +153,15 @@ impl Buffer {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.version != self.saved_version
+        self.text.len() != self.saved_text.len() || self.text != self.saved_text
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -346,6 +363,7 @@ impl BufferStore {
         if read.generation != buffer.generation {
             return DiskOutcome::Stale;
         }
+        buffer.read_only = read.loaded.read_only;
         if read.loaded.hash == buffer.disk_hash {
             buffer.conflict = None;
             return DiskOutcome::Unchanged;
@@ -353,7 +371,7 @@ impl BufferStore {
         if buffer.is_dirty() {
             if read.base_version == buffer.version && read.edit.is_none() {
                 // The file now holds exactly the buffer's text.
-                buffer.saved_version = buffer.version;
+                buffer.saved_text = buffer.text.clone();
                 buffer.disk_hash = read.loaded.hash;
                 buffer.encoding = read.loaded.encoding;
                 buffer.conflict = None;
@@ -371,7 +389,7 @@ impl BufferStore {
             Err(_) => return DiskOutcome::Stale,
         };
         let buffer = self.buffers.get_mut(path).expect("edit found it");
-        buffer.saved_version = buffer.version;
+        buffer.saved_text = buffer.text.clone();
         buffer.disk_hash = read.loaded.hash;
         buffer.encoding = read.loaded.encoding;
         if applied.edits.is_empty() {
@@ -388,6 +406,8 @@ impl BufferStore {
             && let Some(conflict) = buffer.conflict.take()
         {
             buffer.disk_hash = conflict.disk.hash;
+            buffer.saved_text = Rope::from_str(&conflict.disk.text);
+            buffer.error = None;
         }
     }
 
@@ -409,10 +429,19 @@ impl BufferStore {
             .edit(path, self.buffers[path].version, edits, Origin::Disk)
             .ok()?;
         let buffer = self.buffers.get_mut(path)?;
-        buffer.saved_version = buffer.version;
+        buffer.saved_text = buffer.text.clone();
         buffer.disk_hash = disk.hash;
         buffer.encoding = disk.encoding;
+        buffer.error = None;
         Some(applied)
+    }
+
+    /// Records why reading the file failed. It shows until a save succeeds or the user
+    /// settles a conflict.
+    pub fn reload_failed(&mut self, path: &Path, error: String) {
+        if let Some(buffer) = self.buffers.get_mut(path) {
+            buffer.error = Some(error);
+        }
     }
 
     /// Starts a save of the current text. `None` when no buffer is open, or when a save is
@@ -423,7 +452,7 @@ impl BufferStore {
             *again = true;
             return None;
         }
-        buffer.writing = Some((buffer.version, false));
+        buffer.writing = Some((buffer.text.clone(), false));
         buffer.generation += 1;
         Some(SaveJob {
             path: path.to_path_buf(),
@@ -440,14 +469,18 @@ impl BufferStore {
         let Some(buffer) = self.buffers.get_mut(path) else {
             return false;
         };
-        let Some((version, again)) = buffer.writing.take() else {
+        let Some((written, again)) = buffer.writing.take() else {
             return false;
         };
         buffer.generation += 1;
-        if let Ok(hash) = result {
-            buffer.saved_version = version;
-            buffer.disk_hash = hash;
-            buffer.conflict = None;
+        match result {
+            Ok(hash) => {
+                buffer.saved_text = written;
+                buffer.disk_hash = hash;
+                buffer.conflict = None;
+                buffer.error = None;
+            }
+            Err(e) => buffer.error = Some(e),
         }
         again
     }

@@ -32,7 +32,10 @@ pub fn ignored(root: &Path, path: &Path) -> bool {
 
 /// Stops watching when dropped.
 pub struct Watch {
-    _watcher: notify::RecommendedWatcher,
+    root: PathBuf,
+    watcher: Mutex<notify::RecommendedWatcher>,
+    /// Folders outside `root` watched because an open file lives in them.
+    outside: Mutex<BTreeSet<PathBuf>>,
     pending: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
@@ -60,9 +63,31 @@ impl Watch {
             })?;
         watcher.watch(root, RecursiveMode::Recursive)?;
         Ok(Watch {
-            _watcher: watcher,
+            root: root.to_path_buf(),
+            watcher: Mutex::new(watcher),
+            outside: Mutex::default(),
             pending,
         })
+    }
+
+    /// Makes sure changes to `file` arrive. A symlink in the folder can open a file that
+    /// lives elsewhere, and FSEvents reports changes under the file's real path, so the
+    /// folder holding it is watched too.
+    pub fn cover(&self, file: &Path) {
+        let Some(dir) = file.parent().filter(|_| !file.starts_with(&self.root)) else {
+            return;
+        };
+        let mut outside = self.outside.lock().unwrap_or_else(|e| e.into_inner());
+        if outside.contains(dir) {
+            return;
+        }
+        let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        match watcher.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                outside.insert(dir.to_path_buf());
+            }
+            Err(e) => eprintln!("beamarium: cannot watch {}: {e}", dir.display()),
+        }
     }
 
     pub fn take(&self) -> BTreeSet<PathBuf> {
@@ -85,5 +110,37 @@ mod tests {
             Path::new("/w/deps"),
             Path::new("/w/deps/lib/a.ex")
         ));
+    }
+
+    #[test]
+    fn a_covered_file_outside_the_folder_reports_its_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (root, elsewhere) = (base.join("root"), base.join("elsewhere"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let file = elsewhere.join("a.ex");
+        std::fs::write(&file, "old").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watch = Watch::start(&root, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        watch.cover(&file);
+        watch.cover(&root.join("inside.ex"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            // FSEvents may start after the first write, so keep writing until one arrives.
+            std::fs::write(&file, "new").unwrap();
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(300));
+            if watch.take().contains(&file) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no event for {}",
+                file.display()
+            );
+        }
     }
 }

@@ -36,6 +36,20 @@ pub fn serve(
         async {}
     })
     .detach();
+    // A posted key's sample starts when gpui starts handling it, so a frame drawn while the
+    // key waits in AppKit's queue cannot close it. The paint that shows the key closes it.
+    cx.intercept_keystrokes({
+        let workspace = workspace.clone();
+        move |_, _, cx| {
+            let editor = workspace.read(cx).editor.clone();
+            editor.update(cx, |pane, _| {
+                if let Some(posted) = pane.perf.key_posted.take() {
+                    pane.perf.key_sent = Some((posted, std::time::Instant::now()));
+                }
+            });
+        }
+    })
+    .detach();
     let (tx, mut requests) = futures::channel::mpsc::unbounded::<Request>();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -51,7 +65,11 @@ pub fn serve(
             let out = window
                 .update(cx, |_, window, cx| {
                     let out = execute(&line, window, &workspace, cx);
-                    window.refresh();
+                    // A refresh here would draw a frame before a posted key arrives, and
+                    // gpui then waits for the next display refresh to draw the key.
+                    if !line.starts_with("post-key ") {
+                        window.refresh();
+                    }
                     out
                 })
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -122,9 +140,7 @@ fn execute(
                 key: ch.to_string(),
                 key_char: Some(ch.to_string()),
             };
-            let sent = std::time::Instant::now();
             window.dispatch_keystroke(keystroke, cx);
-            mark_key(workspace, sent, cx);
         }
         return Ok("ok".into());
     }
@@ -139,9 +155,17 @@ fn execute(
             // `Keystroke::parse` wants a `&'static str`. Leaking a few bytes per dev command is fine.
             let source: &'static str = Box::leak(keystroke.to_string().into_boxed_str());
             let keystroke = Keystroke::parse(source).map_err(|e| e.to_string())?;
-            let sent = std::time::Instant::now();
             window.dispatch_keystroke(keystroke, cx);
-            mark_key(workspace, sent, cx);
+            Ok("ok".into())
+        }
+        ["post-key", keystroke] => {
+            let source: &'static str = Box::leak(keystroke.to_string().into_boxed_str());
+            let keystroke = Keystroke::parse(source).map_err(|e| e.to_string())?;
+            post_key(window, &keystroke)?;
+            let editor = workspace.read(cx).editor.clone();
+            editor.update(cx, |pane, _| {
+                pane.perf.key_posted = Some(std::time::Instant::now())
+            });
             Ok("ok".into())
         }
         ["click", x, y] => {
@@ -384,13 +408,6 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
     Ok(value.to_string())
 }
 
-/// The next painted frame closes the latency sample of the keystroke dispatched at `sent`.
-fn mark_key(workspace: &Entity<Workspace>, sent: std::time::Instant, cx: &mut App) {
-    let dispatch_ms = sent.elapsed().as_secs_f64() * 1000.0;
-    let editor = workspace.read(cx).editor.clone();
-    editor.update(cx, |pane, _| pane.perf.key_sent = Some((sent, dispatch_ms)));
-}
-
 fn click(window: &mut Window, position: gpui::Point<gpui::Pixels>, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
@@ -432,6 +449,7 @@ fn editor(ws: &Workspace, window: &Window, cx: &App) -> serde_json::Value {
                 "dirty": buffer.is_some_and(|b| b.is_dirty()),
                 "version": buffer.map(|b| b.version()),
                 "conflict": buffer.is_some_and(|b| b.conflict().is_some()),
+                "read_only": buffer.is_some_and(|b| b.is_read_only()),
             })
         })
         .collect();
@@ -451,7 +469,7 @@ fn editor(ws: &Workspace, window: &Window, cx: &App) -> serde_json::Value {
     json!({
         "tabs": tabs,
         "active": active,
-        "message": pane.message.as_ref().map(|m| m.to_string()),
+        "message": pane.message().map(|m| m.to_string()),
         "open_ms": pane.perf.open_ms,
         "keys": stats(&pane.perf.key_ms),
         "key_cpu": stats(&pane.perf.key_cpu_ms),
@@ -467,6 +485,69 @@ fn server_kind(key: &str) -> Result<ServerKind, String> {
 
 fn number(s: &str) -> Result<f32, String> {
     s.parse().map_err(|_| format!("not a number: {s:?}"))
+}
+
+/// Queues `keystroke` as a key down and key up in AppKit's event queue, so it reaches gpui
+/// the way typing does: through `keyDown:`, which draws the frame right after the key
+/// instead of at the display's next refresh. `dispatch_keystroke` skips that path.
+fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{Encode, Encoding, class, msg_send};
+
+    #[repr(C)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+    // SAFETY: `Point` has the layout of `CGPoint`, two `f64`s.
+    unsafe impl Encode for Point {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    if keystroke.modifiers != Modifiers::default() {
+        return Err("post-key takes a key without modifiers".into());
+    }
+    let (chars, code): (String, u16) = match keystroke.key.as_str() {
+        "enter" => ("\r".into(), 36),
+        "backspace" => ("\u{7f}".into(), 51),
+        "tab" => ("\t".into(), 48),
+        "space" => (" ".into(), 49),
+        key if key.chars().count() == 1 => (key.into(), 0),
+        key => return Err(format!("post-key cannot post {key:?}")),
+    };
+    let number = window_number(window)?;
+    let chars = std::ffi::CString::new(chars).map_err(|e| e.to_string())?;
+    // SAFETY: plain AppKit class methods and getters, called on the main thread with valid
+    // arguments. `postEvent:atStart:` copies nothing we free: the event is autoreleased and
+    // retained by the queue.
+    unsafe {
+        let string_class: &AnyClass = class!(NSString);
+        let chars: *mut AnyObject = msg_send![string_class, stringWithUTF8String: chars.as_ptr()];
+        let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+        let now: f64 = msg_send![info, systemUptime];
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        // NSEventTypeKeyDown and NSEventTypeKeyUp.
+        for kind in [10u64, 11] {
+            let event: *mut AnyObject = msg_send![
+                class!(NSEvent),
+                keyEventWithType: kind,
+                location: Point { x: 0.0, y: 0.0 },
+                modifierFlags: 0u64,
+                timestamp: now,
+                windowNumber: number,
+                context: std::ptr::null_mut::<AnyObject>(),
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: Bool::NO,
+                keyCode: code
+            ];
+            if event.is_null() {
+                return Err("AppKit made no key event".into());
+            }
+            let _: () = msg_send![app, postEvent: event, atStart: Bool::NO];
+        }
+    }
+    Ok(())
 }
 
 /// The CGWindowID that `screencapture -l` takes, which AppKit calls the window number.

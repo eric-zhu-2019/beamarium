@@ -5,7 +5,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::task::Poll;
@@ -63,14 +63,50 @@ pub fn temp_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.beamarium-save"))
 }
 
-/// Writes `bytes` to `path` through a synced temp file and a rename. A symlink is written
-/// through to its target, and an existing file keeps its permissions.
+/// The file a save of `path` writes: the end of any symlink chain, even when that end does
+/// not exist yet, so the save never replaces a link with a regular file.
+pub fn target_of(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    // macOS gives up on a chain longer than 32 links with ELOOP.
+    for _ in 0..32 {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let next = fs::read_link(&path)?;
+                path = path.parent().unwrap_or(Path::new("")).join(next);
+            }
+            Ok(_) => return fs::canonicalize(&path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("too many levels of symbolic links"))
+}
+
+/// Writes `bytes` to the file at `path`. A symlink is written through to its target, a
+/// read-only file is refused with [`io::ErrorKind::PermissionDenied`], and an existing file
+/// keeps its permissions. A file with other hard links is rewritten in place so the links
+/// keep sharing it; any other file is replaced through a synced temp file and a rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let target = match fs::canonicalize(path) {
-        Ok(target) => target,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+    let target = target_of(path)?;
+    let meta = match fs::metadata(&target) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    if meta.is_some() && !disk::writable(&target) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
+    if meta.as_ref().is_some_and(|m| m.is_file() && m.nlink() > 1) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&target)?;
+        file.write_all(bytes)?;
+        return file.sync_all();
+    }
     let temp = temp_path(&target);
     let written = (|| {
         match fs::remove_file(&temp) {
@@ -80,7 +116,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         // The temp file is born with the target's mode, so a private file is never readable
         // by others while it is written.
-        let mode = fs::metadata(&target).map_or(0o644, |m| m.permissions().mode() & 0o7777);
+        let mode = meta.map_or(0o644, |m| m.permissions().mode() & 0o7777);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -157,6 +193,64 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fs::read(&real).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_save_through_a_dangling_symlink_creates_the_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("real")).unwrap();
+        let link = dir.path().join("link.ex");
+        std::os::unix::fs::symlink("real/gone.ex", &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(dir.path().join("real/gone.ex")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_read_only_file_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ex");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let err = job(&path, b"old", "new").write().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "the file is read-only");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
+
+    #[test]
+    fn a_hard_linked_file_is_written_in_place_so_its_links_see_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ex");
+        let other = dir.path().join("b.ex");
+        fs::write(&path, "old").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read(&other).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_file_with_one_link_is_replaced_by_a_new_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ex");
+        fs::write(&path, "old").unwrap();
+        // An open handle keeps the old inode alive, so the new file cannot reuse its number.
+        let _old = File::open(&path).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        write_atomic(&path, b"new").unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 
     #[test]

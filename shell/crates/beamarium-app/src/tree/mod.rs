@@ -193,6 +193,17 @@ impl Expansion {
             || (open_by_default(node, parent) && !self.closed.contains(&node.path))
     }
 
+    /// Acts on a click on `row` as it was painted, and returns the file to open. The rows may
+    /// have been rebuilt since the paint, when the core's project list arrives say, so the
+    /// row's index or its current expanded state could name something the user never saw.
+    pub fn click(&mut self, row: &Row) -> Option<PathBuf> {
+        if row.kind == Kind::File {
+            return Some(row.path.clone());
+        }
+        self.toggle(&row.path, !row.expanded);
+        None
+    }
+
     pub fn toggle(&mut self, path: &Path, open: bool) {
         if open {
             self.closed.remove(path);
@@ -304,17 +315,14 @@ impl FileTree {
         cx.notify();
     }
 
-    fn click(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.get(ix).cloned() else {
-            return;
-        };
-        if row.kind == Kind::File {
-            self.selected = Some(row.path.clone());
-            cx.notify();
-            (self.on_open)(row.path, window, cx);
-        } else {
-            self.expansion.toggle(&row.path, !row.expanded);
-            self.rebuild(cx);
+    fn click(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        match self.expansion.click(row) {
+            Some(file) => {
+                self.selected = Some(file.clone());
+                cx.notify();
+                (self.on_open)(file, window, cx);
+            }
+            None => self.rebuild(cx),
         }
     }
 
@@ -343,6 +351,7 @@ impl FileTree {
                 let selected = self.selected.as_ref() == Some(&row.path);
                 let bounds = self.row_bounds.clone();
                 let path = row.path.clone();
+                let painted = row.clone();
                 div()
                     .id(ix)
                     .relative()
@@ -379,7 +388,9 @@ impl FileTree {
                         .absolute()
                         .size_full(),
                     )
-                    .on_click(cx.listener(move |tree, _, window, cx| tree.click(ix, window, cx)))
+                    .on_click(
+                        cx.listener(move |tree, _, window, cx| tree.click(&painted, window, cx)),
+                    )
                     .into_any_element()
             })
             .collect()
@@ -511,6 +522,34 @@ mod tests {
             .map(|r| r.name.to_string())
             .collect();
         assert_eq!(names, ["u", "a", "apps", "config", "config.exs", "mix.exs"]);
+    }
+
+    #[test]
+    fn a_click_acts_on_the_row_as_painted_even_after_the_projects_regroup_the_tree() {
+        let mix = || {
+            dir(
+                "/m",
+                vec![dir("/m/lib", vec![file("/m/lib/a.ex")]), file("/m/mix.exs")],
+            )
+        };
+        let mut expansion = Expansion::default();
+        let painted = rows(&group(mix(), &[]), &expansion);
+        let lib = painted.iter().find(|r| r.name.as_ref() == "lib").unwrap();
+        assert!(!lib.expanded);
+        // The project kind arrives between the paint and the click, which opens `lib` by
+        // default. The click the user aimed at a closed `lib` still opens it.
+        let project = Project {
+            kind: ProjectKind::Mix,
+            path: "/m".into(),
+            apps: vec![],
+        };
+        let grouped = group(mix(), &[project]);
+        assert_eq!(expansion.click(lib), None);
+        let names: Vec<_> = rows(&grouped, &expansion)
+            .iter()
+            .map(|r| r.name.to_string())
+            .collect();
+        assert_eq!(names, ["m", "lib", "a.ex", "mix.exs"]);
     }
 
     #[test]

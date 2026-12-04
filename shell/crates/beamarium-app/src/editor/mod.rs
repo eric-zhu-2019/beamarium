@@ -46,13 +46,14 @@ struct Tab {
 pub struct Perf {
     open_started: Option<(PathBuf, Instant)>,
     pub open_ms: Option<f64>,
-    /// When the keystroke being timed was dispatched, and how long dispatching it took.
-    pub key_sent: Option<(Instant, f64)>,
-    render_started: Option<Instant>,
-    /// Keystroke to painted frame. Includes the wait for the display's next refresh.
+    /// When a keystroke was queued for AppKit to deliver, until gpui starts handling it.
+    pub key_posted: Option<Instant>,
+    /// When the keystroke being timed was queued, and when gpui started handling it.
+    pub key_sent: Option<(Instant, Instant)>,
+    /// Keystroke queued to painted frame.
     pub key_ms: VecDeque<f64>,
-    /// The main thread's own work for a keystroke: dispatching it, then rendering and
-    /// painting the frame that shows it. Excludes the wait for the refresh.
+    /// gpui starting to handle the keystroke to the painted frame: the main thread's own
+    /// work, plus any wait for the display's next refresh when gpui does not draw at once.
     pub key_cpu_ms: VecDeque<f64>,
 }
 
@@ -81,8 +82,11 @@ pub struct EditorPane {
     /// Paths with a disk check running, and whether another was asked for meanwhile.
     checking: BTreeMap<PathBuf, bool>,
     pub formatter: Option<Formatter>,
-    /// The last open or save error, shown above the editor until the next success.
-    pub message: Option<SharedString>,
+    /// Why the last open failed. It has no buffer to belong to, so it shows until the next
+    /// tab change. Save and reload errors belong to their buffer.
+    open_error: Option<SharedString>,
+    /// Watches the folders of open files that live outside the workspace folder.
+    pub watch: Option<Rc<watch::Watch>>,
     pub perf: Perf,
     /// Painted bounds of the conflict banner's buttons, for automation.
     regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
@@ -97,7 +101,8 @@ impl EditorPane {
             opening: Vec::new(),
             checking: BTreeMap::new(),
             formatter: None,
-            message: None,
+            open_error: None,
+            watch: None,
             perf: Perf::default(),
             regions,
         }
@@ -115,7 +120,17 @@ impl EditorPane {
         self.active.map(|i| &self.tabs[i].state)
     }
 
-    /// Opens `path` in a tab, or focuses its tab when it is open or opening.
+    /// The error shown above the editor: the active file's own, or a failed open.
+    pub fn message(&self) -> Option<SharedString> {
+        let buffer = self.active_path().and_then(|p| self.store.get(p));
+        buffer
+            .and_then(|b| b.error())
+            .map(|e| SharedString::from(e.to_string()))
+            .or_else(|| self.open_error.clone())
+    }
+
+    /// Opens `path` in a tab, or focuses its tab when it is open or opening. Tabs and buffers
+    /// are keyed by the file a symlink points at, so a link to an open file focuses its tab.
     pub fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.perf.open_started = Some((path.clone(), Instant::now()));
         self.perf.open_ms = None;
@@ -129,7 +144,10 @@ impl EditorPane {
         self.opening.push(path.clone());
         let read = cx.background_executor().spawn({
             let path = path.clone();
-            async move { disk::read(&path) }
+            async move {
+                let key = disk::key(&path).map_err(LoadError::Io)?;
+                disk::read(&key).map(|loaded| (key, loaded))
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let loaded = read.await;
@@ -140,25 +158,37 @@ impl EditorPane {
 
     fn opened(
         &mut self,
-        path: PathBuf,
-        loaded: Result<disk::Loaded, LoadError>,
+        asked: PathBuf,
+        loaded: Result<(PathBuf, disk::Loaded), LoadError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.opening.retain(|p| *p != path);
-        let title = path
+        self.opening.retain(|p| *p != asked);
+        let title = asked
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let loaded = match loaded {
+        let (path, loaded) = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {
-                self.message = Some(format!("Cannot open {title}: {e}").into());
+                self.open_error = Some(format!("Cannot open {title}: {e}").into());
                 cx.notify();
                 return;
             }
         };
-        self.message = None;
+        self.open_error = None;
+        if let Some((asked_perf, _)) = &mut self.perf.open_started
+            && *asked_perf == asked
+        {
+            *asked_perf = path.clone();
+        }
+        if let Some(ix) = self.tabs.iter().position(|t| t.path == path) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        if let Some(watch) = &self.watch {
+            watch.cover(&path);
+        }
         let language = languages::for_path(&path);
         let text = loaded.text.clone();
         self.store.open(&path, loaded);
@@ -193,6 +223,9 @@ impl EditorPane {
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active != Some(ix) {
+            self.open_error = None;
+        }
         self.active = Some(ix);
         self.tabs[ix]
             .state
@@ -257,12 +290,11 @@ impl EditorPane {
             .background_executor()
             .spawn(async move { job.write().map_err(|e| e.to_string()) });
         cx.spawn_in(window, async move |this, cx| {
-            let result = write.await;
+            let result = write.await.map_err(|e| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                format!("Cannot save {name}: {e}")
+            });
             let _ = this.update_in(cx, |pane, window, cx| {
-                pane.message = result.as_ref().err().map(|e| {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    format!("Cannot save {name}: {e}").into()
-                });
                 if pane.store.finish_save(&path, result) {
                     pane.save_path(path.clone(), window, cx);
                 }
@@ -307,7 +339,8 @@ impl EditorPane {
                     // and the next save refuses to write over it.
                     Err(e) => {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        pane.message = Some(format!("Cannot reload {name}: {e}").into());
+                        pane.store
+                            .reload_failed(&path, format!("Cannot reload {name}: {e}"));
                         cx.notify();
                     }
                 }
@@ -355,7 +388,9 @@ impl EditorPane {
             .border_color(theme.border)
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let active = self.active == Some(ix);
-                let dirty = self.store.get(&tab.path).is_some_and(|b| b.is_dirty());
+                let buffer = self.store.get(&tab.path);
+                let dirty = buffer.is_some_and(|b| b.is_dirty());
+                let read_only = buffer.is_some_and(|b| b.is_read_only());
                 div()
                     .id(("tab", ix))
                     .flex()
@@ -371,6 +406,14 @@ impl EditorPane {
                     })
                     .when(!active, |d| d.text_color(theme.tab_foreground))
                     .child(tab.title.clone())
+                    .when(read_only, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("read-only"),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(10.))
@@ -430,15 +473,12 @@ impl EditorPane {
 
 impl Render for EditorPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.perf.key_sent.is_some() {
-            self.perf.render_started = Some(Instant::now());
-        }
         let entity = cx.entity();
         let active = self
             .active
             .map(|ix| (self.tabs[ix].path.clone(), self.tabs[ix].state.clone()));
         let banner = active.as_ref().and_then(|(path, _)| self.banner(path, cx));
-        let message = self.message.clone().map(|m| {
+        let message = self.message().map(|m| {
             div()
                 .px_3()
                 .py_1()
@@ -465,14 +505,9 @@ impl Render for EditorPane {
                     move |_, _, _, cx| {
                         entity.update(cx, |pane, _| {
                             let now = Instant::now();
-                            if let Some((sent, dispatch_ms)) = pane.perf.key_sent.take() {
-                                let frame = pane
-                                    .perf
-                                    .render_started
-                                    .take()
-                                    .map_or(0.0, |r| (now - r).as_secs_f64() * 1000.0);
-                                let ms = (now - sent).as_secs_f64() * 1000.0;
-                                pane.perf.record_key(ms, dispatch_ms + frame);
+                            if let Some((posted, began)) = pane.perf.key_sent.take() {
+                                let ms = |from: Instant| (now - from).as_secs_f64() * 1000.0;
+                                pane.perf.record_key(ms(posted), ms(began));
                             }
                             if let Some((path, started)) = &pane.perf.open_started
                                 && pane.active_path() == Some(path.as_path())

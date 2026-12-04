@@ -1,8 +1,9 @@
 //! The E3 perf probe. Opens a file from the tree, then types 1,000 characters at 20 per
 //! second and reads each keystroke's latency to the next painted frame from the shell.
 //!
-//! That latency includes waiting for the display's next refresh, up to 16.7 ms at 60 Hz, so
-//! the probe also prints the main thread's own work per keystroke: dispatching it, then
+//! Keys go through AppKit's event queue and gpui's `keyDown:` handler, as typing does, so
+//! the frame is drawn right after the key rather than at the display's next refresh. The
+//! probe also prints the main thread's own work per keystroke: dispatching it, then
 //! rendering and painting the frame that shows it.
 
 use std::path::Path;
@@ -48,7 +49,11 @@ pub fn main(socket: &Path, file: &str) -> Result<(), String> {
     let started = Instant::now();
     let mut next = started;
     for i in 0..KEYS {
-        ask(if i % 50 == 49 { "key enter" } else { "key a" })?;
+        ask(if i % 50 == 49 {
+            "post-key enter"
+        } else {
+            "post-key a"
+        })?;
         // 50 ms is exactly three 60 Hz refreshes, so a fixed interval would hit the same
         // point of the refresh cycle every time. Jitter of up to one refresh spreads them.
         let jitter = Duration::from_micros((i as u64 * 7919) % 16_667);
@@ -66,7 +71,7 @@ pub fn main(socket: &Path, file: &str) -> Result<(), String> {
     println!(
         "perf-typing open_ms={open_ms:.1} keys={count} p50_ms={:.2} p95_ms={p95:.2} max_ms={:.2} \
          main_thread_p50_ms={:.2} main_thread_p95_ms={:.2} main_thread_max_ms={:.2} \
-         refresh_wait_max_ms={:.2} typed_in_s={:.1}",
+         queue_wait_max_ms={:.2} typed_in_s={:.1}",
         ms(&keys, "p50"),
         ms(&keys, "max"),
         ms(&cpu, "p50"),

@@ -34,6 +34,8 @@ pub struct Loaded {
     pub text: String,
     pub encoding: Encoding,
     pub hash: Hash,
+    /// The user cannot write the file, so a save refuses instead of replacing it.
+    pub read_only: bool,
 }
 
 #[derive(Debug)]
@@ -70,7 +72,9 @@ pub fn decode(bytes: &[u8]) -> Result<Loaded, LoadError> {
         None => (false, text),
     };
     let breaks = text.matches('\n').count();
-    let crlf = breaks > 0 && text.matches("\r\n").count() == breaks;
+    // `\r\r\n` would decode to `\r\n`, which a save cannot tell from a pasted CRLF, so a
+    // file holding it keeps its breaks as they are.
+    let crlf = breaks > 0 && text.matches("\r\n").count() == breaks && !text.contains("\r\r\n");
     let text = if crlf {
         text.replace("\r\n", "\n")
     } else {
@@ -80,6 +84,7 @@ pub fn decode(bytes: &[u8]) -> Result<Loaded, LoadError> {
         text,
         encoding: Encoding { bom, crlf },
         hash,
+        read_only: false,
     })
 }
 
@@ -115,7 +120,24 @@ pub fn read(path: &Path) -> Result<Loaded, LoadError> {
     if len > MAX_FILE {
         return Err(LoadError::TooLarge(len));
     }
-    decode(&std::fs::read(path).map_err(LoadError::Io)?)
+    let mut loaded = decode(&std::fs::read(path).map_err(LoadError::Io)?)?;
+    loaded.read_only = !writable(path);
+    Ok(loaded)
+}
+
+/// Whether the user may write `path`. Opening for write without truncating asks the kernel,
+/// which knows the owner, the mode, and any ACL, and changes nothing.
+pub fn writable(path: &Path) -> bool {
+    !matches!(
+        std::fs::OpenOptions::new().write(true).open(path),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied
+    )
+}
+
+/// The key a buffer for `path` is stored under: the file a symlink points at, so every path
+/// to one file shares one buffer. Blocks on the file system.
+pub fn key(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 /// The one edit that turns `old` into `new`: everything between their common prefix and
@@ -236,6 +258,29 @@ mod tests {
             encode(&Rope::from_str("héllo!"), loaded.encoding),
             "\u{feff}héllo!".as_bytes()
         );
+    }
+
+    #[test]
+    fn a_doubled_carriage_return_before_a_break_round_trips() {
+        let bytes = b"a\r\r\nb\r\n";
+        let loaded = decode(bytes).unwrap();
+        assert_eq!(
+            encode(&Rope::from_str(&loaded.text), loaded.encoding),
+            bytes
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn unedited_bytes_round_trip(
+            bytes in proptest::collection::vec(proptest::sample::select(&b"a\r\n"[..]), 0..24),
+            bom: bool,
+        ) {
+            let mut file = if bom { "\u{feff}".as_bytes().to_vec() } else { vec![] };
+            file.extend(bytes);
+            let loaded = decode(&file).unwrap();
+            proptest::prop_assert_eq!(encode(&Rope::from_str(&loaded.text), loaded.encoding), file);
+        }
     }
 
     #[test]

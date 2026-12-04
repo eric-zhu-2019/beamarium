@@ -102,7 +102,7 @@ pub struct Workspace {
     pub editor: Entity<EditorPane>,
     pub tree: Entity<FileTree>,
     /// Watches the workspace folder until the window closes. `None` if watching failed.
-    watch: Option<Watch>,
+    watch: Option<Rc<Watch>>,
 }
 
 /// The longest quit waits for the language servers to stop.
@@ -287,7 +287,7 @@ impl Workspace {
 
     /// Rechecks each open buffer whose file changed and walks the folder again.
     fn files_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(paths) = self.watch.as_ref().map(Watch::take) else {
+        let Some(paths) = self.watch.as_deref().map(Watch::take) else {
             return;
         };
         if paths.is_empty() {
@@ -575,7 +575,8 @@ fn main() {
             let _ = files_tx.unbounded_send(());
         })
         .map_err(|e| eprintln!("beamarium: cannot watch {}: {e}", args.folder.display()))
-        .ok();
+        .ok()
+        .map(Rc::new);
         let folder = args.folder.clone();
 
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
@@ -594,7 +595,11 @@ fn main() {
                 |window, cx| {
                     let regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>> =
                         Default::default();
-                    let editor = cx.new(|_| EditorPane::new(regions.clone()));
+                    let editor = cx.new(|_| {
+                        let mut pane = EditorPane::new(regions.clone());
+                        pane.watch = watch.clone();
+                        pane
+                    });
                     let open: tree::OpenFile = Rc::new({
                         let editor = editor.clone();
                         move |path, window, cx| {

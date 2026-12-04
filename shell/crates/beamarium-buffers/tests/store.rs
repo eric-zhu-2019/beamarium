@@ -85,6 +85,23 @@ fn one_file_has_one_buffer() {
 }
 
 #[test]
+fn a_symlink_and_the_file_it_points_at_share_one_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("lib/a.ex");
+    let link = dir.path().join("a_link.ex");
+    std::fs::create_dir(dir.path().join("lib")).unwrap();
+    std::fs::write(&real, "a").unwrap();
+    std::os::unix::fs::symlink("lib/a.ex", &link).unwrap();
+    let mut store = BufferStore::new();
+    for asked in [&real, &link] {
+        let key = disk::key(asked).unwrap();
+        store.open(&key, disk::read(&key).unwrap());
+    }
+    assert_eq!(store.paths().count(), 1);
+    assert_eq!(disk::key(&link).unwrap(), disk::key(&real).unwrap());
+}
+
+#[test]
 fn typing_counts_versions_and_dirties_the_buffer() {
     let (mut store, mut editor) = open("abc");
     assert!(!store.get(path()).unwrap().is_dirty());
@@ -298,6 +315,71 @@ fn a_save_asked_for_during_a_save_runs_once_more_and_typing_meanwhile_stays_dirt
 }
 
 #[test]
+fn undoing_back_to_the_saved_text_clears_the_dirty_mark() {
+    let (mut store, mut editor) = open("a");
+    editor.replace(&mut store, 1..1, "b");
+    assert!(store.get(path()).unwrap().is_dirty());
+    editor.replace(&mut store, 1..2, "");
+    assert!(!store.get(path()).unwrap().is_dirty());
+    editor.replace(&mut store, 0..1, "c");
+    store.begin_save(path()).unwrap();
+    store.finish_save(path(), Ok(disk::hash(b"c")));
+    editor.replace(&mut store, 0..1, "a");
+    assert!(store.get(path()).unwrap().is_dirty());
+    editor.replace(&mut store, 0..1, "c");
+    assert!(!store.get(path()).unwrap().is_dirty());
+}
+
+#[test]
+fn a_save_error_belongs_to_its_buffer_and_clears_when_the_conflict_or_a_save_settles_it() {
+    let other = Path::new("/w/lib/b.ex");
+    let (mut store, mut editor) = open("a");
+    store.open(other, loaded("b"));
+    editor.replace(&mut store, 1..1, "!");
+    store.begin_save(path()).unwrap();
+    store.finish_save(
+        path(),
+        Err("Cannot save a.ex: the file changed on disk".into()),
+    );
+    assert_eq!(
+        store.get(path()).unwrap().error(),
+        Some("Cannot save a.ex: the file changed on disk")
+    );
+    assert_eq!(store.get(other).unwrap().error(), None);
+
+    assert_eq!(
+        store.disk_changed(path(), read(&store, "theirs")),
+        DiskOutcome::Conflict
+    );
+    store.keep_mine(path());
+    assert_eq!(store.get(path()).unwrap().error(), None);
+
+    store.begin_save(path()).unwrap();
+    store.finish_save(path(), Err("Cannot save a.ex: disk full".into()));
+    assert_eq!(
+        store.disk_changed(path(), read(&store, "again")),
+        DiskOutcome::Conflict
+    );
+    store.take_disk(path()).unwrap();
+    assert_eq!(store.get(path()).unwrap().error(), None);
+
+    store.reload_failed(path(), "Cannot reload a.ex: not UTF-8 text".into());
+    store.begin_save(path()).unwrap();
+    store.finish_save(path(), Ok(disk::hash(b"again")));
+    assert_eq!(store.get(path()).unwrap().error(), None);
+}
+
+#[test]
+fn a_disk_read_carries_whether_the_file_is_read_only() {
+    let (mut store, _) = open("a");
+    assert!(!store.get(path()).unwrap().is_read_only());
+    let mut same = read(&store, "a");
+    same.loaded.read_only = true;
+    assert_eq!(store.disk_changed(path(), same), DiskOutcome::Unchanged);
+    assert!(store.get(path()).unwrap().is_read_only());
+}
+
+#[test]
 fn a_failed_save_leaves_the_buffer_dirty() {
     let (mut store, mut editor) = open("a");
     editor.replace(&mut store, 1..1, "b");
@@ -416,7 +498,6 @@ fn op() -> impl Strategy<Value = Op> {
 struct Model {
     text: String,
     version: u64,
-    saved_version: u64,
     disk: String,
     known_disk: String,
     conflict: Option<String>,
@@ -492,7 +573,7 @@ proptest! {
                 Op::DiskWrite(contents) => {
                     model.disk = contents.into();
                     let outcome = store.disk_changed(path(), read(&store, contents));
-                    let dirty = model.version != model.saved_version;
+                    let dirty = model.text != model.known_disk;
                     if model.writing.is_some() {
                         prop_assert_eq!(outcome, DiskOutcome::Deferred);
                     } else if contents == model.known_disk {
@@ -500,7 +581,6 @@ proptest! {
                         model.conflict = None;
                     } else if dirty && contents == model.text {
                         prop_assert_eq!(outcome, DiskOutcome::Unchanged);
-                        model.saved_version = model.version;
                         model.known_disk = contents.into();
                         model.conflict = None;
                     } else if dirty {
@@ -518,7 +598,6 @@ proptest! {
                             prop_assert_eq!(outcome, DiskOutcome::Unchanged);
                         }
                         model.text = contents.into();
-                        model.saved_version = model.version;
                         model.known_disk = contents.into();
                     }
                 }
@@ -535,7 +614,6 @@ proptest! {
                             versions.push(editor.text.clone());
                         }
                         model.text = theirs.clone();
-                        model.saved_version = model.version;
                     } else {
                         store.keep_mine(path());
                     }
@@ -551,12 +629,11 @@ proptest! {
                     }
                 }
                 Op::SaveFinish { ok } => {
-                    let Some((version, written)) = model.writing.take() else { continue };
+                    let Some((_, written)) = model.writing.take() else { continue };
                     let bytes = disk::encode(&Rope::from_str(&written), store.get(path()).unwrap().encoding());
                     let result = if ok { Ok(disk::hash(&bytes)) } else { Err("failed".into()) };
                     store.finish_save(path(), result);
                     if ok {
-                        model.saved_version = version;
                         model.disk = written.clone();
                         model.known_disk = written;
                         model.conflict = None;
@@ -568,7 +645,7 @@ proptest! {
             prop_assert_eq!(buffer.text().to_string(), model.text.clone());
             prop_assert_eq!(editor.text.to_string(), model.text.clone());
             prop_assert_eq!(buffer.version(), model.version);
-            prop_assert_eq!(buffer.is_dirty(), model.version != model.saved_version);
+            prop_assert_eq!(buffer.is_dirty(), model.text != model.known_disk);
             prop_assert_eq!(buffer.conflict().map(|c| c.disk.text.clone()), model.conflict.clone());
         }
     }
