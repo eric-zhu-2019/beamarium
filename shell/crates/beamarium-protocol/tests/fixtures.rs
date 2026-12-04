@@ -4,9 +4,9 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use beamarium_protocol::{
-    Edge, EdgeKind, Graph, GraphDiff, NodeRole, NodeState, ProcInfo, ProcRow, ProcSort, Project,
-    ProjectKind, Shown, ToCore, ToShell, Vertex, VertexInfo, View, decode, encode, read_frame,
-    write_frame,
+    BuildDiagnostic, BuildState, Edge, EdgeKind, Graph, GraphDiff, ModuleReload, NodeRole,
+    NodeState, OldCodeProc, ProcInfo, ProcRow, ProcSort, Project, ProjectKind, SavedFile, Severity,
+    Shown, ToCore, ToShell, Vertex, VertexInfo, View, decode, encode, read_frame, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,6 +26,8 @@ fn to_core_name(m: &ToCore) -> &'static str {
             View::Neighborhood { .. } => "subscribe_neighborhood",
         },
         ToCore::Unsubscribe { .. } => "unsubscribe",
+        ToCore::Saved { .. } => "saved",
+        ToCore::KillOldCode { .. } => "kill_old_code",
     }
 }
 
@@ -36,6 +38,8 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         ToShell::Toolchain { .. } => "toolchain",
         ToShell::Node { state, .. } => match state {
             NodeState::Stopped => "node_stopped",
+            NodeState::Building => "node_building",
+            NodeState::BuildFailed { .. } => "node_build_failed",
             NodeState::Stopping { .. } => "node_stopping",
             NodeState::Booting { .. } => "node_booting",
             NodeState::Up { .. } => "node_up",
@@ -52,6 +56,12 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         },
         ToShell::Diff { .. } => "diff",
         ToShell::Ended { .. } => "ended",
+        ToShell::Build { build, .. } => match build {
+            BuildState::Running => "build_running",
+            BuildState::Ok { .. } => "build_ok",
+            BuildState::Failed { .. } => "build_failed",
+        },
+        ToShell::Reload { .. } => "reload",
         ToShell::Unknown => unreachable!("Unknown is never encoded"),
     }
 }
@@ -123,6 +133,85 @@ fn to_core_examples() -> Vec<ToCore> {
             },
         },
         ToCore::Unsubscribe { sub: 9 },
+        ToCore::Saved {
+            project: "/work/toy_mix".into(),
+            path: COUNTER.into(),
+            version: 12,
+        },
+        ToCore::KillOldCode {
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            module: "ToyMix.Waiter".into(),
+            pids: vec!["<0.230.0>".into()],
+        },
+    ]
+}
+
+const COUNTER: &str = "/work/toy_mix/lib/toy_mix/counter.ex";
+
+fn syntax_error() -> BuildDiagnostic {
+    BuildDiagnostic {
+        file: COUNTER.into(),
+        line: Some(7),
+        column: Some(22),
+        severity: Severity::Error,
+        message: "** (MismatchedDelimiterError) mismatched delimiter found on counter.ex:14:1:"
+            .into(),
+    }
+}
+
+fn build_examples() -> Vec<ToShell> {
+    let saved = || {
+        Some(SavedFile {
+            path: COUNTER.into(),
+            version: 12,
+        })
+    };
+    let build = |build| ToShell::Build {
+        project: "/work/toy_mix".into(),
+        saved: saved(),
+        build,
+    };
+    vec![
+        build(BuildState::Running),
+        build(BuildState::Ok {
+            ms: 342,
+            diagnostics: vec![BuildDiagnostic {
+                file: COUNTER.into(),
+                line: Some(9),
+                column: None,
+                severity: Severity::Warning,
+                message: "variable \"count\" is unused".into(),
+            }],
+        }),
+        build(BuildState::Failed {
+            ms: 298,
+            diagnostics: vec![syntax_error()],
+        }),
+        ToShell::Reload {
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            saved: saved(),
+            ms: 4,
+            modules: vec![
+                ModuleReload::Loaded {
+                    module: "ToyMix.Counter".into(),
+                },
+                ModuleReload::Blocked {
+                    module: "ToyMix.Waiter".into(),
+                    procs: vec![OldCodeProc {
+                        pid: "<0.230.0>".into(),
+                        name: "ToyMix.Waiter".into(),
+                    }],
+                    loaded: true,
+                },
+                ModuleReload::Failed {
+                    module: "toy_rebar3_counter".into(),
+                    reason: "cannot load: not_purged".into(),
+                },
+            ],
+            error: None,
+        },
     ]
 }
 
@@ -376,6 +465,7 @@ fn to_shell_examples() -> Vec<ToShell> {
         },
     ])
     .chain(diagram_examples())
+    .chain(build_examples())
     .collect()
 }
 
@@ -384,6 +474,10 @@ const NODE: &str = "beamarium_toy_mix_k3x9@localhost";
 fn node_states() -> Vec<NodeState> {
     vec![
         NodeState::Stopped,
+        NodeState::Building,
+        NodeState::BuildFailed {
+            diagnostics: vec![syntax_error()],
+        },
         NodeState::Stopping { node: NODE.into() },
         NodeState::Booting {
             node: NODE.into(),

@@ -148,8 +148,23 @@ fn execute(
         }
         return Ok("ok".into());
     }
+    // `replace {"old": "…", "new": "…"}` edits the active file as if typed.
+    if let Some(json) = line.strip_prefix("replace ") {
+        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let (Some(old), Some(new)) = (v["old"].as_str(), v["new"].as_str()) else {
+            return Err("replace wants {\"old\": …, \"new\": …}".into());
+        };
+        let editor = workspace.read(cx).editor.clone();
+        editor.update(cx, |pane, cx| pane.replace(old, new, window, cx))?;
+        return Ok("ok".into());
+    }
     let words: Vec<&str> = line.split_whitespace().collect();
     match words.as_slice() {
+        ["hotload", answer @ ("kill" | "keep")] => {
+            workspace.update(cx, |ws, cx| ws.answer_prompt(*answer == "kill", cx));
+            Ok("ok".into())
+        }
+        ["query", "hotload"] => Ok(hotload_state(workspace.read(cx)).to_string()),
         ["dispatch", name] => {
             let action = cx.build_action(name, None).map_err(|e| e.to_string())?;
             window.dispatch_action(action, cx);
@@ -406,6 +421,27 @@ fn execute(
         ["query", what] => query(what, window, workspace.read(cx), cx),
         _ => Err(format!("unknown command {line:?}")),
     }
+}
+
+fn hotload_state(ws: &Workspace) -> serde_json::Value {
+    let hl = &ws.hotload;
+    let samples = |v: &std::collections::VecDeque<f64>| v.iter().copied().collect::<Vec<_>>();
+    json!({
+        "build": hl.last_build.as_ref().map(|b| b.text()),
+        "toast": hl.toast(std::time::Instant::now()),
+        "last_toast": hl.toast.as_ref().map(|(t, _)| t),
+        "toasts": hl.toasts,
+        "prompt": hl.prompt.as_ref().map(|p| json!({
+            "module": p.module,
+            "node": p.node,
+            "loaded": p.loaded,
+            "pids": p.procs.iter().map(|p| &p.pid).collect::<Vec<_>>(),
+            "text": p.text(),
+        })),
+        "save_to_toast_ms": samples(&hl.perf.save_to_toast_ms),
+        "compile_ms": samples(&hl.perf.compile_ms),
+        "load_ms": samples(&hl.perf.load_ms),
+    })
 }
 
 fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String, String> {

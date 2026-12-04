@@ -5,7 +5,8 @@
 %% file form by form without the preprocessor, so it uses no macros or includes.
 -module(beamarium_agent).
 
--export([info/0, procs/1, proc_detail/2, cluster/1, tree/2, tree_page/3, neighborhood/2]).
+-export([info/0, procs/1, proc_detail/2, cluster/1, tree/2, tree_page/3, neighborhood/2,
+         sync_code/1, kill_old_code/2]).
 
 info() ->
     #{otp_release => list_to_binary(erlang:system_info(otp_release)),
@@ -445,6 +446,95 @@ process_vertex(Pid, Rank, Hidden) ->
 
 undirected(A, B, Kind) when A > B -> undirected(B, A, Kind);
 undirected(A, B, Kind) -> #{from => A, to => B, kind => Kind}.
+
+%% Loads each beam in `Dirs` whose code differs from the loaded module's, and a module that is
+%% in none of the code path's folders, which a code path cache would never find. A module
+%% not loaded yet is left to load on its first call. Returns `{Module, Result}` per beam:
+%% `unchanged`, `loaded`, `{blocked, Procs, Loaded}` when processes still run the old code,
+%% or `{error, Reason}`. Nothing is killed here.
+sync_code(Dirs) ->
+    [sync_beam(File) || Dir <- Dirs,
+                        File <- filelib:wildcard(filename:join(unicode:characters_to_list(Dir), "*.beam"))].
+
+sync_beam(File) ->
+    Module = list_to_atom(filename:basename(File, ".beam")),
+    Result = case erlang:module_loaded(Module) of
+        true -> sync_loaded(Module, File);
+        false ->
+            case code:which(Module) of
+                non_existing -> load(Module, File);
+                _ -> unchanged
+            end
+    end,
+    {atom_text(Module), Result}.
+
+sync_loaded(Module, File) ->
+    case file:read_file(File) of
+        {ok, Beam} ->
+            case {beam_lib:md5(Beam), erlang:get_module_info(Module, md5)} of
+                {{ok, {Module, Md5}}, Md5} -> unchanged;
+                {{ok, {Module, _}}, _} -> load(Module, File, Beam);
+                _ -> {error, <<"the beam file does not hold this module">>}
+            end;
+        {error, Reason} ->
+            {error, iolist_to_binary(io_lib:format("cannot read the beam file: ~p", [Reason]))}
+    end.
+
+load(Module, File) ->
+    case file:read_file(File) of
+        {ok, Beam} -> load(Module, File, Beam);
+        {error, _} -> unchanged
+    end.
+
+%% Old code still in use cannot be dropped without killing its processes, so the new code
+%% waits until the user says so.
+load(Module, File, Beam) ->
+    case code:soft_purge(Module) of
+        false ->
+            {blocked, old_code_procs(Module), false};
+        true ->
+            case code:load_binary(Module, File, Beam) of
+                {module, Module} ->
+                    case old_code_procs(Module) of
+                        [] ->
+                            _ = code:soft_purge(Module),
+                            loaded;
+                        Procs ->
+                            {blocked, Procs, true}
+                    end;
+                {error, Reason} ->
+                    {error, iolist_to_binary(io_lib:format("cannot load: ~p", [Reason]))}
+            end
+    end.
+
+old_code_procs(Module) ->
+    case erlang:check_old_code(Module) of
+        false ->
+            [];
+        true ->
+            Pids = [P || P <- erlang:processes(), erlang:check_process_code(P, Module)],
+            [#{pid => pid_text(P), name => name(P, Info)}
+             || P <- lists:sublist(Pids, 50),
+                Info <- [erlang:process_info(P, [registered_name, initial_call])],
+                Info =/= undefined]
+    end.
+
+%% Kills those of `PidTexts` that still run `Module`'s old code, once they are gone drops the
+%% old code, and returns `ok` or the processes that still hold it.
+kill_old_code(ModuleText, PidTexts) ->
+    Module = binary_to_existing_atom(module_atom(ModuleText), utf8),
+    Pids = [P || T <- PidTexts, P <- [parse_pid(T)], is_pid(P),
+                 erlang:check_process_code(P, Module)],
+    Refs = [erlang:monitor(process, P) || P <- Pids],
+    [exit(P, kill) || P <- Pids],
+    [receive {'DOWN', R, process, _, _} -> ok after 2000 -> ok end || R <- Refs],
+    case code:soft_purge(Module) of
+        true -> ok;
+        false -> {blocked, old_code_procs(Module)}
+    end.
+
+module_atom(<<C, _/binary>> = Text) when C >= $A, C =< $Z -> <<"Elixir.", Text/binary>>;
+module_atom(Text) -> Text.
 
 timed(Fun) ->
     case timer:tc(Fun) of

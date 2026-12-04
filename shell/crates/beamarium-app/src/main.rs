@@ -14,11 +14,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beamarium_app::core_client::{Backoff, CoreClient, CoreCommand, CoreStatus, CoreUpdate};
+use beamarium_app::hotload::{self, HotLoad};
 use beamarium_app::log_milestone;
 use beamarium_app::servers::{Button as ItemButton, ServerHost, Servers};
 use beamarium_app::workspace_lock::{self, Claim};
 use beamarium_lsp::{Binary, Config, Host, LspClient, Published, Status as LspStatus};
-use beamarium_protocol::{Project, ProjectKind, ToShell};
+use beamarium_protocol::{BuildState, Project, ProjectKind, ToCore, ToShell};
 use beamarium_servers::{ServerKind, Settings};
 use editor::EditorPane;
 use editor::watch::Watch;
@@ -111,6 +112,8 @@ pub struct Workspace {
     pub diagrams: Entity<DiagramTabs>,
     /// Watches the workspace folder until the window closes. `None` if watching failed.
     watch: Option<Rc<Watch>>,
+    pub hotload: HotLoad,
+    _saved: gpui::Subscription,
 }
 
 /// The longest quit waits for the language servers to stop.
@@ -239,6 +242,39 @@ impl Workspace {
                 }
                 self.envs.insert(toolchain.project, toolchain.env);
             }
+            CoreUpdate::Runtime(ToShell::Build {
+                project,
+                saved,
+                build,
+            }) => {
+                if let BuildState::Ok { diagnostics, .. } | BuildState::Failed { diagnostics, .. } =
+                    &build
+                {
+                    self.editor.update(cx, |pane, cx| {
+                        pane.build_diagnostics(&project, saved.as_ref(), diagnostics, cx)
+                    });
+                }
+                self.hotload.build(&build);
+                return;
+            }
+            CoreUpdate::Runtime(ToShell::Reload {
+                project,
+                node,
+                ms,
+                modules,
+                error,
+                ..
+            }) => {
+                let now = Instant::now();
+                self.hotload
+                    .reload(project, node, ms, &modules, error.as_deref(), now);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(hotload::TOAST_FOR).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+                return;
+            }
             CoreUpdate::Runtime(
                 msg @ (ToShell::Snapshot { .. } | ToShell::Diff { .. } | ToShell::Ended { .. }),
             ) => {
@@ -330,6 +366,47 @@ impl Workspace {
             .collect()
     }
 
+    /// Saves the active file, the one the editor shows or shows again when a diagram covers it.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hotload.perf.save_pressed = Some(Instant::now());
+        self.editor.update(cx, |pane, cx| pane.save(window, cx))
+    }
+
+    /// Tells the core about a save, so it builds the file's project. A file outside every
+    /// project builds nothing.
+    fn saved(&mut self, saved: &editor::Saved) {
+        let project = self
+            .projects
+            .iter()
+            .flatten()
+            .filter(|p| saved.path.starts_with(&p.path))
+            .max_by_key(|p| p.path.components().count());
+        if let Some(project) = project {
+            let (project, path, version) =
+                (project.path.clone(), saved.path.clone(), saved.version);
+            self.core.request(|_| ToCore::Saved {
+                project,
+                path,
+                version,
+            });
+        }
+    }
+
+    /// Answers the old-code prompt. Only a kill sends anything.
+    pub fn answer_prompt(&mut self, kill: bool, cx: &mut Context<Self>) {
+        if !kill {
+            self.hotload.prompt = None;
+        } else if let Some(prompt) = self.hotload.kill() {
+            self.core.request(|_| ToCore::KillOldCode {
+                project: prompt.project,
+                node: prompt.node,
+                module: prompt.module,
+                pids: prompt.procs.into_iter().map(|p| p.pid).collect(),
+            });
+        }
+        cx.notify();
+    }
+
     /// Rechecks each open buffer whose file changed and walks the folder again.
     fn files_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(paths) = self.watch.as_deref().map(Watch::take) else {
@@ -413,6 +490,29 @@ impl Render for Workspace {
         let prompt = self
             .prompt()
             .map(|(kind, text)| servers_view::prompt_banner(kind, text, cx));
+        let old_code = self
+            .hotload
+            .prompt
+            .as_ref()
+            .map(|p| old_code_banner(p.text(), cx));
+        let toast = self.hotload.toast(Instant::now()).map(|text| {
+            let theme = cx.theme();
+            self.region("toast")
+                .absolute()
+                .bottom_3()
+                .right_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .text_color(theme.popover_foreground)
+                .text_sm()
+                .shadow_md()
+                .child(text.to_string())
+        });
+        let last_build = self.hotload.last_build.as_ref().map(|b| b.text());
         let editor_content = if let Some(kind) = self.log_open {
             let lines = self
                 .client(kind)
@@ -483,8 +583,10 @@ impl Render for Workspace {
             .flex_col()
             .child(self.diagrams.clone())
             .children(prompt)
+            .children(old_code)
             .children(editor_content)
-            .children(pane);
+            .children(pane)
+            .children(toast);
         let runtime = self
             .region("runtime")
             .w(px(300.))
@@ -536,15 +638,14 @@ impl Render for Workspace {
             .text_xs()
             .child(self.status.label())
             .children(restart)
+            .children(last_build.map(|text| self.region("build_status").child(text)))
             .children(server_items);
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .on_action(cx.listener(|ws, _: &Save, window, cx| {
-                ws.editor.update(cx, |pane, cx| pane.save(window, cx))
-            }))
+            .on_action(cx.listener(|ws, _: &Save, window, cx| ws.save(window, cx)))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
@@ -564,6 +665,7 @@ impl Render for Workspace {
                     move |_, _, window, cx| {
                         entity.update(cx, |ws, _| {
                             ws.paints += 1;
+                            ws.hotload.painted(Instant::now());
                             if !ws.first_frame_logged {
                                 ws.first_frame_logged = true;
                                 log_milestone("first_frame");
@@ -710,7 +812,10 @@ fn main() {
                         }
                     });
                     let tree = cx.new(|cx| FileTree::new(folder, open, cx));
-                    let ws = cx.new(|_| Workspace {
+                    let ws = cx.new(|cx| Workspace {
+                        _saved: cx
+                            .subscribe(&editor, |ws: &mut Workspace, _, saved, _| ws.saved(saved)),
+                        hotload: HotLoad::default(),
                         status: CoreStatus::Starting,
                         projects: None,
                         core,
@@ -857,6 +962,18 @@ fn main() {
         })
         .detach();
 
+        // A diagram in the editor's place holds no focus, so Cmd-S reaches no element there.
+        // The window is busy dispatching, so the save waits until the dispatch ends.
+        let ws = workspace.clone();
+        cx.on_action(move |_: &Save, cx| {
+            let ws = ws.clone();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    ws.update(cx, |ws, cx| ws.save(window, cx))
+                });
+            });
+        });
+
         let ws = workspace.clone();
         cx.on_action(move |_: &OpenSettings, cx| {
             ws.update(cx, |ws, cx| {
@@ -874,6 +991,37 @@ fn main() {
             cx.quit();
         }
     });
+}
+
+/// Asks before killing processes that still run old code. Nothing is killed without Kill.
+fn old_code_banner(text: String, cx: &mut Context<Workspace>) -> Div {
+    let theme = cx.theme();
+    let button =
+        |id: &'static str, label: &'static str, kill: bool, cx: &mut Context<Workspace>| {
+            Button::new(id)
+                .label(label)
+                .small()
+                .on_click(cx.listener(move |ws, _, _, cx| ws.answer_prompt(kill, cx)))
+        };
+    div()
+        .m_2()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_1()
+        .border_color(theme.border)
+        .rounded_md()
+        .bg(theme.secondary)
+        .text_sm()
+        .child(text)
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(button("old-code-kill", "Kill and reload", true, cx).danger())
+                .child(button("old-code-keep", "Keep running", false, cx).outline()),
+        )
 }
 
 // gpui-component lists every installed font (about 290 ms on macOS) to check

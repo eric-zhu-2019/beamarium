@@ -66,6 +66,21 @@ pub enum ToCore {
     Unsubscribe {
         sub: u64,
     },
+    /// The shell wrote `path` at buffer `version`. The core builds `project` and reports it
+    /// as `build`, then hot-loads a managed node that is up and reports that as `reload`.
+    Saved {
+        project: PathBuf,
+        path: PathBuf,
+        version: u64,
+    },
+    /// The user confirmed killing `pids`, which still run `module`'s old code on `node`. The
+    /// core kills those of them that still do, then builds and loads again.
+    KillOldCode {
+        project: PathBuf,
+        node: String,
+        module: String,
+        pids: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +146,23 @@ pub enum ToShell {
         sub: u64,
         reason: String,
     },
+    /// A build of `project` started or ended. `saved` is the latest save it covers, so its
+    /// diagnostics describe that version of that file; `None` for a build asked for by Start.
+    Build {
+        project: PathBuf,
+        saved: Option<SavedFile>,
+        build: BuildState,
+    },
+    /// What loading a green build into `node` did. `modules` lists only the modules that
+    /// changed. `ms` is the load's time, from the core asking to the node answering.
+    Reload {
+        project: PathBuf,
+        node: String,
+        saved: Option<SavedFile>,
+        ms: u64,
+        modules: Vec<ModuleReload>,
+        error: Option<String>,
+    },
     /// A message type this shell does not know, from a newer core. The shell skips it.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -158,6 +190,12 @@ pub enum ProjectKind {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum NodeState {
     Stopped,
+    /// Start asked for a build, and the node launches only if it is green.
+    Building,
+    /// Start found the build broken, so no node started. A failed compile deletes beams.
+    BuildFailed {
+        diagnostics: Vec<BuildDiagnostic>,
+    },
     /// A managed node asked to stop, until its OS process is gone.
     Stopping {
         node: String,
@@ -191,6 +229,73 @@ pub enum NodeState {
         node: String,
         reason: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedFile {
+    pub path: PathBuf,
+    pub version: u64,
+}
+
+/// `ms` is the compile subprocess's wall time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BuildState {
+    Running,
+    Ok {
+        ms: u64,
+        diagnostics: Vec<BuildDiagnostic>,
+    },
+    Failed {
+        ms: u64,
+        diagnostics: Vec<BuildDiagnostic>,
+    },
+}
+
+/// One compiler message. `line` and `column` count from 1; `None` when the compiler did not
+/// place it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildDiagnostic {
+    pub file: PathBuf,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub severity: Severity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+/// What loading one changed module did. `Blocked` names the processes that still run its
+/// old code: when `loaded`, the new code is in and they stay on the old until they end;
+/// otherwise older code was still in use and the new code waits. Nothing was killed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum ModuleReload {
+    Loaded {
+        module: String,
+    },
+    Blocked {
+        module: String,
+        procs: Vec<OldCodeProc>,
+        loaded: bool,
+    },
+    Failed {
+        module: String,
+        reason: String,
+    },
+}
+
+/// A process running old code. `name` is its registered name, else its initial call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OldCodeProc {
+    pub pid: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

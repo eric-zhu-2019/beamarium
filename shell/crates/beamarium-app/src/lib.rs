@@ -3,6 +3,7 @@ pub mod core_client;
 pub mod diagnostics;
 #[path = "editor/format.rs"]
 pub mod format;
+pub mod hotload;
 #[path = "editor/outbox.rs"]
 pub mod outbox;
 #[path = "editor/read_only.rs"]

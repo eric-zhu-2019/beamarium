@@ -1,0 +1,483 @@
+defmodule Beamarium.Build do
+  @moduledoc """
+  Compiles one project in a subprocess under the project's own toolchain, and loads what
+  changed into its managed node.
+
+  A save asks for a build. A save during a build marks one more build owed, so a burst of
+  saves costs at most two builds. Each build reports its diagnostics, stamped with the latest
+  save it covers, whether or not a node is up. After a green build, the modules that changed
+  load into the project's node when it is a managed node that is up.
+
+  `Beamarium.ProjectNode` asks for a build before it starts a node, and starts the node only
+  from a green one, because a failed compile deletes beams on disk.
+
+  The compile and the load run in a linked job. This process keeps only the reference of the
+  job it waits for, so it never waits on a subprocess or the network itself.
+
+  Events go to `notify` as `{:build, message}`, where `message` is a `Beamarium.Protocol.Build`
+  or `Beamarium.Protocol.Reload`.
+  """
+  use GenServer
+
+  require Logger
+
+  alias Beamarium.{Agent, ProjectNode, Toolchain}
+  alias Beamarium.Protocol.{Build, Reload}
+
+  @tail_bytes 4_096
+  @message_chars 300
+
+  defstruct [:project, :kind, :notify, :env, :job, :owed, waiting: [], stamps: %{}]
+
+  ## API
+
+  def child_spec(opts) do
+    %{id: {__MODULE__, opts[:project]}, start: {__MODULE__, :start_link, [opts]}}
+  end
+
+  @doc "Options as for `Beamarium.ProjectNode`: `:project`, `:kind`, and `:notify`."
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: via(opts[:project]))
+
+  def via(project), do: {:via, Registry, {Beamarium.ProjectNodes, {:build, project}}}
+
+  @doc "The shell saved `path` at `version`."
+  def saved(project, path, version), do: GenServer.cast(via(project), {:saved, path, version})
+
+  @doc """
+  Asks for a fresh build of `project`. The answer arrives as `{:build, ref, :ok}` or
+  `{:build, ref, {:failed, diagnostics}}`, or as `{:DOWN, ref, ...}` if the build process
+  ends first.
+  """
+  @spec green(Path.t()) :: {:ok, reference()} | :error
+  def green(project) do
+    case GenServer.whereis(via(project)) do
+      nil ->
+        :error
+
+      pid ->
+        ref = Process.monitor(pid)
+        GenServer.cast(pid, {:green, self(), ref})
+        {:ok, ref}
+    end
+  end
+
+  @doc """
+  Kills those of `pids` that still run `module`'s old code on `node`, then builds and loads
+  again. The user asked for it; nothing else ever kills a process for a reload.
+  """
+  def kill_old_code(project, node, module, pids),
+    do: GenServer.cast(via(project), {:kill, node, module, pids})
+
+  @doc "Sends later events to `notify`."
+  def announce(project, notify), do: GenServer.cast(via(project), {:announce, notify})
+
+  ## GenServer
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    project = Keyword.fetch!(opts, :project)
+    parent = self()
+    spawn(fn -> send(parent, {:toolchain, Toolchain.resolve(project).env}) end)
+
+    {:ok,
+     %__MODULE__{
+       project: project,
+       kind: Keyword.fetch!(opts, :kind),
+       notify: Keyword.fetch!(opts, :notify)
+     }}
+  end
+
+  @impl true
+  def handle_cast({:saved, path, version}, data),
+    do: {:noreply, owe(data, saved: %{path: path, version: version})}
+
+  def handle_cast({:green, pid, ref}, data), do: {:noreply, owe(data, waiter: {pid, ref})}
+
+  def handle_cast({:kill, node, module, pids}, data),
+    do: {:noreply, owe(data, kill: {node, module, pids})}
+
+  def handle_cast({:announce, notify}, data), do: {:noreply, %{data | notify: notify}}
+
+  @impl true
+  def handle_info({:toolchain, env}, data), do: {:noreply, run_owed(%{data | env: env})}
+
+  def handle_info({:compiled, ref, result, stamps}, %{job: %{ref: ref} = job} = data) do
+    data = %{data | stamps: Map.merge(data.stamps, stamps)}
+
+    {state, diagnostics} =
+      case result do
+        {:ok, ms, diagnostics, _ebins} -> {%{state: :ok, ms: ms}, diagnostics}
+        {:failed, ms, diagnostics} -> {%{state: :failed, ms: ms}, diagnostics}
+      end
+
+    event(data, %Build{
+      project: data.project,
+      saved: job.saved,
+      build: Map.put(state, :diagnostics, diagnostics)
+    })
+
+    answer = if state.state == :ok, do: :ok, else: {:failed, diagnostics}
+    for {pid, ref} <- job.waiters, do: send(pid, {:build, ref, answer})
+    {:noreply, data}
+  end
+
+  def handle_info({:loaded, ref, reload}, %{job: %{ref: ref} = job} = data) do
+    case reload do
+      nil -> :ok
+      {node, ms, result} -> event(data, reload_event(data.project, node, job.saved, ms, result))
+    end
+
+    {:noreply, run_owed(%{data | job: nil})}
+  end
+
+  # A job that ended without reporting, for example on a crash, still lets the next build run
+  # and answers whoever waited for it.
+  def handle_info({:EXIT, pid, reason}, %{job: %{pid: pid} = job} = data)
+      when reason != :normal do
+    Logger.error("build of #{data.project} crashed: #{inspect(reason)}")
+    failed = [problem(data.project, "The build crashed: #{inspect(reason, limit: 5)}")]
+    for {pid, ref} <- job.waiters, do: send(pid, {:build, ref, {:failed, failed}})
+    {:noreply, run_owed(%{data | job: nil})}
+  end
+
+  def handle_info(_stale, data), do: {:noreply, data}
+
+  ## Owed builds
+
+  # What the next build covers: the latest save, who waits for a green build, and which old
+  # code to kill first. Saves that arrive during a build all land here, so they cost one
+  # more build together.
+  defp owe(data, [{key, value}]) do
+    owed = data.owed || %{saved: nil, paths: MapSet.new(), waiters: [], kills: []}
+
+    owed =
+      case key do
+        :saved -> %{owed | saved: value, paths: MapSet.put(owed.paths, value.path)}
+        :waiter -> %{owed | waiters: [value | owed.waiters]}
+        :kill -> %{owed | kills: owed.kills ++ [value]}
+      end
+
+    run_owed(%{data | owed: owed})
+  end
+
+  defp run_owed(%{job: nil, env: env, owed: owed} = data) when is_map(env) and is_map(owed) do
+    ref = make_ref()
+    owner = self()
+    job = Map.merge(owed, %{ref: ref, waiters: Enum.reverse(owed.waiters)})
+    stamps = Map.take(data.stamps, MapSet.to_list(owed.paths))
+
+    plan = %{
+      project: data.project,
+      kind: data.kind,
+      env: env,
+      kills: owed.kills,
+      paths: owed.paths,
+      stamps: stamps
+    }
+
+    event(data, %Build{project: data.project, saved: owed.saved, build: %{state: :running}})
+    Logger.info("build of #{data.project} started#{for_save(owed.saved)}")
+    pid = spawn_link(fn -> run(plan, ref, owner) end)
+    %{data | job: Map.put(job, :pid, pid), owed: nil}
+  end
+
+  defp run_owed(data), do: data
+
+  defp for_save(nil), do: ""
+  defp for_save(%{path: path, version: version}), do: " for #{Path.basename(path)} at #{version}"
+
+  defp event(data, message), do: send(data.notify, {:build, message})
+
+  ## The job
+
+  defp run(plan, ref, owner) do
+    Enum.each(plan.kills, &kill(plan.project, &1))
+    stamps = Map.new(plan.paths, &{&1, restamp(&1, plan.stamps[&1])})
+    result = compile(plan)
+    send(owner, {:compiled, ref, result, stamps})
+
+    reload =
+      with {:ok, _, _, ebins} <- result,
+           {:ok, node, ms, synced} <- ProjectNode.sync_code(plan.project, ebins) do
+        {node, ms, synced}
+      else
+        {:skipped, :attached, node} ->
+          {node, 0, {:error, "The node is attached, so Beamarium does not hot-load it."}}
+
+        _ ->
+          nil
+      end
+
+    send(owner, {:loaded, ref, reload})
+  end
+
+  # Mix and rebar3 take a source whose size and mtime, in whole seconds, match the last
+  # compile's as unchanged. A same-size save within the second of the last compiled one would
+  # be lost, so its file gets a later mtime, once that second has passed. Returns the mtime
+  # this compile sees.
+  defp restamp(path, last) do
+    case File.stat(path, time: :posix) do
+      {:ok, %{mtime: ^last}} ->
+        wait = (last + 1) * 1000 - System.os_time(:millisecond)
+        if wait > 0, do: Process.sleep(wait)
+        now = System.os_time(:second)
+        File.touch(path, now)
+        now
+
+      {:ok, %{mtime: mtime}} ->
+        mtime
+
+      _ ->
+        nil
+    end
+  end
+
+  # Kills only on the node the user saw the prompt for, and only while it is still the
+  # project's node.
+  defp kill(project, {node, module, pids}) do
+    with {:ok, target} <- ProjectNode.target(project),
+         true <- Atom.to_string(target) == node do
+      case Agent.kill_old_code(target, module, pids) do
+        :ok -> :ok
+        other -> Logger.warning("killing old code of #{module} on #{node}: #{inspect(other)}")
+      end
+    end
+  end
+
+  defp reload_event(project, node, saved, ms, result) do
+    {modules, error} =
+      case result do
+        {:ok, changed} -> {Enum.map(changed, &module_reload/1), nil}
+        {:error, message} when is_binary(message) -> {[], message}
+        {:error, reason} -> {[], "The node did not load the code: #{inspect(reason, limit: 5)}"}
+      end
+
+    %Reload{project: project, node: node, saved: saved, ms: ms, modules: modules, error: error}
+  end
+
+  defp module_reload({module, :loaded}), do: %{result: :loaded, module: module}
+  defp module_reload({module, %{} = result}), do: Map.put(result, :module, module)
+
+  ## Compiling
+
+  @script "priv/build/beamarium_build.exs"
+
+  defp compile(%{project: project, kind: kind, env: env}) do
+    out = Path.join(System.tmp_dir!(), "beamarium-build-#{System.unique_integer([:positive])}")
+    started = System.monotonic_time(:millisecond)
+    {output, status} = shell(command(kind, out), project, env)
+    ms = System.monotonic_time(:millisecond) - started
+
+    try do
+      parse(kind, project, out, output, status, ms)
+    after
+      File.rm(out)
+    end
+  end
+
+  defp command(kind, out) when kind in [:mix, :umbrella],
+    do: ["elixir", Application.app_dir(:beamarium_core, @script), out]
+
+  defp command(:rebar3, _out), do: ["rebar3", "compile"]
+
+  # Under `sh`, so the toolchain's PATH finds the tool. Stdin is closed, so a tool that asks a
+  # question, such as Mix offering to install Hex, gets no answer instead of waiting forever.
+  defp shell(argv, project, env) do
+    env =
+      Enum.to_list(Map.put(env, "MIX_ENV", "dev")) ++
+        [{"BEAMARIUM_SOCKET", nil}, {"ERL_CRASH_DUMP_SECONDS", nil}]
+
+    System.cmd("/bin/sh", ["-c", ~S(exec "$@" </dev/null), "sh" | argv],
+      cd: project,
+      env: env,
+      stderr_to_stdout: true
+    )
+  rescue
+    e -> {Exception.message(e), 127}
+  end
+
+  defp parse(kind, project, out, output, status, ms) when kind in [:mix, :umbrella] do
+    with {:ok, bytes} <- File.read(out),
+         %{status: status, diagnostics: diagnostics, ebins: ebins} when is_list(ebins) <-
+           safe_term(bytes),
+         {:ok, diagnostics} <- mix_diagnostics(diagnostics, project) do
+      if status == :ok,
+        do: {:ok, ms, diagnostics, ebins},
+        else: {:failed, ms, ensure_error(diagnostics, project, output)}
+    else
+      _ -> {:failed, ms, [problem(project, tail(output, status))]}
+    end
+  end
+
+  defp parse(:rebar3, project, _out, output, status, ms) do
+    diagnostics = rebar3_diagnostics(output, project)
+
+    if status == 0 do
+      {:ok, ms, diagnostics, rebar3_ebins(project)}
+    else
+      {:failed, ms, ensure_error(diagnostics, project, output)}
+    end
+  end
+
+  @doc false
+  # The ebin of each app the project's own sources define, top level or under apps/. A
+  # wildcard's alternatives cannot hold a `/`, so each layout is its own pattern.
+  def rebar3_ebins(project) do
+    for pattern <- ["src/*.app.src", "apps/*/src/*.app.src"],
+        app <- Path.wildcard(Path.join(project, pattern)),
+        do: Path.join([project, "_build/default/lib", Path.basename(app, ".app.src"), "ebin"])
+  end
+
+  defp safe_term(bytes) do
+    :erlang.binary_to_term(bytes, [:safe])
+  rescue
+    ArgumentError -> nil
+  end
+
+  @severities %{error: :error, warning: :warning, information: :info, hint: :info}
+
+  defp mix_diagnostics(list, project) when is_list(list) do
+    parsed =
+      for %{file: file, line: line, column: column, severity: severity, message: message} <- list,
+          is_binary(file) and is_binary(message) and is_map_key(@severities, severity) do
+        %{
+          file: Path.expand(file, project),
+          line: positive(line),
+          column: positive(column),
+          severity: @severities[severity],
+          message: first_line(message)
+        }
+      end
+
+    {:ok, parsed}
+  end
+
+  defp mix_diagnostics(_, _), do: :error
+
+  defp positive(n) when is_integer(n) and n > 0, do: n
+  defp positive(_), do: nil
+
+  # A failed build always shows why, even when the tool printed nothing it could place.
+  defp ensure_error(diagnostics, project, output) do
+    if Enum.any?(diagnostics, &(&1.severity == :error)),
+      do: diagnostics,
+      else: diagnostics ++ [problem(project, tail(output, 1))]
+  end
+
+  defp problem(project, message) do
+    file =
+      Enum.find(["mix.exs", "rebar.config"], "mix.exs", &File.exists?(Path.join(project, &1)))
+
+    %{
+      file: Path.join(project, file),
+      line: nil,
+      column: nil,
+      severity: :error,
+      message: message
+    }
+  end
+
+  defp tail(output, status) do
+    lines =
+      output
+      |> binary_slice(-min(byte_size(output), @tail_bytes), @tail_bytes)
+      |> String.replace_invalid()
+      |> String.split("\n", trim: true)
+      |> Enum.take(-3)
+
+    case lines do
+      [] -> "The build exited with status #{status} and printed nothing."
+      lines -> String.slice(Enum.join(lines, " "), 0, @message_chars)
+    end
+  end
+
+  # rebar3 prints each problem as a block: the file after `┌─`, the line number before `│`,
+  # and the message after `╰──`, under the column it points at. On an output that is not
+  # set up for Unicode, Erlang writes those characters as `\\x{250C}` escapes. Older releases, or a project
+  # set to the minimal format, print `file:line:column: message` instead.
+  @ansi ~r/\e\[[0-9;]*m/
+  @escaped ~r/\\x\{([0-9A-Fa-f]{2,6})\}/
+  @minimal ~r/^(\S+\.[eh]rl):(\d+):(?:(\d+):)?\s*(.+)$/u
+  @source_line ~r/^\s*(\d+)\s*│/u
+
+  @doc false
+  def rebar3_diagnostics(output, project) do
+    output
+    |> String.replace_invalid()
+    |> String.replace(@ansi, "")
+    |> String.replace(@escaped, fn escaped ->
+      [_, hex] = Regex.run(@escaped, escaped)
+      <<String.to_integer(hex, 16)::utf8>>
+    end)
+    |> String.split("\n")
+    |> Enum.reduce({[], nil}, &rebar3_line(&1, &2, project))
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  defp rebar3_line(line, {found, block}, project) do
+    minimal = Regex.run(@minimal, String.trim(line))
+    source = block && Regex.run(@source_line, line, return: :index)
+
+    cond do
+      minimal ->
+        [_, file, row, column, message] = minimal
+        {[rebar3_problem(project, file, row, column, message) | found], nil}
+
+      String.contains?(line, "┌─") ->
+        file = line |> String.split("┌─", parts: 2) |> List.last() |> String.trim()
+        {found, %{file: String.trim_trailing(file, ":"), row: nil, code_at: nil}}
+
+      source ->
+        [{start, length}, {row_at, row_length}] = source
+        row = binary_part(line, row_at, row_length)
+        {found, %{block | row: row, code_at: chars(line, start + length) + 2}}
+
+      block && block.row && String.contains?(line, "╰──") ->
+        [before, message] = String.split(line, "╰──", parts: 2)
+        column = Integer.to_string(String.length(before) - block.code_at + 1)
+        {[rebar3_problem(project, block.file, block.row, column, message) | found], nil}
+
+      true ->
+        {found, block}
+    end
+  end
+
+  defp chars(line, byte_offset), do: String.length(binary_part(line, 0, byte_offset))
+
+  defp rebar3_problem(project, file, row, column, message) do
+    message = String.trim(message)
+
+    {severity, message} =
+      case message do
+        "Warning: " <> rest -> {:warning, rest}
+        rest -> {:error, rest}
+      end
+
+    %{
+      file: Path.expand(file, project),
+      line: positive(parse_int(row)),
+      column: positive(parse_int(column)),
+      severity: severity,
+      message: String.slice(message, 0, @message_chars)
+    }
+  end
+
+  defp parse_int(text) do
+    case Integer.parse(text || "") do
+      {n, ""} -> n
+      _ -> nil
+    end
+  end
+
+  @doc false
+  def first_line(message) do
+    message
+    |> String.replace_invalid()
+    |> String.split("\n", trim: true)
+    |> Enum.find("", &(String.trim(&1) != ""))
+    |> String.trim()
+    |> String.slice(0, @message_chars)
+  end
+end

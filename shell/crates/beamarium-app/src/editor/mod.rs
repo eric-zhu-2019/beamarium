@@ -188,6 +188,14 @@ impl Perf {
     }
 }
 
+/// A file the pane wrote, at the buffer version it wrote.
+pub struct Saved {
+    pub path: PathBuf,
+    pub version: Version,
+}
+
+impl gpui::EventEmitter<Saved> for EditorPane {}
+
 pub struct EditorPane {
     pub store: BufferStore,
     tabs: Vec<Tab>,
@@ -201,6 +209,8 @@ pub struct EditorPane {
     /// Edits the editor reported that the file's server has yet to get.
     outbox: Outbox,
     pub diagnostics: DiagnosticStore,
+    /// Files each project's last build reported problems in, so its next build clears them.
+    build_files: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// Where to put the cursor once a file being opened for a definition shows.
     reveal: Option<(PathBuf, lsp_types::Position)>,
     /// Why the last open failed. It has no buffer to belong to, so it shows until the next
@@ -233,6 +243,7 @@ impl EditorPane {
             routes: Vec::new(),
             outbox: Outbox::default(),
             diagnostics: DiagnosticStore::default(),
+            build_files: BTreeMap::new(),
             reveal: None,
             open_error: None,
             watch: None,
@@ -466,6 +477,82 @@ impl EditorPane {
     }
 
     /// Every diagnostic, by file and line.
+    /// Replaces `project`'s build diagnostics with `found`. A file's set is exact when its
+    /// buffer still holds the version `saved` names, and read against the current text
+    /// otherwise.
+    pub fn build_diagnostics(
+        &mut self,
+        project: &Path,
+        saved: Option<&beamarium_protocol::SavedFile>,
+        found: &[beamarium_protocol::BuildDiagnostic],
+        cx: &mut Context<Self>,
+    ) {
+        let mut files: BTreeMap<PathBuf, Vec<lsp_types::Diagnostic>> = BTreeMap::new();
+        for d in found {
+            files
+                .entry(d.file.clone())
+                .or_default()
+                .push(build_diagnostic(d));
+        }
+        let before = self.build_files.remove(project).unwrap_or_default();
+        for gone in before {
+            if !files.contains_key(&gone) {
+                self.diagnostics.publish(&gone, "build", None, vec![]);
+                self.show_diagnostics(&gone, cx);
+            }
+        }
+        for (path, diagnostics) in files {
+            let exact = self
+                .store
+                .get(&path)
+                .filter(|b| saved.is_some_and(|s| s.path == path && s.version == b.version()));
+            let version = exact.map(|b| b.version());
+            let items = diagnostics
+                .into_iter()
+                .map(|diagnostic| Item {
+                    range: exact.map(|b| {
+                        position::from_lsp(b.text(), diagnostic.range.start)
+                            ..position::from_lsp(b.text(), diagnostic.range.end)
+                    }),
+                    diagnostic,
+                })
+                .collect();
+            self.diagnostics.publish(&path, "build", version, items);
+            self.show_diagnostics(&path, cx);
+            self.build_files
+                .entry(project.to_path_buf())
+                .or_default()
+                .insert(path);
+        }
+        cx.notify();
+    }
+
+    /// Replaces the first `old` in the active file with `new`, as if typed. For automation.
+    pub fn replace(
+        &mut self,
+        old: &str,
+        new: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let path = self.active_path().ok_or("no file is open")?.to_path_buf();
+        let buffer = self.store.get(&path).ok_or("no buffer")?;
+        let text = buffer.text().to_string();
+        let at = text
+            .find(old)
+            .ok_or_else(|| format!("{old:?} is not in the file"))?;
+        let edit = Edit {
+            range: at..at + old.len(),
+            text: new.to_string(),
+        };
+        let applied = self
+            .store
+            .edit(&path, buffer.version(), vec![edit], Origin::Agent)
+            .map_err(|e| format!("{e:?}"))?;
+        self.apply(&path, &applied, window, cx);
+        Ok(())
+    }
+
     pub fn problems(&mut self) -> Vec<Problem> {
         self.diagnostics.problems(&self.store).to_vec()
     }
@@ -795,6 +882,7 @@ impl EditorPane {
         let Some(job) = self.store.begin_save(&path) else {
             return;
         };
+        let version = job.version;
         let write = cx
             .background_executor()
             .spawn(async move { job.write().map_err(|e| e.to_string()) });
@@ -805,8 +893,14 @@ impl EditorPane {
             });
             let saved = result.is_ok();
             let _ = this.update_in(cx, |pane, window, cx| {
-                if saved && let Some(route) = pane.route(&path) {
-                    route.handle.saved(file_uri(&path));
+                if saved {
+                    if let Some(route) = pane.route(&path) {
+                        route.handle.saved(file_uri(&path));
+                    }
+                    cx.emit(Saved {
+                        path: path.clone(),
+                        version,
+                    });
                 }
                 if pane.store.finish_save(&path, result) {
                     pane.save_path(path.clone(), window, cx);
@@ -1103,6 +1197,31 @@ fn go_to_definition_on_first_click(
                 window.dispatch_action(Box::new(GoToDefinition), cx);
             }
         });
+    }
+}
+
+/// A compiler message as the editor and the Problems tab take it: from line and column 1 to
+/// the server's 0, one character wide, or the start of the line when it has no column.
+fn build_diagnostic(d: &beamarium_protocol::BuildDiagnostic) -> lsp_types::Diagnostic {
+    use beamarium_protocol::Severity;
+    let line = d.line.unwrap_or(1).saturating_sub(1);
+    let character = d.column.unwrap_or(1).saturating_sub(1);
+    lsp_types::Diagnostic {
+        range: lsp_types::Range {
+            start: lsp_types::Position { line, character },
+            end: lsp_types::Position {
+                line,
+                character: character + 1,
+            },
+        },
+        severity: Some(match d.severity {
+            Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
+            Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
+            Severity::Info => lsp_types::DiagnosticSeverity::INFORMATION,
+        }),
+        source: Some("build".into()),
+        message: d.message.clone(),
+        ..Default::default()
     }
 }
 

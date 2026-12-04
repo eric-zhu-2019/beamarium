@@ -5,16 +5,18 @@ defmodule Beamarium.ProtocolServer do
   use GenServer
   require Logger
 
-  alias Beamarium.{Agent, ProjectNode, Projects, Protocol, Toolchain, Topology, Workspace}
+  alias Beamarium.{Agent, Build, ProjectNode, Projects, Protocol, Toolchain, Topology, Workspace}
 
   alias Beamarium.Protocol.{
     Hello,
+    KillOldCode,
     NodeAttach,
     NodeStart,
     NodeStop,
     OpenWorkspace,
     ProcDetail,
     Procs,
+    Saved,
     Subscribe,
     ToolchainEnv,
     Unsubscribe
@@ -46,6 +48,12 @@ defmodule Beamarium.ProtocolServer do
       {:ok, %NodeStop{project: project}} ->
         ProjectNode.stop(project)
 
+      {:ok, %Saved{project: project, path: path, version: version}} ->
+        Build.saved(project, path, version)
+
+      {:ok, %KillOldCode{project: project, node: node, module: module, pids: pids}} ->
+        Build.kill_old_code(project, node, module, pids)
+
       {:ok, %Subscribe{} = request} ->
         Topology.subscribe(request, self())
 
@@ -74,6 +82,11 @@ defmodule Beamarium.ProtocolServer do
 
   def handle_info({:node_state, project, state}, socket) do
     send_checked(socket, %Protocol.Node{project: project, state: state})
+    {:noreply, socket}
+  end
+
+  def handle_info({:build, message}, socket) do
+    send_checked(socket, message)
     {:noreply, socket}
   end
 

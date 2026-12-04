@@ -6,6 +6,7 @@ mod perf_diagnostics;
 mod perf_diagrams;
 mod perf_lsp;
 mod perf_runtime;
+mod perf_save_reload;
 mod perf_servers;
 mod perf_typing;
 mod servers;
@@ -69,6 +70,14 @@ commands:
   run perf-diagrams               the E6 perf probe, on a shell showing fixtures/many_procs:
                                   20 tree refreshes, 10 opens of a 500-vertex tree, and a
                                   5 s pan, checked against budgets
+  run perf-save-reload <path> <a> <b> <budget-ms>
+                                  the E7 perf probe: open <path>, then 20 times swap <a> and
+                                  <b>, press Cmd-S, and time it to the painted reload toast
+  replace {\"old\":\"<a>\",\"new\":\"<b>\"}
+                                  replace the first match in the active file, as if typed
+  hotload kill|keep               answer the prompt about processes on old code
+  wait-hotload <what> [secs]      wait until `toast=<prefix>`, `prompt`, `build=<prefix>`,
+                                  or `toasts>=N`
   diagram open cluster|tree [<app>|- [page size]]|neighborhood <name|pid>
                                   open a diagram tab, or show the open one of that kind
   diagram show editor|<index>     show the editor or a diagram tab; also close <index>
@@ -162,6 +171,14 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
         ["run", "perf-diagnostics", file] => perf_diagnostics::main(socket, file),
         ["run", "perf-runtime", what] => perf_runtime::main(socket, what),
         ["run", "perf-diagrams"] => perf_diagrams::main(socket),
+        ["run", "perf-save-reload", path, a, b, budget] => {
+            perf_save_reload::main(socket, path, a, b, budget)
+        }
+        ["wait-hotload", what] => wait_hotload(socket, what, Duration::from_secs(120)),
+        ["wait-hotload", what, secs] => {
+            let secs = secs.parse().map_err(|_| format!("bad timeout {secs:?}"))?;
+            wait_hotload(socket, what, Duration::from_secs(secs))
+        }
         ["wait-diagram", what] => wait_diagram(socket, what, Duration::from_secs(60)),
         ["wait-diagram", what, secs] => {
             let secs = secs.parse().map_err(|_| format!("bad timeout {secs:?}"))?;
@@ -188,7 +205,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
             "dispatch" | "key" | "post-key" | "click" | "resize" | "query" | "window-id" | "press"
             | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate"
             | "click-tree" | "open" | "type" | "goto" | "keylat" | "move" | "point" | "lang"
-            | "runtime" | "diagram" | "wheel" | "drag",
+            | "runtime" | "diagram" | "wheel" | "drag" | "replace" | "hotload",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),
@@ -232,6 +249,40 @@ fn wait_runtime(socket: &Path, what: &str, timeout: Duration) -> Result<(), Stri
         state => s["state"]["state"] == state,
     })?;
     print(format!("runtime {what}: {}", state["status"]))
+}
+
+fn wait_hotload(socket: &Path, what: &str, timeout: Duration) -> Result<(), String> {
+    let starts = |key: &'static str, prefix: &str| {
+        let prefix = prefix.to_string();
+        Box::new(move |s: &serde_json::Value| {
+            s[key].as_str().is_some_and(|t| t.starts_with(&prefix))
+        }) as Box<dyn Fn(&serde_json::Value) -> bool>
+    };
+    let done = match what.split_once('=') {
+        Some(("toast", prefix)) => starts("last_toast", prefix),
+        Some(("build", prefix)) => starts("build", prefix),
+        _ if what == "prompt" => Box::new(|s: &serde_json::Value| s["prompt"].is_object()),
+        _ => match what.split_once(">=") {
+            Some(("toasts", n)) => {
+                let n: u64 = n.parse().map_err(|_| format!("bad count {n:?}"))?;
+                Box::new(move |s: &serde_json::Value| s["toasts"].as_u64() >= Some(n))
+            }
+            _ => return Err(format!("wait-hotload cannot wait for {what:?}")),
+        },
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        let state: serde_json::Value =
+            serde_json::from_str(&request(socket, "query hotload", REPLY_TIMEOUT)?)
+                .map_err(|e| e.to_string())?;
+        if done(&state) {
+            return print(format!("hotload {what}: {state}"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("no {what} within {timeout:?}; last: {state}"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A test on the shown diagram tab.

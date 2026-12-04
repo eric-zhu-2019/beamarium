@@ -46,8 +46,20 @@ defmodule Beamarium.Protocol do
 
   # The node messages, as a table: each type's struct and its fields' wire types. A node
   # state is a map with an atom `:state` and that state's fields.
+  @severities %{"error" => :error, "warning" => :warning, "info" => :info}
+
+  @diagnostic [
+    file: :string,
+    line: {:nullable, :int},
+    column: {:nullable, :int},
+    severity: {:enum, @severities},
+    message: :string
+  ]
+
   @node_states %{
     "stopped" => [],
+    "building" => [],
+    "build_failed" => [diagnostics: {:list, {:map, @diagnostic}}],
     "stopping" => [node: :string],
     "booting" => [node: :string, managed: :bool],
     "up" => [node: :string, managed: :bool, otp_release: :string, boot_ms: {:nullable, :int}],
@@ -128,7 +140,45 @@ defmodule Beamarium.Protocol do
     edges_removed: {:list, {:map, @edge}}
   ]
 
+  @saved [path: :string, version: :int]
+
+  @build_states %{
+    "running" => [],
+    "ok" => [ms: :int, diagnostics: {:list, {:map, @diagnostic}}],
+    "failed" => [ms: :int, diagnostics: {:list, {:map, @diagnostic}}]
+  }
+
+  @module_reloads %{
+    "loaded" => [module: :string],
+    "blocked" => [
+      module: :string,
+      procs: {:list, {:map, [pid: :string, name: :string]}},
+      loaded: :bool
+    ],
+    "failed" => [module: :string, reason: :string]
+  }
+
   @messages %{
+    "saved" => {Saved, [project: :string, path: :string, version: :int]},
+    "kill_old_code" =>
+      {KillOldCode, [project: :string, node: :string, module: :string, pids: {:list, :string}]},
+    "build" =>
+      {Build,
+       [
+         project: :string,
+         saved: {:nullable, {:map, @saved}},
+         build: {:tagged, :state, @build_states}
+       ]},
+    "reload" =>
+      {Reload,
+       [
+         project: :string,
+         node: :string,
+         saved: {:nullable, {:map, @saved}},
+         ms: :int,
+         modules: {:list, {:tagged, :result, @module_reloads}},
+         error: {:nullable, :string}
+       ]},
     "node_start" => {NodeStart, [id: :int, project: :string, flags: {:list, :string}]},
     "node_attach" => {NodeAttach, [id: :int, project: :string, name: :string, cookie: :string]},
     "node_stop" => {NodeStop, [id: :int, project: :string]},

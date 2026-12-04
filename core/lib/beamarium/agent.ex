@@ -84,6 +84,60 @@ defmodule Beamarium.Agent do
 
   def state_limit, do: @state_limit
 
+  @sync_timeout 30_000
+
+  @typedoc "What loading one changed module did."
+  @type reload ::
+          :loaded
+          | %{result: :blocked, procs: [%{pid: String.t(), name: String.t()}], loaded: boolean()}
+          | %{result: :failed, reason: String.t()}
+
+  @doc """
+  Loads every beam in `ebins` whose code differs from what `node` runs, and returns what
+  happened to each module that changed. Processes that still run old code are named, never
+  killed.
+  """
+  @spec sync_code(node(), [String.t()]) :: {:ok, [{String.t(), reload()}]} | {:error, term()}
+  def sync_code(node, ebins) do
+    case call(node, :sync_code, [ebins], @sync_timeout) do
+      {:ok, results} when is_list(results) ->
+        with {:ok, changed} <- all(results, &synced/1), do: {:ok, Enum.reject(changed, &is_nil/1)}
+
+      {:ok, other} ->
+        {:error, {:bad_reply, other}}
+
+      error ->
+        error
+    end
+  end
+
+  @doc "Kills those of `pids` that still run `module`'s old code, then drops that code."
+  @spec kill_old_code(node(), String.t(), [String.t()]) ::
+          :ok | {:blocked, [map()]} | {:error, term()}
+  def kill_old_code(node, module, pids) do
+    case call(node, :kill_old_code, [module, pids], @sync_timeout) do
+      {:ok, :ok} -> :ok
+      {:ok, {:blocked, procs}} when is_list(procs) -> {:blocked, procs}
+      {:ok, other} -> {:error, {:bad_reply, other}}
+      error -> error
+    end
+  end
+
+  defp synced({module, :unchanged}) when is_binary(module), do: {:ok, nil}
+  defp synced({module, :loaded}) when is_binary(module), do: {:ok, {module, :loaded}}
+
+  defp synced({module, {:blocked, procs, loaded}})
+       when is_binary(module) and is_list(procs) and is_boolean(loaded) do
+    if Enum.all?(procs, &match?(%{pid: p, name: n} when is_binary(p) and is_binary(n), &1)),
+      do: {:ok, {module, %{result: :blocked, procs: procs, loaded: loaded}}},
+      else: :error
+  end
+
+  defp synced({module, {:error, reason}}) when is_binary(module) and is_binary(reason),
+    do: {:ok, {module, %{result: :failed, reason: reason}}}
+
+  defp synced(_), do: :error
+
   @typedoc "A diagram graph in the protocol's shape, and the agent's time on the node."
   @type polled :: %{graph: %{vertices: [map()], edges: [map()]}, cost_us: non_neg_integer()}
 
@@ -120,8 +174,8 @@ defmodule Beamarium.Agent do
   defp graph({:ok, other}), do: {:error, {:bad_reply, other}}
   defp graph(error), do: error
 
-  defp call(node, function, args) do
-    {:ok, :erpc.call(node, :beamarium_agent, function, args, @timeout)}
+  defp call(node, function, args, timeout \\ @timeout) do
+    {:ok, :erpc.call(node, :beamarium_agent, function, args, timeout)}
   catch
     :error, {:erpc, reason} -> {:error, reason}
     :error, {:exception, reason, _stack} -> {:error, {:agent_crashed, reason}}

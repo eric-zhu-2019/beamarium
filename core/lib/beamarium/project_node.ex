@@ -3,10 +3,14 @@ defmodule Beamarium.ProjectNode do
   Owns one project's node: a managed node this core starts under the project's toolchain, or
   an external node attached by name and cookie.
 
-      :stopped → :booting → :up → :lost → :up
-                         ↘ :exited    ↘ :exited
+      :stopped → :building → :booting → :up → :lost → :up
+                     ↘ :build_failed       ↘ :exited    ↘ :exited
       :booting | :up | :lost → (stop) → :stopping → :stopped
+      :building → (stop) → :stopped
       :stopped → (attach) → :booting → :up | :refused
+
+  Start first asks `Beamarium.Build` for a fresh build and launches the node only from a green
+  one, because a failed compile deletes beams on disk and the node would boot without them.
 
   A managed node runs detached from the core under a small `sh` wrapper that writes the
   node's exit status to a file, so the node outlives a core restart and the next core finds
@@ -25,7 +29,7 @@ defmodule Beamarium.ProjectNode do
 
   require Logger
 
-  alias Beamarium.{Agent, NodeRegistry, Toolchain}
+  alias Beamarium.{Agent, Build, NodeRegistry, Toolchain}
 
   @boot_poll 25
   @connect_every 8
@@ -51,6 +55,8 @@ defmodule Beamarium.ProjectNode do
     :exit,
     :reason,
     :probe,
+    :build,
+    :diagnostics,
     polls: 0,
     agent_failures: 0
   ]
@@ -80,6 +86,30 @@ defmodule Beamarium.ProjectNode do
   def start(project, flags), do: :gen_statem.cast(via(project), {:start, flags})
   def attach(project, name, cookie), do: :gen_statem.cast(via(project), {:attach, name, cookie})
   def stop(project), do: :gen_statem.cast(via(project), :stop)
+
+  @doc """
+  Loads the changed beams in `ebins` into `project`'s node when it is a managed node that is
+  up. Runs in the caller's process, so the state machine never waits on the node.
+  """
+  @spec sync_code(Path.t(), [String.t()]) ::
+          {:ok, String.t(), non_neg_integer(), {:ok, list()} | {:error, term()}}
+          | {:skipped, :not_up}
+          | {:skipped, :attached, String.t()}
+  def sync_code(project, ebins) do
+    case :gen_statem.call(via(project), :hot_target, 2_000) do
+      {:managed, node} ->
+        {micros, result} = :timer.tc(fn -> Agent.sync_code(node, ebins) end)
+        {:ok, Atom.to_string(node), div(micros, 1000), result}
+
+      {:attached, node} ->
+        {:skipped, :attached, Atom.to_string(node)}
+
+      :error ->
+        {:skipped, :not_up}
+    end
+  catch
+    :exit, _ -> {:skipped, :not_up}
+  end
 
   @doc "Sends the current state to `notify` again, and sends later ones there too."
   def announce(project, notify), do: :gen_statem.cast(via(project), {:announce, notify})
@@ -164,32 +194,67 @@ defmodule Beamarium.ProjectNode do
     {:keep_state_and_data, [{:reply, from, reply}]}
   end
 
+  def handle_event({:call, from}, :hot_target, state, data) do
+    reply =
+      cond do
+        state != :up -> :error
+        data.target.managed -> {:managed, node_atom(data.target)}
+        true -> {:attached, node_atom(data.target)}
+      end
+
+    {:keep_state_and_data, [{:reply, from, reply}]}
+  end
+
   def handle_event(:cast, {:announce, notify}, state, data) do
     send(notify, {:node_state, data.project, shown(state, data)})
     {:keep_state, %{data | notify: notify}}
   end
 
+  # A green build that came before the toolchain launches once the toolchain is known.
   def handle_event(:info, {:toolchain, env}, state, data) do
     data = %{data | env: env}
 
     case data.pending_start do
-      flags when is_list(flags) and state in [:stopped, :exited, :refused] ->
-        again(state, launch(%{data | pending_start: nil}, flags))
+      flags when is_list(flags) and state == :building and data.build == nil ->
+        launch(%{data | pending_start: nil}, flags)
 
       _ ->
-        {:keep_state, %{data | pending_start: nil}}
+        {:keep_state, data}
     end
   end
 
+  # A folder that is gone has nothing to build, and the launch says why no node starts. It
+  # waits in `:building` for the toolchain if that has not come yet.
   def handle_event(:cast, {:start, flags}, state, data)
-      when state in [:stopped, :exited, :refused] do
-    if data.env,
-      do: again(state, launch(data, flags)),
-      else: {:keep_state, %{data | pending_start: flags}}
+      when state in [:stopped, :exited, :refused, :build_failed] do
+    cond do
+      File.dir?(data.project) -> green_then_launch(data, flags)
+      data.env != nil -> launch(%{data | exit: nil}, flags)
+      true -> {:next_state, :building, %{data | build: nil, pending_start: flags, exit: nil}}
+    end
+  end
+
+  def handle_event(:info, {:build, ref, result}, :building, %{build: ref} = data) do
+    Process.demonitor(ref, [:flush])
+    data = %{data | build: nil}
+
+    case result do
+      :ok when data.env != nil -> launch(%{data | pending_start: nil}, data.pending_start)
+      :ok -> {:keep_state, data}
+      {:failed, diagnostics} -> {:next_state, :build_failed, %{data | diagnostics: diagnostics}}
+    end
+  end
+
+  def handle_event(:info, {:DOWN, ref, :process, _, _}, :building, %{build: ref} = data),
+    do: failed(%{data | build: nil}, "The build ended before it reported.")
+
+  def handle_event(:cast, :stop, :building, data) do
+    if data.build, do: Process.demonitor(data.build, [:flush])
+    {:next_state, :stopped, %{data | build: nil, pending_start: nil}}
   end
 
   def handle_event(:cast, {:attach, name, cookie}, state, data)
-      when state in [:stopped, :exited, :refused] do
+      when state in [:stopped, :exited, :refused, :build_failed] do
     again(state, attach_node(%{data | pending_start: nil, exit: nil}, name, cookie))
   end
 
@@ -246,7 +311,29 @@ defmodule Beamarium.ProjectNode do
   defp again(state, {:next_state, state, data}), do: {:repeat_state, data}
   defp again(_state, result), do: result
 
+  defp failed(data, message) do
+    diagnostic = %{
+      file: data.project,
+      line: nil,
+      column: nil,
+      severity: :error,
+      message: message
+    }
+
+    {:next_state, :build_failed, %{data | diagnostics: [diagnostic]}}
+  end
+
   ## Starting a managed node
+
+  defp green_then_launch(data, flags) do
+    case Build.green(data.project) do
+      {:ok, ref} ->
+        {:next_state, :building, %{data | build: ref, pending_start: flags, exit: nil}}
+
+      :error ->
+        failed(data, "Beamarium has no build for this project.")
+    end
+  end
 
   defp launch(data, flags) do
     sweep(data)
@@ -813,6 +900,11 @@ defmodule Beamarium.ProjectNode do
   ## Helpers
 
   defp shown(:stopped, _), do: %{state: :stopped}
+  defp shown(:building, _), do: %{state: :building}
+
+  defp shown(:build_failed, %{diagnostics: diagnostics}),
+    do: %{state: :build_failed, diagnostics: Enum.take(diagnostics, 20)}
+
   defp shown(:stopping, %{target: t}), do: %{state: :stopping, node: t.node}
   defp shown(:booting, %{target: t}), do: %{state: :booting, node: t.node, managed: t.managed}
 

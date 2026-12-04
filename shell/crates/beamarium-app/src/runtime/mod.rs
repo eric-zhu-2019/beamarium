@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beamarium_app::core_client::{CoreClient, NodeState, ProcInfo, ProcRow, ProcSort};
-use beamarium_protocol::{ToCore, ToShell};
+use beamarium_protocol::{Severity, ToCore, ToShell};
 use gpui::{
     App, AppContext as _, Bounds, Context, Div, ElementId, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
@@ -113,7 +113,7 @@ impl Default for Runtime {
 
 fn node_name(state: &NodeState) -> Option<&str> {
     match state {
-        NodeState::Stopped => None,
+        NodeState::Stopped | NodeState::Building | NodeState::BuildFailed { .. } => None,
         NodeState::Stopping { node }
         | NodeState::Booting { node, .. }
         | NodeState::Up { node, .. }
@@ -167,6 +167,8 @@ impl Runtime {
         let ended = matches!(
             state,
             NodeState::Stopped
+                | NodeState::Building
+                | NodeState::BuildFailed { .. }
                 | NodeState::Stopping { .. }
                 | NodeState::Exited { .. }
                 | NodeState::Refused { .. }
@@ -311,6 +313,8 @@ impl Runtime {
         match &self.state {
             None => "Checking the node".into(),
             Some(NodeState::Stopped) => "Node stopped".into(),
+            Some(NodeState::Building) => "Building before the node starts".into(),
+            Some(NodeState::BuildFailed { .. }) => "Build failed".into(),
             Some(NodeState::Stopping { .. }) => "Node stopping".into(),
             Some(NodeState::Booting { managed: true, .. }) => "Node starting".into(),
             Some(NodeState::Booting { node, .. }) => format!("Attaching to {node}"),
@@ -328,6 +332,16 @@ impl Runtime {
     /// The line under the status: which node, and whether Beamarium manages it.
     pub fn node_text(&self) -> Option<String> {
         let state = self.state.as_ref()?;
+        if let NodeState::BuildFailed { diagnostics } = state {
+            let errors = diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .count();
+            return Some(match errors {
+                1 => "1 error. The node starts once the project builds.".into(),
+                n => format!("{n} errors. The node starts once the project builds."),
+            });
+        }
         let node = node_name(state).filter(|n| !n.is_empty())?;
         let managed = match state {
             NodeState::Booting { managed, .. }
@@ -346,12 +360,18 @@ impl Runtime {
         match (&self.state, self.core_connected && self.reported) {
             (_, false) | (None, _) | (Some(NodeState::Stopping { .. }), _) => &[],
             (
-                Some(NodeState::Stopped | NodeState::Exited { .. } | NodeState::Refused { .. }),
+                Some(
+                    NodeState::Stopped
+                    | NodeState::Exited { .. }
+                    | NodeState::Refused { .. }
+                    | NodeState::BuildFailed { .. },
+                ),
                 _,
             ) => &[PanelButton::Start, PanelButton::Attach],
             (
                 Some(
-                    NodeState::Booting { managed: true, .. }
+                    NodeState::Building
+                    | NodeState::Booting { managed: true, .. }
                     | NodeState::Up { managed: true, .. }
                     | NodeState::Lost { managed: true, .. },
                 ),
@@ -650,8 +670,17 @@ impl Render for RuntimePanel {
                         ),
                 )
         });
-        let log_tail = match &self.model.state {
-            Some(NodeState::Exited { log_tail, .. }) if !log_tail.is_empty() => Some(
+        let build_errors: Vec<String>;
+        let lines = match &self.model.state {
+            Some(NodeState::Exited { log_tail, .. }) => log_tail.as_slice(),
+            Some(NodeState::BuildFailed { diagnostics }) => {
+                build_errors = diagnostics.iter().map(diagnostic_line).collect();
+                build_errors.as_slice()
+            }
+            _ => &[],
+        };
+        let log_tail = match lines {
+            lines if !lines.is_empty() => Some(
                 div()
                     .id("runtime-log")
                     .flex_1()
@@ -662,7 +691,7 @@ impl Render for RuntimePanel {
                     .bg(theme.muted)
                     .font_family(theme.mono_font_family.clone())
                     .text_xs()
-                    .children(log_tail.iter().map(|line| div().child(line.clone()))),
+                    .children(lines.iter().map(|line| div().child(line.clone()))),
             ),
             _ => None,
         };
@@ -743,6 +772,15 @@ impl WhenPrimary for Button {
         } else {
             self.outline()
         }
+    }
+}
+
+/// `counter.ex:7: message`, as the panel lists a build's errors.
+fn diagnostic_line(d: &beamarium_protocol::BuildDiagnostic) -> String {
+    let name = d.file.file_name().unwrap_or_default().to_string_lossy();
+    match d.line {
+        Some(line) => format!("{name}:{line}: {}", d.message),
+        None => format!("{name}: {}", d.message),
     }
 }
 
