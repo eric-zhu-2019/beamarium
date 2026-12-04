@@ -5,7 +5,7 @@ defmodule Beamarium.ProtocolServer do
   use GenServer
   require Logger
 
-  alias Beamarium.{Agent, ProjectNode, Projects, Protocol, Toolchain, Workspace}
+  alias Beamarium.{Agent, ProjectNode, Projects, Protocol, Toolchain, Topology, Workspace}
 
   alias Beamarium.Protocol.{
     Hello,
@@ -15,7 +15,9 @@ defmodule Beamarium.ProtocolServer do
     OpenWorkspace,
     ProcDetail,
     Procs,
-    ToolchainEnv
+    Subscribe,
+    ToolchainEnv,
+    Unsubscribe
   }
 
   def start_link(path), do: GenServer.start_link(__MODULE__, path, name: __MODULE__)
@@ -44,6 +46,12 @@ defmodule Beamarium.ProtocolServer do
       {:ok, %NodeStop{project: project}} ->
         ProjectNode.stop(project)
 
+      {:ok, %Subscribe{} = request} ->
+        Topology.subscribe(request, self())
+
+      {:ok, %Unsubscribe{sub: sub}} ->
+        Topology.unsubscribe(sub)
+
       # A node answers in milliseconds, but a busy one can take seconds, so other requests
       # do not wait. The shell keeps at most one of each in flight.
       {:ok, %request_type{} = request} when request_type in [Procs, ProcDetail] ->
@@ -65,21 +73,25 @@ defmodule Beamarium.ProtocolServer do
   end
 
   def handle_info({:node_state, project, state}, socket) do
-    message = %Protocol.Node{project: project, state: state}
+    send_checked(socket, %Protocol.Node{project: project, state: state})
+    {:noreply, socket}
+  end
 
-    # A state the codec refuses is logged, not sent, so it never takes the connection down.
-    try do
-      _ = :gen_tcp.send(socket, Protocol.encode(message))
-    rescue
-      e -> Logger.error("cannot send #{inspect(message, limit: 20)}: #{Exception.message(e)}")
-    end
-
+  def handle_info({:topology, message}, socket) do
+    send_checked(socket, message)
     {:noreply, socket}
   end
 
   def handle_info({:tcp_closed, socket}, socket) do
     System.stop(0)
     {:noreply, socket}
+  end
+
+  # A message the codec refuses is logged, not sent, so it never takes the connection down.
+  defp send_checked(socket, message) do
+    _ = :gen_tcp.send(socket, Protocol.encode(message))
+  rescue
+    e -> Logger.error("cannot send #{inspect(message, limit: 20)}: #{Exception.message(e)}")
   end
 
   defp handle(%OpenWorkspace{id: id, root: root}),

@@ -7,6 +7,8 @@ defmodule Beamarium.Agent do
   attribute, so a node that already runs this version is not compiled again.
   """
 
+  alias Beamarium.Protocol
+
   @source_path Path.expand("../../priv/agent/beamarium_agent.erl", __DIR__)
   @external_resource @source_path
   @source File.read!(@source_path)
@@ -81,6 +83,42 @@ defmodule Beamarium.Agent do
   end
 
   def state_limit, do: @state_limit
+
+  @typedoc "A diagram graph in the protocol's shape, and the agent's time on the node."
+  @type polled :: %{graph: %{vertices: [map()], edges: [map()]}, cost_us: non_neg_integer()}
+
+  @doc """
+  The node, its visible peers without `exclude`, and their connections. A binary error
+  means the view cannot go on; any other error is worth another try.
+  """
+  @spec cluster(node(), [node()]) :: {:ok, polled()} | {:error, term()}
+  def cluster(node, exclude), do: graph(call(node, :cluster, [%{exclude: exclude}]))
+
+  @doc "The supervision tree of `app`, or of the project's own applications when `nil`."
+  @spec tree(node(), String.t() | nil, pos_integer(), %{String.t() => pos_integer()}) ::
+          {:ok, polled()} | {:error, term()}
+  def tree(node, app, page_size, shown) do
+    options = %{page_size: page_size, shown: shown}
+    graph(call(node, :tree, [app || :undefined, options]))
+  end
+
+  @doc "`pid` and the processes linked to it or monitoring it either way, to `depth`."
+  @spec neighborhood(node(), String.t(), 1 | 2) :: {:ok, polled()} | {:error, term()}
+  def neighborhood(node, pid, depth),
+    do: graph(call(node, :neighborhood, [pid, %{depth: depth}]))
+
+  defp graph({:ok, %{cost_us: cost_us, vertices: vertices, edges: edges} = reply})
+       when is_integer(cost_us) and cost_us >= 0 do
+    graph = %{vertices: vertices, edges: edges}
+
+    if Protocol.graph?(graph),
+      do: {:ok, %{graph: graph, cost_us: cost_us}},
+      else: {:error, {:bad_reply, reply}}
+  end
+
+  defp graph({:ok, {:error, reason}}) when is_binary(reason), do: {:error, reason}
+  defp graph({:ok, other}), do: {:error, {:bad_reply, other}}
+  defp graph(error), do: error
 
   defp call(node, function, args) do
     {:ok, :erpc.call(node, :beamarium_agent, function, args, @timeout)}

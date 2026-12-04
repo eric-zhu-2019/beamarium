@@ -77,6 +77,57 @@ defmodule Beamarium.Protocol do
 
   @sorts %{"memory" => :memory, "mailbox" => :mailbox, "reductions" => :reductions}
 
+  @views %{
+    "cluster" => [],
+    "tree" => [
+      app: {:nullable, :string},
+      page_size: :int,
+      shown: {:list, {:map, [supervisor: :string, count: :int]}}
+    ],
+    "neighborhood" => [pid: :string, depth: :int]
+  }
+
+  @vertex_infos %{
+    "node" => [
+      role: {:enum, %{"target" => :target, "peer" => :peer}},
+      otp_release: {:nullable, :string},
+      procs: {:nullable, :int},
+      memory: {:nullable, :int}
+    ],
+    "supervisor" => [strategy: {:nullable, :string}, children: :int],
+    "worker" => [mailbox: :int],
+    "group" => [supervisor: :string, shown: :int, hidden: :int],
+    "process" => [mailbox: {:nullable, :int}, hidden: :int]
+  }
+
+  @vertex [
+    id: :string,
+    label: :string,
+    rank: :int,
+    pid: {:nullable, :string},
+    info: {:tagged, :kind, @vertex_infos}
+  ]
+
+  @edge_kinds %{
+    "distribution" => :distribution,
+    "supervises" => :supervises,
+    "link" => :link,
+    "monitor" => :monitor
+  }
+
+  @edge [from: :string, to: :string, kind: {:enum, @edge_kinds}]
+
+  @graph [vertices: {:list, {:map, @vertex}}, edges: {:list, {:map, @edge}}]
+
+  @graph_diff [
+    added: {:list, {:map, @vertex}},
+    changed: {:list, {:map, @vertex}},
+    removed: {:list, :string},
+    restarted: {:list, :string},
+    edges_added: {:list, {:map, @edge}},
+    edges_removed: {:list, {:map, @edge}}
+  ]
+
   @messages %{
     "node_start" => {NodeStart, [id: :int, project: :string, flags: {:list, :string}]},
     "node_attach" => {NodeAttach, [id: :int, project: :string, name: :string, cookie: :string]},
@@ -105,8 +156,17 @@ defmodule Beamarium.Protocol do
          pid: :string,
          detail: {:nullable, {:map, @proc_info}},
          error: {:nullable, :string}
-       ]}
+       ]},
+    "subscribe" =>
+      {Subscribe, [sub: :int, project: :string, node: :string, view: {:tagged, :view, @views}]},
+    "unsubscribe" => {Unsubscribe, [sub: :int]},
+    "snapshot" => {Snapshot, [sub: :int, seq: :int, cost_us: :int, graph: {:map, @graph}]},
+    "diff" => {Diff, [sub: :int, seq: :int, cost_us: :int, diff: {:map, @graph_diff}]},
+    "ended" => {Ended, [sub: :int, reason: :string]}
   }
+
+  @doc "Whether `term` is a graph that `encode/1` can send, as the agent builds it."
+  def graph?(term), do: shaped?(term, {:map, @graph})
 
   for {type, {module, fields}} <- @messages do
     keys = Keyword.keys(fields)
@@ -211,6 +271,27 @@ defmodule Beamarium.Protocol do
   end
 
   defp value(_, _), do: :error
+
+  defp shaped?(v, :int), do: is_integer(v) and v >= 0
+  defp shaped?(v, :string), do: is_binary(v)
+  defp shaped?(nil, {:nullable, _}), do: true
+  defp shaped?(v, {:nullable, type}), do: shaped?(v, type)
+  defp shaped?(v, {:enum, values}), do: v in Map.values(values)
+  defp shaped?(list, {:list, type}) when is_list(list), do: Enum.all?(list, &shaped?(&1, type))
+
+  defp shaped?(%{} = map, {:map, fields}),
+    do: Enum.all?(fields, fn {key, type} -> shaped?(Map.get(map, key, :missing), type) end)
+
+  defp shaped?(%{} = map, {:tagged, tag, variants}) do
+    with name when is_atom(name) <- Map.get(map, tag),
+         {:ok, fields} <- Map.fetch(variants, Atom.to_string(name)) do
+      shaped?(map, {:map, fields})
+    else
+      _ -> false
+    end
+  end
+
+  defp shaped?(_, _), do: false
 
   defp wire(v, {:nullable, _}) when is_nil(v), do: nil
   defp wire(v, {:nullable, type}), do: wire(v, type)

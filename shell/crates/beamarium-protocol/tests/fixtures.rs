@@ -4,8 +4,9 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use beamarium_protocol::{
-    NodeState, ProcInfo, ProcRow, ProcSort, Project, ProjectKind, ToCore, ToShell, decode, encode,
-    read_frame, write_frame,
+    Edge, EdgeKind, Graph, GraphDiff, NodeRole, NodeState, ProcInfo, ProcRow, ProcSort, Project,
+    ProjectKind, Shown, ToCore, ToShell, Vertex, VertexInfo, View, decode, encode, read_frame,
+    write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -19,6 +20,12 @@ fn to_core_name(m: &ToCore) -> &'static str {
         ToCore::NodeStop { .. } => "node_stop",
         ToCore::Procs { .. } => "procs",
         ToCore::ProcDetail { .. } => "proc_detail",
+        ToCore::Subscribe { view, .. } => match view {
+            View::Cluster => "subscribe_cluster",
+            View::Tree { .. } => "subscribe_tree",
+            View::Neighborhood { .. } => "subscribe_neighborhood",
+        },
+        ToCore::Unsubscribe { .. } => "unsubscribe",
     }
 }
 
@@ -38,6 +45,13 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         },
         ToShell::ProcList { .. } => "proc_list",
         ToShell::ProcView { .. } => "proc_view",
+        ToShell::Snapshot { graph, .. } => match graph.vertices.first().map(|v| &v.info) {
+            Some(VertexInfo::Node { .. }) => "snapshot_cluster",
+            Some(VertexInfo::Process { .. }) => "snapshot_neighborhood",
+            _ => "snapshot_tree",
+        },
+        ToShell::Diff { .. } => "diff",
+        ToShell::Ended { .. } => "ended",
         ToShell::Unknown => unreachable!("Unknown is never encoded"),
     }
 }
@@ -79,6 +93,209 @@ fn to_core_examples() -> Vec<ToCore> {
             project: "/work/toy_mix".into(),
             node: "beamarium_toy_mix_k3x9@localhost".into(),
             pid: "<0.215.0>".into(),
+        },
+        ToCore::Subscribe {
+            sub: 8,
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            view: View::Cluster,
+        },
+        ToCore::Subscribe {
+            sub: 9,
+            project: "/work/many_procs".into(),
+            node: NODE.into(),
+            view: View::Tree {
+                app: None,
+                page_size: 50,
+                shown: vec![Shown {
+                    supervisor: format!("{NODE}/ManyProcs.Supervisor/ManyProcs.Workers"),
+                    count: 150,
+                }],
+            },
+        },
+        ToCore::Subscribe {
+            sub: 10,
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            view: View::Neighborhood {
+                pid: "<0.215.0>".into(),
+                depth: 1,
+            },
+        },
+        ToCore::Unsubscribe { sub: 9 },
+    ]
+}
+
+fn vertex(id: &str, label: &str, rank: u32, pid: Option<&str>, info: VertexInfo) -> Vertex {
+    Vertex {
+        id: id.into(),
+        label: label.into(),
+        rank,
+        pid: pid.map(Into::into),
+        info,
+    }
+}
+
+fn edge(from: &str, to: &str, kind: EdgeKind) -> Edge {
+    Edge {
+        from: from.into(),
+        to: to.into(),
+        kind,
+    }
+}
+
+fn diagram_examples() -> Vec<ToShell> {
+    let sup = format!("{NODE}/ManyProcs.Supervisor");
+    let dyn_sup = format!("{sup}/ManyProcs.Workers");
+    let worker = format!("{dyn_sup}/<0.300.0>");
+    let group = format!("{dyn_sup}/+more");
+    let counter = format!("{NODE}/ToyMix.Supervisor/ToyMix.Counter");
+    vec![
+        ToShell::Snapshot {
+            sub: 9,
+            seq: 1,
+            cost_us: 1_100,
+            graph: Graph {
+                vertices: vec![
+                    vertex(
+                        &sup,
+                        "ManyProcs.Supervisor",
+                        0,
+                        Some("<0.210.0>"),
+                        VertexInfo::Supervisor {
+                            strategy: Some("one_for_one".into()),
+                            children: 1,
+                        },
+                    ),
+                    vertex(
+                        &dyn_sup,
+                        "ManyProcs.Workers",
+                        0,
+                        Some("<0.211.0>"),
+                        VertexInfo::Supervisor {
+                            strategy: None,
+                            children: 10_000,
+                        },
+                    ),
+                    vertex(
+                        &worker,
+                        "ManyProcs.Worker",
+                        0,
+                        Some("<0.300.0>"),
+                        VertexInfo::Worker { mailbox: 0 },
+                    ),
+                    vertex(
+                        &group,
+                        "+9,999 more",
+                        1,
+                        None,
+                        VertexInfo::Group {
+                            supervisor: dyn_sup.clone(),
+                            shown: 1,
+                            hidden: 9_999,
+                        },
+                    ),
+                ],
+                edges: vec![
+                    edge(&sup, &dyn_sup, EdgeKind::Supervises),
+                    edge(&dyn_sup, &worker, EdgeKind::Supervises),
+                    edge(&dyn_sup, &group, EdgeKind::Supervises),
+                ],
+            },
+        },
+        ToShell::Snapshot {
+            sub: 8,
+            seq: 1,
+            cost_us: 900,
+            graph: Graph {
+                vertices: vec![
+                    vertex(
+                        NODE,
+                        NODE,
+                        0,
+                        None,
+                        VertexInfo::Node {
+                            role: NodeRole::Target,
+                            otp_release: Some("29".into()),
+                            procs: Some(87),
+                            memory: Some(31_457_280),
+                        },
+                    ),
+                    vertex(
+                        "peer@localhost",
+                        "peer@localhost",
+                        1,
+                        None,
+                        VertexInfo::Node {
+                            role: NodeRole::Peer,
+                            otp_release: None,
+                            procs: None,
+                            memory: None,
+                        },
+                    ),
+                ],
+                edges: vec![edge(NODE, "peer@localhost", EdgeKind::Distribution)],
+            },
+        },
+        ToShell::Snapshot {
+            sub: 10,
+            seq: 1,
+            cost_us: 80,
+            graph: Graph {
+                vertices: vec![
+                    vertex(
+                        "<0.215.0>",
+                        "ToyMix.Counter",
+                        0,
+                        Some("<0.215.0>"),
+                        VertexInfo::Process {
+                            mailbox: Some(0),
+                            hidden: 0,
+                        },
+                    ),
+                    vertex(
+                        "<0.214.0>",
+                        "ToyMix.Supervisor",
+                        1,
+                        Some("<0.214.0>"),
+                        VertexInfo::Process {
+                            mailbox: Some(0),
+                            hidden: 0,
+                        },
+                    ),
+                ],
+                edges: vec![
+                    edge("<0.214.0>", "<0.215.0>", EdgeKind::Link),
+                    edge("<0.214.0>", "<0.215.0>", EdgeKind::Monitor),
+                ],
+            },
+        },
+        ToShell::Diff {
+            sub: 9,
+            seq: 2,
+            cost_us: 1_050,
+            diff: GraphDiff {
+                added: vec![],
+                changed: vec![vertex(
+                    &counter,
+                    "ToyMix.Counter",
+                    0,
+                    Some("<0.230.0>"),
+                    VertexInfo::Worker { mailbox: 0 },
+                )],
+                removed: vec![format!("{dyn_sup}/<0.301.0>")],
+                restarted: vec![counter.clone()],
+                edges_added: vec![],
+                edges_removed: vec![edge(
+                    &dyn_sup,
+                    &format!("{dyn_sup}/<0.301.0>"),
+                    EdgeKind::Supervises,
+                )],
+            },
+        },
+        ToShell::Ended {
+            sub: 9,
+            reason: "The node is not up".into(),
         },
     ]
 }
@@ -158,6 +375,7 @@ fn to_shell_examples() -> Vec<ToShell> {
             error: None,
         },
     ])
+    .chain(diagram_examples())
     .collect()
 }
 

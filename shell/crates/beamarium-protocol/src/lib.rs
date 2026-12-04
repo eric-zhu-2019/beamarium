@@ -54,6 +54,18 @@ pub enum ToCore {
         node: String,
         pid: String,
     },
+    /// Starts diagram subscription `sub` on `node`, which must still be `project`'s node that
+    /// is up. The core sends a `snapshot`, then a `diff` after every poll, until `unsubscribe`
+    /// or `ended`. A subscription never changes: expanding or recentering subscribes anew.
+    Subscribe {
+        sub: u64,
+        project: PathBuf,
+        node: String,
+        view: View,
+    },
+    Unsubscribe {
+        sub: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +111,25 @@ pub enum ToShell {
         pid: String,
         detail: Option<Box<ProcInfo>>,
         error: Option<String>,
+    },
+    /// The first message of subscription `sub`. `cost_us` is the poll's time on the node.
+    Snapshot {
+        sub: u64,
+        seq: u64,
+        cost_us: u64,
+        graph: Graph,
+    },
+    /// What changed since message `seq - 1` of `sub`. Sent after every poll, empty or not.
+    Diff {
+        sub: u64,
+        seq: u64,
+        cost_us: u64,
+        diff: GraphDiff,
+    },
+    /// The core dropped subscription `sub`, for example because its node is no longer up.
+    Ended {
+        sub: u64,
+        reason: String,
     },
     /// A message type this shell does not know, from a newer core. The shell skips it.
     #[serde(other, skip_serializing)]
@@ -197,6 +228,118 @@ pub struct ProcInfo {
     pub monitors: Vec<String>,
     pub state: Option<String>,
     pub state_note: Option<String>,
+}
+
+/// What a diagram subscription watches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "view", rename_all = "snake_case")]
+pub enum View {
+    /// The node and every node connected to it, without the IDE's own node.
+    Cluster,
+    /// The supervision tree of `app`, or of the project's own application when `None`. Each
+    /// supervisor lists `page_size` children, or the count `shown` gives it.
+    Tree {
+        app: Option<String>,
+        page_size: u32,
+        shown: Vec<Shown>,
+    },
+    /// `pid` and the processes linked to it, monitoring it, or monitored by it, to `depth`.
+    Neighborhood { pid: String, depth: u32 },
+}
+
+/// How many children of `supervisor` (a vertex id) a tree lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub supervisor: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Graph {
+    pub vertices: Vec<Vertex>,
+    pub edges: Vec<Edge>,
+}
+
+/// A vertex's `id` is stable across polls. In a tree it is the node name and the path of
+/// child ids, so a new `pid` under the same id is a restart. A child without an id, such as
+/// a DynamicSupervisor's, is keyed by its pid instead, so it never restarts in place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vertex {
+    pub id: String,
+    pub label: String,
+    /// Order among siblings. A group card comes last.
+    pub rank: u32,
+    pub pid: Option<String>,
+    pub info: VertexInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VertexInfo {
+    /// A node of the cluster. A peer that did not answer has no numbers.
+    Node {
+        role: NodeRole,
+        otp_release: Option<String>,
+        procs: Option<u64>,
+        memory: Option<u64>,
+    },
+    /// `strategy` is set only when the node exposes it.
+    Supervisor {
+        strategy: Option<String>,
+        children: u64,
+    },
+    Worker {
+        mailbox: u64,
+    },
+    /// "+9,950 more": `supervisor` lists `shown` children and `hidden` more.
+    Group {
+        supervisor: String,
+        shown: u32,
+        hidden: u64,
+    },
+    /// A process of a neighborhood. `hidden` counts its neighbors left out by the cap.
+    Process {
+        mailbox: Option<u64>,
+        hidden: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRole {
+    /// The project's node.
+    Target,
+    Peer,
+}
+
+/// Distribution and link edges have no direction. A monitor points from the monitoring
+/// process to the monitored one, and supervises from supervisor to child.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    pub kind: EdgeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Distribution,
+    Supervises,
+    Link,
+    Monitor,
+}
+
+/// `changed` holds the whole new vertex. `restarted` names the ids in `changed` whose pid
+/// changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphDiff {
+    pub added: Vec<Vertex>,
+    pub changed: Vec<Vertex>,
+    pub removed: Vec<String>,
+    pub restarted: Vec<String>,
+    pub edges_added: Vec<Edge>,
+    pub edges_removed: Vec<Edge>,
 }
 
 /// Compact JSON with object keys sorted, the same bytes Elixir's `JSON.encode!/1` gives

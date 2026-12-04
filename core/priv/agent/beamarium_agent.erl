@@ -5,7 +5,7 @@
 %% file form by form without the preprocessor, so it uses no macros or includes.
 -module(beamarium_agent).
 
--export([info/0, procs/1, proc_detail/2]).
+-export([info/0, procs/1, proc_detail/2, cluster/1, tree/2, tree_page/3, neighborhood/2]).
 
 info() ->
     #{otp_release => list_to_binary(erlang:system_info(otp_release)),
@@ -85,6 +85,373 @@ proc_detail(PidText, #{limit := Limit}) ->
             end
     end.
 
+%% The diagram functions return `#{cost_us, vertices, edges}` with every vertex and edge in
+%% the protocol's shape, or `{error, Reason}` when the subscription cannot go on.
+
+%% This node and every visible peer, without the nodes in `exclude`. Peers lack this module,
+%% so their numbers come from plain MFAs sent to every peer at once under one 500 ms deadline,
+%% and a peer that misses it keeps its card without numbers.
+cluster(#{exclude := Exclude}) ->
+    timed(fun() -> cluster_graph(Exclude) end).
+
+cluster_graph(Exclude) ->
+    Peers = lists:sort([N || N <- nodes(), not lists:member(N, Exclude)]),
+    Calls = [{erlang, system_info, [otp_release]}, {erlang, system_info, [process_count]},
+             {erlang, memory, [total]}, {erlang, nodes, []}],
+    Requests = [{P, [erpc:send_request(P, M, F, A) || {M, F, A} <- Calls]} || P <- Peers],
+    Deadline = erlang:monotonic_time(millisecond) + 500,
+    Answers = [{P, peer, [answer(R, Deadline) || R <- Rs]} || {P, Rs} <- Requests],
+    Mine = [erlang:system_info(otp_release), erlang:system_info(process_count),
+            erlang:memory(total), nodes()],
+    All = [{node(), target, Mine} | Answers],
+    Known = [N || {N, _, _} <- All],
+    Vertices = [node_vertex(N, Role, Stats, Rank)
+                || {{N, Role, Stats}, Rank} <- lists:zip(All, lists:seq(0, length(All) - 1))],
+    Edges = lists:usort([undirected(atom_to_binary(N, utf8), atom_to_binary(C, utf8), distribution)
+                         || {N, _, [_, _, _, Connected]} <- All, is_list(Connected),
+                            C <- Connected, C =/= N, lists:member(C, Known)]),
+    #{vertices => Vertices, edges => Edges}.
+
+answer(Request, Deadline) ->
+    Left = erlang:max(0, Deadline - erlang:monotonic_time(millisecond)),
+    try erpc:receive_response(Request, Left)
+    catch _:_ -> undefined
+    end.
+
+node_vertex(Node, Role, [Release, Procs, Memory, _], Rank) ->
+    Id = atom_to_binary(Node, utf8),
+    #{id => Id, label => Id, rank => Rank, pid => nil,
+      info => #{kind => node, role => Role,
+                otp_release => case is_list(Release) of
+                                   true -> list_to_binary(Release);
+                                   false -> nil
+                               end,
+                procs => int_or_nil(Procs), memory => int_or_nil(Memory)}}.
+
+int_or_nil(N) when is_integer(N) -> N;
+int_or_nil(_) -> nil.
+
+%% The supervision tree of `App`, or, with `undefined`, of the project's own applications:
+%% those whose code lives outside OTP and is not Elixir's tooling. With more than one, the
+%% node is the root and each application's top supervisor sits under it. Each supervisor
+%% lists `page_size` children, or the count `shown` gives its vertex id.
+tree(App, #{page_size := PageSize, shown := Shown}) ->
+    timed(fun() -> tree_graph(App, #{page_size => PageSize, shown => Shown}) end).
+
+tree_graph(App, Opts) ->
+    Node = atom_to_binary(node(), utf8),
+    case tops(App) of
+        {error, _} = Error ->
+            Error;
+        [] ->
+            #{vertices => [], edges => []};
+        [Top] ->
+            graph(supervisor(Top, top_id(Node, Top), 0, Opts, {[], []}));
+        Tops ->
+            Mine = [erlang:system_info(otp_release), erlang:system_info(process_count),
+                    erlang:memory(total), []],
+            Root = node_vertex(node(), target, Mine, 0),
+            {Acc, _} = lists:foldl(
+                fun(Top, {Acc0, Rank}) ->
+                    Id = top_id(Node, Top),
+                    {supervisor(Top, Id, Rank, Opts, edge(Node, Id, supervises, Acc0)), Rank + 1}
+                end,
+                {{[Root], []}, 0},
+                Tops),
+            graph(Acc)
+    end.
+
+graph({Vertices, Edges}) ->
+    #{vertices => lists:reverse(Vertices), edges => lists:reverse(Edges)}.
+
+tops(undefined) ->
+    Root = code:root_dir() ++ "/",
+    Tooling = [elixir, logger, iex, mix, eex, ex_unit, hex],
+    Apps = [A || {A, _, _} <- lists:reverse(application:which_applications()),
+                 not lists:member(A, Tooling),
+                 Dir <- [code:lib_dir(A)], is_list(Dir), not lists:prefix(Root, Dir)],
+    [Pid || A <- Apps, Pid <- [top_supervisor(A)], is_pid(Pid)];
+tops(App) when is_binary(App) ->
+    case [A || {A, _, _} <- application:which_applications(), atom_to_binary(A, utf8) =:= App] of
+        [] ->
+            {error, <<"The application is not running">>};
+        [A] ->
+            case top_supervisor(A) of
+                Pid when is_pid(Pid) -> [Pid];
+                _ -> {error, <<"The application has no supervision tree">>}
+            end
+    end.
+
+top_supervisor(App) ->
+    case application_controller:get_master(App) of
+        Master when is_pid(Master) ->
+            try application_master:get_child(Master) of
+                {Pid, _} when is_pid(Pid) -> Pid;
+                _ -> undefined
+            catch
+                _:_ -> undefined
+            end;
+        _ ->
+            undefined
+    end.
+
+top_id(Node, Pid) ->
+    <<Node/binary, $/, (segment(label(Pid, undefined, [])))/binary>>.
+
+supervisor(Pid, Id, Rank, #{page_size := PageSize, shown := Shown} = Opts, Acc0) ->
+    #{count := Count, dynamic := Dynamic, children := Page} =
+        tree_page(Pid, 0, maps:get(Id, Shown, PageSize)),
+    Vertex = #{id => Id, label => label(Pid, undefined, []), rank => Rank,
+               pid => pid_text(Pid),
+               info => #{kind => supervisor, strategy => strategy(Pid, Count, Dynamic),
+                         children => Count}},
+    {Acc1, Next} = lists:foldl(
+        fun(Child, {A, R}) -> {child(Id, R, Child, Opts, A), R + 1} end,
+        {vertex(Vertex, Acc0), 0},
+        [C || {CId, CPid, _, _} = C <- Page, CId =/= undefined orelse is_pid(CPid)]),
+    case Count - length(Page) of
+        Hidden when Hidden > 0 ->
+            GroupId = <<Id/binary, "/+more">>,
+            Group = #{id => GroupId, rank => Next, pid => nil,
+                      label => iolist_to_binary(["+", thousands(Hidden), " more"]),
+                      info => #{kind => group, supervisor => Id, shown => length(Page),
+                                hidden => Hidden}},
+            edge(Id, GroupId, supervises, vertex(Group, Acc1));
+        _ ->
+            Acc1
+    end.
+
+child(Parent, Rank, {ChildId, Child, Type, Modules}, Opts, Acc0) ->
+    Segment = case ChildId of
+        undefined -> pid_text(Child);
+        _ -> segment(term_text(ChildId))
+    end,
+    Id = <<Parent/binary, $/, Segment/binary>>,
+    Acc = edge(Parent, Id, supervises, Acc0),
+    Label = label(Child, ChildId, Modules),
+    case {Type, is_pid(Child)} of
+        {supervisor, true} ->
+            supervisor(Child, Id, Rank, Opts, Acc);
+        {supervisor, false} ->
+            vertex(#{id => Id, label => Label, rank => Rank, pid => nil,
+                     info => #{kind => supervisor, strategy => nil, children => 0}}, Acc);
+        {_, IsPid} ->
+            vertex(#{id => Id, label => Label, rank => Rank,
+                     pid => case IsPid of true -> pid_text(Child); false -> nil end,
+                     info => #{kind => worker, mailbox => mailbox(Child)}}, Acc)
+    end.
+
+vertex(Vertex, {Vertices, Edges}) -> {[Vertex | Vertices], Edges}.
+
+edge(From, To, Kind, {Vertices, Edges}) ->
+    {Vertices, [#{from => From, to => To, kind => Kind} | Edges]}.
+
+%% One page of `Sup`'s children, from 0. Children without an id are in pid order, so a page
+%% keeps its members between polls.
+tree_page(Sup, Page, PageSize) ->
+    All = try gen_server:call(Sup, which_children, 1000) of
+        List when is_list(List) -> [C || {_, _, _, _} = C <- List];
+        _ -> []
+    catch
+        _:_ -> []
+    end,
+    Dynamic = All =/= [] andalso lists:all(fun({Id, _, _, _}) -> Id =:= undefined end, All),
+    Count = length(All),
+    Skip = erlang:min(Count, Page * PageSize),
+    %% A supervisor lists static children newest first.
+    Ordered = case Dynamic of
+        true -> first_by_pid(All, Count, Skip + PageSize);
+        false -> lists:reverse(All)
+    end,
+    Rest = lists:nthtail(erlang:min(Skip, length(Ordered)), Ordered),
+    #{count => Count, dynamic => Dynamic, children => lists:sublist(Rest, PageSize)}.
+
+%% At least the first `N` children in pid order. Sorting 10,000 pids takes over a millisecond,
+%% so a sorted sample picks a pivot that keeps about twice `N`, and only those are sorted.
+first_by_pid(Children, Count, N) when N * 4 >= Count ->
+    lists:keysort(2, Children);
+first_by_pid(Children, Count, N) ->
+    Sample = lists:sort(sample(Children, Count div 512 + 1, 0, [])),
+    Pivot = lists:nth(erlang:min(length(Sample), 2 * N * length(Sample) div Count + 2), Sample),
+    Kept = [C || {_, P, _, _} = C <- Children, P =< Pivot],
+    case length(Kept) >= N of
+        true -> lists:keysort(2, Kept);
+        false -> lists:keysort(2, Children)
+    end.
+
+sample([], _Step, _Skip, Acc) -> Acc;
+sample([{_, P, _, _} | Rest], Step, 0, Acc) -> sample(Rest, Step, Step - 1, [P | Acc]);
+sample([_ | Rest], Step, Skip, Acc) -> sample(Rest, Step, Skip - 1, Acc).
+
+%% OTP exposes a supervisor's strategy only through its state, which for a large dynamic
+%% supervisor is large to copy. Children without ids mean simple_one_for_one or Elixir's
+%% DynamicSupervisor, always one_for_one, which poses as an OTP supervisor in its initial
+%% call. It counts one spec per child, where simple_one_for_one counts one in all, so the
+%% count tells them apart unless there is a single child.
+strategy(Sup, Count, true) ->
+    Specs = try gen_server:call(Sup, count_children, 1000) of
+        #{specs := S} -> S;
+        Counts when is_list(Counts) -> proplists:get_value(specs, Counts);
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end,
+    case Specs of
+        1 when Count =:= 1 -> state_strategy(Sup);
+        1 -> <<"simple_one_for_one">>;
+        N when is_integer(N) -> <<"one_for_one">>;
+        _ -> nil
+    end;
+strategy(Sup, _Count, false) ->
+    state_strategy(Sup).
+
+state_strategy(Sup) ->
+    try sys:get_state(Sup, 100) of
+        State when is_tuple(State), tuple_size(State) >= 3, element(1, State) =:= state ->
+            atom_or_nil(element(3, State));
+        #{strategy := Strategy} ->
+            atom_or_nil(Strategy);
+        _ ->
+            nil
+    catch
+        _:_ -> nil
+    end.
+
+atom_or_nil(A) when is_atom(A) -> atom_to_binary(A, utf8);
+atom_or_nil(_) -> nil.
+
+label(Pid, ChildId, Modules) ->
+    Registered = case is_pid(Pid) andalso erlang:process_info(Pid, registered_name) of
+        {registered_name, Name} -> atom_text(Name);
+        _ -> nil
+    end,
+    if
+        Registered =/= nil -> Registered;
+        ChildId =/= undefined -> term_text(ChildId);
+        true ->
+            case Modules of
+                [M] when is_atom(M) -> atom_text(M);
+                _ when is_pid(Pid) -> pid_text(Pid);
+                _ -> <<"unknown">>
+            end
+    end.
+
+mailbox(Pid) when is_pid(Pid) ->
+    case erlang:process_info(Pid, message_queue_len) of
+        {message_queue_len, N} -> N;
+        undefined -> 0
+    end;
+mailbox(_) ->
+    0.
+
+term_text(Atom) when is_atom(Atom) ->
+    atom_text(Atom);
+term_text(Term) ->
+    case erlang:module_loaded('Elixir.Kernel') of
+        true -> 'Elixir.Kernel':inspect(Term, [{limit, 8}, {printable_limit, 80}]);
+        false -> unicode:characters_to_binary(io_lib:format("~0tP", [Term, 8]))
+    end.
+
+%% A vertex id joins segments with "/", so a segment escapes "/" and "%".
+segment(Text) ->
+    binary:replace(binary:replace(Text, <<"%">>, <<"%25">>, [global]),
+                   <<"/">>, <<"%2F">>, [global]).
+
+thousands(N) when N < 1000 ->
+    integer_to_list(N);
+thousands(N) ->
+    [thousands(N div 1000), $,, io_lib:format("~3..0B", [N rem 1000])].
+
+%% `Pid` and the processes linked to it, monitoring it, or monitored by it, to `depth`. Each
+%% process lists at most 50 neighbors, in pid order, and the whole graph at most 300
+%% processes; a process counts the neighbors it lost to either cap in `hidden`.
+neighborhood(PidText, #{depth := Depth}) ->
+    case parse_pid(PidText) of
+        error ->
+            {error, <<"not a process id">>};
+        Pid ->
+            case is_process_alive(Pid) of
+                false -> {error, <<"the process has exited">>};
+                true -> timed(fun() -> neighborhood_graph(Pid, Depth) end)
+            end
+    end.
+
+neighborhood_graph(Center, Depth) ->
+    {Order, Hidden, Ties} = expand([Center], Depth, {[Center], #{}, []}),
+    Members = maps:from_list([{P, true} || P <- Order]),
+    Vertices = [process_vertex(P, Rank, maps:get(P, Hidden, 0))
+                || {P, Rank} <- lists:zip(Order, lists:seq(0, length(Order) - 1))],
+    Edges = lists:usort([tie_edge(Tie) || {_, A, B} = Tie <- Ties,
+                                          maps:is_key(A, Members), maps:is_key(B, Members)]),
+    #{vertices => Vertices, edges => Edges}.
+
+expand(Frontier, Depth, Acc) when Depth =< 0; Frontier =:= [] ->
+    reversed(Acc);
+expand(Frontier, Depth, Acc0) ->
+    {Next, Acc} = lists:foldl(fun visit/2, {[], Acc0}, Frontier),
+    expand(lists:reverse(Next), Depth - 1, Acc).
+
+reversed({Order, Hidden, Ties}) -> {lists:reverse(Order), Hidden, Ties}.
+
+visit(Pid, {Next, {Order, Hidden, Ties}}) when node(Pid) =:= node() ->
+    {Neighbors, PidTies} = ties(Pid),
+    Kept = lists:sublist(Neighbors, 50),
+    {Added, Order1} = lists:foldl(
+        fun(N, {New, Seen}) ->
+            case lists:member(N, Seen) of
+                true -> {New, Seen};
+                false when length(Seen) >= 300 -> {New, Seen};
+                false -> {[N | New], [N | Seen]}
+            end
+        end,
+        {[], Order},
+        Kept),
+    Dropped = length(Neighbors) - length([N || N <- Kept, lists:member(N, Order1)]),
+    {lists:reverse(Added, Next), {Order1, Hidden#{Pid => Dropped}, PidTies ++ Ties}};
+visit(_Remote, Acc) ->
+    Acc.
+
+ties(Pid) ->
+    case erlang:process_info(Pid, [links, monitors, monitored_by]) of
+        undefined ->
+            {[], []};
+        [{links, Links0}, {monitors, Monitors0}, {monitored_by, By0}] ->
+            Links = [P || P <- Links0, is_pid(P)],
+            Monitors = [P || {process, M} <- Monitors0, P <- [monitored(M)], is_pid(P)],
+            By = [P || P <- By0, is_pid(P)],
+            Ties = [{link, Pid, P} || P <- Links] ++ [{monitor, Pid, P} || P <- Monitors]
+                ++ [{monitor, P, Pid} || P <- By],
+            {lists:usort(Links ++ Monitors ++ By) -- [Pid], Ties}
+    end.
+
+monitored({Name, Node}) when Node =:= node() -> whereis(Name);
+monitored(Target) -> Target.
+
+tie_edge({link, A, B}) -> undirected(pid_text(A), pid_text(B), link);
+tie_edge({monitor, From, To}) -> #{from => pid_text(From), to => pid_text(To), kind => monitor}.
+
+process_vertex(Pid, Rank, Hidden) ->
+    Id = pid_text(Pid),
+    Info = case node(Pid) =:= node() of
+        true -> erlang:process_info(Pid, [registered_name, initial_call, message_queue_len]);
+        false -> undefined
+    end,
+    {Label, Mailbox} = case Info of
+        undefined -> {Id, nil};
+        _ -> {name(Pid, Info), proplists:get_value(message_queue_len, Info)}
+    end,
+    #{id => Id, label => Label, rank => Rank, pid => Id,
+      info => #{kind => process, mailbox => Mailbox, hidden => Hidden}}.
+
+undirected(A, B, Kind) when A > B -> undirected(B, A, Kind);
+undirected(A, B, Kind) -> #{from => A, to => B, kind => Kind}.
+
+timed(Fun) ->
+    case timer:tc(Fun) of
+        {_, {error, _} = Error} -> Error;
+        {Micros, Graph} -> Graph#{cost_us => Micros}
+    end.
+
 parse_pid(Text) when is_binary(Text) ->
     try list_to_pid(binary_to_list(Text)) of
         Pid when node(Pid) =:= node() -> Pid;
@@ -131,9 +498,11 @@ name(Pid, Info) ->
 %% proc_lib and Elixir record the real entry point in the dictionary, since every such
 %% process starts in proc_lib:init_p/5.
 initial_call(Pid, Default) ->
-    case catch erlang:process_info(Pid, {dictionary, '$initial_call'}) of
+    try erlang:process_info(Pid, {dictionary, '$initial_call'}) of
         {{dictionary, '$initial_call'}, {M, F, A}} -> {M, F, A};
         _ -> Default
+    catch
+        error:badarg -> Default
     end.
 
 pids_text(Pids) ->
