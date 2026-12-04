@@ -196,7 +196,7 @@ fn report_failed_returns_at_once_and_the_worker_rolls_back() {
 
     let lock = beamarium_servers::install::lock(&f.dir.join("servers")).unwrap();
     let started = Instant::now();
-    servers.report_failed(ServerKind::Expert, v("0.2.5"));
+    servers.report_failed(ServerKind::Expert, Some(v("0.2.5")));
     assert!(
         started.elapsed() < Duration::from_millis(50),
         "the caller never waits on the install lock"

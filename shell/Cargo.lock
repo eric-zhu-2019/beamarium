@@ -468,6 +468,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "beamarium-app"
 version = "0.1.0"
 dependencies = [
+ "beamarium-lsp",
  "beamarium-protocol",
  "beamarium-servers",
  "futures",
@@ -485,9 +486,22 @@ name = "beamarium-drive"
 version = "0.1.0"
 dependencies = [
  "beamarium-servers",
+ "libc",
  "serde_json",
  "tiny_http",
  "ureq",
+]
+
+[[package]]
+name = "beamarium-lsp"
+version = "0.1.0"
+dependencies = [
+ "beamarium-protocol",
+ "beamarium-servers",
+ "libc",
+ "lsp-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

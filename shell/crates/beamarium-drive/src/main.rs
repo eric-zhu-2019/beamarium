@@ -2,6 +2,7 @@
 //! and a fake release server for live checks.
 
 mod fake_releases;
+mod perf_lsp;
 mod perf_servers;
 mod servers;
 
@@ -21,10 +22,11 @@ commands:
   click <x> <y>                   window coordinates, as `query regions` reports them
   resize <width> <height>
   query <what>                    status, title, notice, regions, projects, core_pid,
-                                  socket_dir, actions, servers, prompt, settings, frames,
-                                  paints, or state
+                                  socket_dir, actions, servers, lsp, prompt, settings,
+                                  frames, paints, or state
   press <server> <button>         server expert or elp; button download, use-my-own,
-                                  check-now, retry, restart-to-update, choose-binary
+                                  check-now, retry, restart-to-update, choose-binary,
+                                  view-log, restart
   set-source <server> <source>    managed, pinned:<version>, path:<file>, or path:
   set-channel <server> <channel>  stable or nightly
   frames start|stop               time every frame and main-thread stalls; read with
@@ -38,6 +40,7 @@ commands:
   sleep <ms>
   run <scenario>                  run a file of these commands, one per line, # for comments
   run perf-servers [...]          the E2a perf probe; needs no --socket
+  run perf-lsp-ready [...]        the E2 perf probe; needs no --socket
 
 without --socket:
   servers <install|check|report-failed|state> ...
@@ -50,6 +53,7 @@ fn main() -> ExitCode {
         ["servers", rest @ ..] => Some(servers::main(rest)),
         ["fake-releases", rest @ ..] => Some(fake_releases::main(rest)),
         ["run", "perf-servers", rest @ ..] => Some(perf_servers::main(rest)),
+        ["run", "perf-lsp-ready", rest @ ..] => Some(perf_lsp::main(rest)),
         _ => None,
     };
     if let Some(result) = socketless {

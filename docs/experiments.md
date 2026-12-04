@@ -77,9 +77,33 @@ Read from the GitHub API.
 
 **Decision.** Beamarium downloads and updates both servers itself, picks the ELP build that matches the project's OTP, and verifies each download against its digest.
 
+## Language servers at work
+
+Expert 0.2.4 on `fixtures/toy_mix` and ELP 1.1.0 for OTP 29 on `fixtures/toy_rebar3`, driven over stdio. Medians of 3 to 5 runs, in ms. Code in `spikes/p2-lsp/`.
+
+| Measure | Expert cold | Expert warm | ELP |
+|---|---|---|---|
+| Spawn to `initialize` reply | 575 | 474 | 4.4 |
+| Spawn to first diagnostics | 29,607 | 6,682 | 962 |
+| Hover | 6.2 | 6.6 | 2.6 |
+| Completion | 33.7 | 33.5 | 0.8 |
+| Definition | 1.0 | 1.0 | 0.2 |
+| References | 1.1 | 1.0 | 8.9 |
+| Document symbols | 0.9 | 0.9 | 0.1 |
+| Formatting | 1.2 | 1.2 | Not supported |
+| Edit to error diagnostic | 102 | 102 | 1.1 |
+
+Expert works on Elixir 1.20.5 with OTP 29, which its docs do not list. Every feature above returned a useful result in every run. Cold means no engine cache. Expert spends 25 s compiling its engine for each Elixir and ERTS pair, then caches it. Warm, 3.7 s still goes to preparing the cached engine.
+
+ELP has no formatter and answers formatting with `unknown request`. It keeps no cache, so cold and warm are the same. It runs rebar3 to load the project and still works on this project without it.
+
+Neither server needs initialization options. Expert writes `.expert/` into the project. Its first engine build connected to a Fastly address, most likely to install Hex and rebar3. No server contacted github.com.
+
+**Decision.** Beamarium builds on both servers. A server is `Ready` when `initialize` replies, because both servers take documents and requests from then on. Expert's first diagnostics arrive about 6 s later. Erlang files get no formatting from ELP. The client answers every server request, including `workspace/configuration`.
+
 ## Not yet proven
 
-- Expert and ELP feature coverage and latency, and Expert on Elixir 1.20 with OTP 29. The E2 experiment checks these.
+- Expert under an Elixir 1.19 pin. Only Elixir 1.20.5 was installed.
 - Whether Gatekeeper blocks binaries Beamarium downloads. E2a checks this.
 - Zoom, pan, and click with a real pointer. The diagram was driven with synthetic input. E6 checks this.
 - Subprocess compile time on a real Phoenix project. E7 checks this.

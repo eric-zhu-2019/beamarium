@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 beamarium-servers.workspace = true
+libc = "0.2"
 serde_json.workspace = true
 tiny_http = "0.12"
 ureq = "3"

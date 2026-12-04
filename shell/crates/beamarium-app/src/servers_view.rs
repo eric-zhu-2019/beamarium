@@ -1,6 +1,6 @@
 //! The servers' status items, the first-download prompt, and the Servers section of Settings.
 
-use beamarium_app::servers::{Button as ItemButton, Item, SettingsRow};
+use beamarium_app::servers::{Button as ItemButton, SettingsRow};
 use beamarium_servers::settings::SourceSetting;
 use beamarium_servers::{Channel, ServerKind};
 use gpui::{
@@ -38,6 +38,12 @@ impl Workspace {
                 })
                 .detach();
             }
+            ItemButton::Restart => self.restart_clients(kind),
+            ItemButton::ViewLog => self.log_open = Some(kind),
+            ItemButton::RestartToUpdate => {
+                self.servers.press(kind, button);
+                self.restart_clients(kind);
+            }
             _ => self.servers.press(kind, button),
         }
         cx.notify();
@@ -61,10 +67,13 @@ fn press_button(kind: ServerKind, button: ItemButton, cx: &mut Context<Workspace
 }
 
 /// One status-bar item per server the workspace needs.
-pub fn status_items(items: &[Item], cx: &mut Context<Workspace>) -> Vec<Div> {
+pub fn status_items(
+    items: Vec<(ServerKind, String, &'static [ItemButton])>,
+    cx: &mut Context<Workspace>,
+) -> Vec<Div> {
     items
-        .iter()
-        .map(|item| {
+        .into_iter()
+        .map(|(kind, text, buttons)| {
             div()
                 .flex()
                 .items_center()
@@ -72,14 +81,49 @@ pub fn status_items(items: &[Item], cx: &mut Context<Workspace>) -> Vec<Div> {
                 .pl_2()
                 .border_l_1()
                 .border_color(cx.theme().border)
-                .child(item.text())
-                .children(
-                    item.buttons()
-                        .iter()
-                        .map(|b| press_button(item.kind, *b, cx).outline()),
-                )
+                .child(text)
+                .children(buttons.iter().map(|b| press_button(kind, *b, cx).outline()))
         })
         .collect()
+}
+
+/// The stopped server's reason and log tail, in the editor area.
+pub fn log_panel(kind: ServerKind, lines: Vec<String>, cx: &mut Context<Workspace>) -> Div {
+    let theme = cx.theme();
+    div()
+        .size_full()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .child(format!("{} log", kind.name()))
+                .child(
+                    Button::new("log-close")
+                        .label("Close")
+                        .xsmall()
+                        .outline()
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.log_open = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .children(lines.into_iter().map(|line| div().child(line))),
+        )
 }
 
 pub fn prompt_banner(kind: ServerKind, text: String, cx: &mut Context<Workspace>) -> Div {

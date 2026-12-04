@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 
 use beamarium_app::core_client::{Backoff, CoreClient, CoreCommand, CoreStatus, CoreUpdate};
 use beamarium_app::log_milestone;
-use beamarium_app::servers::Servers;
+use beamarium_app::servers::{Button as ItemButton, Servers};
+use beamarium_lsp::{Binary, Config, Host, LspClient, Status as LspStatus};
 use beamarium_protocol::{Project, ProjectKind};
-use beamarium_servers::{ServerKind, Settings};
+use beamarium_servers::{Resolved, ServerKind, Settings};
 use futures::StreamExt as _;
+use futures::channel::mpsc::UnboundedSender;
 use gpui::{
     App, AppContext as _, Bounds, Context, Div, IntoElement, ParentElement as _, Pixels, Render,
     SharedString, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
@@ -72,7 +74,15 @@ pub struct Workspace {
     pub projects: Option<Vec<Project>>,
     pub core: Arc<CoreClient>,
     pub servers: Arc<Servers>,
+    /// One language server per server kind and project root.
+    pub clients: BTreeMap<(ServerKind, PathBuf), LspClient>,
+    /// Each project's toolchain environment, from the core.
+    envs: BTreeMap<PathBuf, BTreeMap<String, String>>,
+    /// Wakes the UI after a server item or a client changes.
+    changed: UnboundedSender<()>,
     pub settings_open: bool,
+    /// The server whose log the editor area shows.
+    pub log_open: Option<ServerKind>,
     /// Frame intervals and main-thread stalls while the automation socket's frame timer runs.
     pub frames: Option<FrameStats>,
     /// Which `frames start` the running stall timer belongs to.
@@ -177,12 +187,10 @@ impl Workspace {
             }
             CoreUpdate::Workspace(projects) => {
                 for project in &projects {
-                    match project.kind {
-                        ProjectKind::Mix | ProjectKind::Umbrella => {
-                            self.servers.need(ServerKind::Expert, None)
-                        }
-                        ProjectKind::Rebar3 => self.core.toolchain_env(project.path.clone()),
+                    if matches!(project.kind, ProjectKind::Mix | ProjectKind::Umbrella) {
+                        self.servers.need(ServerKind::Expert, None);
                     }
+                    self.core.toolchain_env(project.path.clone());
                 }
                 self.projects = Some(projects);
             }
@@ -195,6 +203,76 @@ impl Workspace {
                 if rebar3 {
                     self.servers.need(ServerKind::Elp, toolchain.otp_major);
                 }
+                self.envs.insert(toolchain.project, toolchain.env);
+            }
+        }
+        self.sync_clients();
+    }
+
+    /// Starts a client for each project server whose binary is in place and whose toolchain
+    /// is known, and restarts a stopped client once a rollback put a different binary in
+    /// place. Safe to call after any change.
+    pub fn sync_clients(&mut self) {
+        let items = self.servers.items();
+        for project in self.projects.iter().flatten() {
+            let Some(env) = self.envs.get(&project.path) else {
+                continue;
+            };
+            for server in beamarium_lsp::servers::for_project(project.kind) {
+                let kind = server.kind;
+                if !items.iter().any(|i| i.kind == kind && i.usable()) {
+                    continue;
+                }
+                let key = (kind, project.path.clone());
+                match self.clients.get(&key) {
+                    None => {
+                        let config = Config::new(server, project.path.clone(), env.clone());
+                        let host = AppHost {
+                            kind,
+                            servers: self.servers.clone(),
+                            changed: self.changed.clone(),
+                        };
+                        self.clients.insert(key, LspClient::start(config, host));
+                    }
+                    Some(client) if matches!(client.status(), LspStatus::Failed { .. }) => {
+                        let now = self.servers.resolve(kind).and_then(|r| match r {
+                            Resolved::Ready { exe, .. } | Resolved::Own { exe } => Some(exe),
+                            _ => None,
+                        });
+                        if now.is_some() && now != client.binary().map(|b| b.exe) {
+                            client.restart();
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    /// The first client of `kind`, which the status item reports.
+    pub fn client(&self, kind: ServerKind) -> Option<&LspClient> {
+        self.clients
+            .iter()
+            .find_map(|((k, _), client)| (*k == kind).then_some(client))
+    }
+
+    /// Each status item's text and buttons, with its running server folded in.
+    pub fn shown_items(&self) -> Vec<(ServerKind, String, &'static [ItemButton])> {
+        self.servers
+            .items()
+            .iter()
+            .map(|item| {
+                let lsp = self.client(item.kind).map(LspClient::status);
+                let (text, buttons) = item.shown(lsp.as_ref());
+                (item.kind, text, buttons)
+            })
+            .collect()
+    }
+
+    pub fn restart_clients(&self, kind: ServerKind) {
+        for ((k, _), client) in &self.clients {
+            if *k == kind {
+                client.restart();
             }
         }
     }
@@ -220,7 +298,20 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.regions.borrow_mut().clear();
-        let editor_content = if self.settings_open {
+        let editor_content = if let Some(kind) = self.log_open {
+            let lines = self
+                .client(kind)
+                .map(|c| match c.status() {
+                    LspStatus::Failed { reason, .. } => {
+                        let mut lines = vec![reason];
+                        lines.extend(c.log());
+                        lines
+                    }
+                    _ => c.log(),
+                })
+                .unwrap_or_default();
+            Some(servers_view::log_panel(kind, lines, cx))
+        } else if self.settings_open {
             Some(servers_view::settings_panel(
                 self.servers.settings_rows(),
                 cx,
@@ -229,7 +320,7 @@ impl Render for Workspace {
             self.prompt()
                 .map(|(kind, text)| servers_view::prompt_banner(kind, text, cx))
         };
-        let server_items = servers_view::status_items(&self.servers.items(), cx);
+        let server_items = servers_view::status_items(self.shown_items(), cx);
         let theme = cx.theme();
         let heading = |text: &'static str| {
             div()
@@ -386,19 +477,15 @@ fn main() {
         let core = Arc::new(core);
         eprintln!("beamarium: socket_dir {}", core.socket_dir().display());
 
+        let core_for_quit = core.clone();
         let restart_core = core.clone();
         cx.on_action(move |_: &RestartCore, _| restart_core.restart());
-        let quit_core = core.clone();
-        cx.on_app_quit(move |_| {
-            quit_core.shutdown();
-            async {}
-        })
-        .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let data_dir = beamarium_servers::data_dir();
         eprintln!("beamarium: data_dir {}", data_dir.display());
         let (servers_tx, mut servers_changed) = futures::channel::mpsc::unbounded();
+        let changed = servers_tx.clone();
         let servers = Servers::new(
             beamarium_servers::default_store,
             Settings::load(data_dir.join("settings.json")),
@@ -426,7 +513,11 @@ fn main() {
                         projects: None,
                         core,
                         servers,
+                        clients: BTreeMap::new(),
+                        envs: BTreeMap::new(),
+                        changed,
                         settings_open: false,
+                        log_open: None,
                         frames: None,
                         frames_generation: 0,
                         paints: 0,
@@ -440,6 +531,23 @@ fn main() {
             .expect("open the workspace window");
         let workspace = workspace.expect("the window builder ran");
         cx.activate(true);
+
+        let quit_core = core_for_quit;
+        let ws = workspace.clone();
+        cx.on_app_quit(move |cx| {
+            quit_core.shutdown();
+            let clients = ws.update(cx, |ws, _| std::mem::take(&mut ws.clients));
+            // Each drop stops its server and waits up to a second, so stop them together.
+            let stops: Vec<_> = clients
+                .into_values()
+                .map(|client| std::thread::spawn(move || drop(client)))
+                .collect();
+            for stop in stops {
+                let _ = stop.join();
+            }
+            async {}
+        })
+        .detach();
 
         let ws = workspace.clone();
         cx.spawn(async move |cx| {
@@ -462,7 +570,10 @@ fn main() {
         cx.spawn(async move |cx| {
             while servers_changed.next().await.is_some() {
                 let applied = window.update(cx, |_, window, cx| {
-                    ws.update(cx, |_, cx| cx.notify());
+                    ws.update(cx, |ws, cx| {
+                        ws.sync_clients();
+                        cx.notify();
+                    });
                     window.refresh();
                 });
                 if applied.is_err() {
@@ -514,4 +625,30 @@ fn adopt_default_themes(cx: &mut App) {
     theme.light_theme = light;
     theme.dark_theme = dark;
     Theme::change(ThemeMode::Light, None, cx);
+}
+
+/// Connects one `LspClient` to the server store and the UI.
+struct AppHost {
+    kind: ServerKind,
+    servers: Arc<Servers>,
+    changed: UnboundedSender<()>,
+}
+
+impl Host for AppHost {
+    fn binary(&self) -> Result<Binary, String> {
+        let resolved = self
+            .servers
+            .resolve(self.kind)
+            .ok_or_else(|| format!("no {} binary chosen", self.kind.name()))?;
+        Binary::from_resolved(resolved)
+    }
+
+    fn status(&self, _: &LspStatus) {
+        let _ = self.changed.unbounded_send(());
+    }
+
+    fn report_failed(&self, binary: &Binary) {
+        self.servers
+            .report_failed(self.kind, binary.version.clone());
+    }
 }

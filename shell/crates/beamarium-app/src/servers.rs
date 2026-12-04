@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use beamarium_lsp::Status as LspStatus;
 use beamarium_servers::settings::SourceSetting;
 use beamarium_servers::{
     Channel, CheckError, Checked, Choice, Reported, Resolved, ServerId, ServerKind, Settings,
@@ -89,16 +90,22 @@ pub enum Button {
     RestartToUpdate,
     ChooseBinary,
     CheckNow,
+    /// Shows the stopped server's log.
+    ViewLog,
+    /// Starts a stopped server again.
+    Restart,
 }
 
 impl Button {
-    pub const ALL: [Button; 6] = [
+    pub const ALL: [Button; 8] = [
         Button::Download,
         Button::UseMyOwn,
         Button::Retry,
         Button::RestartToUpdate,
         Button::ChooseBinary,
         Button::CheckNow,
+        Button::ViewLog,
+        Button::Restart,
     ];
 
     pub fn key(self) -> &'static str {
@@ -109,6 +116,8 @@ impl Button {
             Button::RestartToUpdate => "restart-to-update",
             Button::ChooseBinary => "choose-binary",
             Button::CheckNow => "check-now",
+            Button::ViewLog => "view-log",
+            Button::Restart => "restart",
         }
     }
 
@@ -120,6 +129,8 @@ impl Button {
             Button::RestartToUpdate => "Restart to update",
             Button::ChooseBinary => "Choose binary",
             Button::CheckNow => "Check now",
+            Button::ViewLog => "View log",
+            Button::Restart => "Restart",
         }
     }
 
@@ -224,6 +235,34 @@ impl Item {
         }
     }
 
+    /// Whether a binary is in place to run.
+    pub fn usable(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Installed { .. }
+                | Status::UpdateReady { .. }
+                | Status::RolledBack { .. }
+                | Status::Own { .. }
+        )
+    }
+
+    /// The text and buttons with the running server's status folded in. An install's news,
+    /// an update ready or a rollback, stays until the server stops.
+    pub fn shown(&self, lsp: Option<&LspStatus>) -> (String, &'static [Button]) {
+        let plain = matches!(self.status, Status::Installed { .. } | Status::Own { .. });
+        match lsp {
+            Some(status @ LspStatus::Failed { .. }) if self.usable() => (
+                status.text(self.kind.name()),
+                &[Button::ViewLog, Button::Restart],
+            ),
+            Some(status @ LspStatus::Restarting(_)) if self.usable() => {
+                (status.text(self.kind.name()), &[])
+            }
+            Some(status) if plain => (status.text(self.kind.name()), &[]),
+            _ => (self.text(), self.buttons()),
+        }
+    }
+
     /// The first-download prompt, while it is up.
     pub fn prompt(&self) -> Option<String> {
         let Status::Prompt { version, size } = &self.status else {
@@ -260,7 +299,7 @@ enum Cmd {
     Recheck,
     /// The running server would restart here; for now the item just picks up `current`.
     Restart,
-    ReportFailed(Version),
+    ReportFailed(Option<Version>),
 }
 
 type MakeStore = Box<dyn FnOnce() -> Option<Store> + Send>;
@@ -483,8 +522,9 @@ impl Servers {
             Button::UseMyOwn => self.set_source(kind, SourceSetting::Path(None)),
             Button::Retry | Button::CheckNow => self.send(kind, Cmd::Check),
             Button::RestartToUpdate => self.send(kind, Cmd::Restart),
-            // The view opens a file picker and calls `set_source` with the answer.
-            Button::ChooseBinary => {}
+            // The view opens a file picker and calls `set_source` with the answer; the
+            // workspace owns the running servers.
+            Button::ChooseBinary | Button::ViewLog | Button::Restart => {}
         }
     }
 
@@ -498,11 +538,23 @@ impl Servers {
         self.send(kind, Cmd::Check);
     }
 
-    /// Reports that the server reached `Failed` running `version`. Returns at once: the store
-    /// call waits on the install lock, so it runs on the server's worker thread, never on the
-    /// caller's. The item shows the rollback, or the failure for a pinned or own binary.
-    pub fn report_failed(&self, kind: ServerKind, version: Version) {
+    /// Reports that the server reached `Failed` running `version`, `None` for the user's own
+    /// binary. Returns at once: the store call waits on the install lock, so it runs on the
+    /// server's worker thread, never on the caller's. The item shows the rollback, or the
+    /// failure for a pinned or own binary.
+    pub fn report_failed(&self, kind: ServerKind, version: Option<Version>) {
         self.send(kind, Cmd::ReportFailed(version));
+    }
+
+    /// The binary the item's server runs under the saved source, or `None` before the
+    /// workspace needs it or a source is chosen. The first call builds the store, so call it
+    /// off the UI thread or once the item is usable.
+    pub fn resolve(&self, kind: ServerKind) -> Option<Resolved> {
+        let id = self.shared.item(kind)?.id?;
+        let Choice::Use(source) = self.shared.settings.lock().unwrap().choice(kind) else {
+            return None;
+        };
+        Some(self.shared.store()?.resolve(id, &source))
     }
 
     pub fn settings_rows(&self) -> Vec<SettingsRow> {
@@ -773,8 +825,14 @@ impl Worker {
         self.set(status);
     }
 
-    fn report_failed(&mut self, store: &Store, id: ServerId, version: Version) {
+    fn report_failed(&mut self, store: &Store, id: ServerId, version: Option<Version>) {
         let Choice::Use(source) = self.choice() else {
+            return;
+        };
+        let Some(version) = version else {
+            if let Source::Path(exe) = source {
+                self.set(Status::OwnFailed { exe });
+            }
             return;
         };
         let status = match store.report_failed(id, &source, &version) {
@@ -990,6 +1048,56 @@ mod tests {
             })
             .is_empty()
         );
+    }
+
+    #[test]
+    fn the_running_server_shows_through_a_plain_install() {
+        let installed = item(
+            ServerId::Expert,
+            Status::Installed {
+                version: v("0.2.4"),
+            },
+        );
+        let failed = LspStatus::Failed {
+            reason: "exited 6 times in 180 s".into(),
+            log_tail: vec![],
+        };
+        let cases: [(&Item, Option<&LspStatus>, &str, &[Button]); 6] = [
+            (
+                &installed,
+                Some(&LspStatus::Starting),
+                "Expert starting",
+                &[],
+            ),
+            (&installed, Some(&LspStatus::Ready), "Expert ready", &[]),
+            (
+                &installed,
+                Some(&LspStatus::Restarting(1)),
+                "Expert restarting (1)",
+                &[],
+            ),
+            (
+                &installed,
+                Some(&failed),
+                "Expert stopped",
+                &[Button::ViewLog, Button::Restart],
+            ),
+            (&installed, None, "Expert 0.2.4 installed", &[]),
+            (
+                &item(
+                    ServerId::Expert,
+                    Status::UpdateReady {
+                        version: v("0.2.5"),
+                    },
+                ),
+                Some(&LspStatus::Ready),
+                "Expert 0.2.5 ready",
+                &[Button::RestartToUpdate],
+            ),
+        ];
+        for (item, lsp, text, buttons) in cases {
+            assert_eq!(item.shown(lsp), (text.to_string(), buttons), "{lsp:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,28 @@
+[package]
+name = "beamarium-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+autotests = false
+
+[dependencies]
+beamarium-protocol.workspace = true
+beamarium-servers.workspace = true
+libc = "0.2"
+lsp-types = "=0.97.0"
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "fake_lsp"
+path = "tests/fake_lsp.rs"
+test = false
+
+[[test]]
+name = "client"
+path = "tests/client.rs"
+
+[[test]]
+name = "wire"
+path = "tests/wire.rs"

@@ -234,20 +234,43 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
     };
     let projects = || serde_json::to_value(&ws.projects).expect("projects serialize");
     let servers = || {
+        let shown = ws.shown_items();
         let items: Vec<_> = ws
             .servers
             .items()
             .iter()
-            .map(|item| {
+            .zip(shown)
+            .map(|(item, (_, text, buttons))| {
                 json!({
                     "server": item.kind.key(),
                     "id": item.id.map(|id| id.to_string()),
-                    "text": item.text(),
-                    "buttons": item.buttons().iter().map(|b| b.key()).collect::<Vec<_>>(),
+                    "text": text,
+                    "buttons": buttons.iter().map(|b| b.key()).collect::<Vec<_>>(),
                 })
             })
             .collect();
         json!(items)
+    };
+    let lsp = || {
+        let clients: Vec<_> = ws
+            .clients
+            .iter()
+            .map(|((kind, root), client)| {
+                let status = client.status();
+                json!({
+                    "server": kind.key(),
+                    "root": root,
+                    "text": status.text(kind.name()),
+                    "reason": match status {
+                        beamarium_lsp::Status::Failed { reason, .. } => Some(reason),
+                        _ => None,
+                    },
+                    "pid": client.pid(),
+                    "exe": client.binary().map(|b| b.exe),
+                })
+            })
+            .collect();
+        json!(clients)
     };
     let prompt = || ws.prompt().map(|(_, text)| text).unwrap_or_default();
     let settings = || {
@@ -272,6 +295,7 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
         "notice" => return Ok(ws.notice().unwrap_or("").into()),
         "prompt" => return Ok(prompt()),
         "servers" => servers(),
+        "lsp" => lsp(),
         "settings" => settings(),
         "frames" => match ws.frames {
             Some(f) => json!({
@@ -303,6 +327,8 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
             "projects": projects(),
             "regions": regions(),
             "servers": servers(),
+            "lsp": lsp(),
+            "log_open": ws.log_open.map(|k| k.key()),
             "prompt": prompt(),
             "settings": settings(),
         }),
