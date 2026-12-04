@@ -1,10 +1,10 @@
 //! The E3 perf probe. Opens a file from the tree, then types 1,000 characters at 20 per
 //! second and reads each keystroke's latency to the next painted frame from the shell.
 //!
-//! Keys go through AppKit's event queue and gpui's `keyDown:` handler, as typing does, so
-//! the frame is drawn right after the key rather than at the display's next refresh. The
-//! probe also prints the main thread's own work per keystroke: dispatching it, then
-//! rendering and painting the frame that shows it.
+//! Keys go through `-[NSApplication sendEvent:]` and gpui's `keyDown:` handler, as typing
+//! does, so the frame is drawn right after the key rather than at the display's next
+//! refresh. The probe also prints the main thread's own work per keystroke: dispatching it,
+//! then rendering and painting the frame that shows it.
 
 use std::path::Path;
 use std::thread;

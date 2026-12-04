@@ -37,7 +37,7 @@ pub fn serve(
     })
     .detach();
     // A posted key's sample starts when gpui starts handling it, so a frame drawn while the
-    // key waits in AppKit's queue cannot close it. The paint that shows the key closes it.
+    // key waits for the main thread cannot close it. The paint that shows the key closes it.
     cx.intercept_keystrokes({
         let workspace = workspace.clone();
         move |_, _, cx| {
@@ -487,12 +487,18 @@ fn number(s: &str) -> Result<f32, String> {
     s.parse().map_err(|_| format!("not a number: {s:?}"))
 }
 
-/// Queues `keystroke` as a key down and key up in AppKit's event queue, so it reaches gpui
-/// the way typing does: through `keyDown:`, which draws the frame right after the key
-/// instead of at the display's next refresh. `dispatch_keystroke` skips that path.
+/// Queues `keystroke` as a key down and key up on the main dispatch queue, each handed to
+/// `-[NSApplication sendEvent:]`, so it reaches gpui the way typing does: through `keyDown:`,
+/// which draws the frame right after the key instead of at the display's next refresh.
+/// `dispatch_keystroke` skips that path.
+///
+/// `postEvent:atStart:` is not used: AppKit keeps a posted event in a queue that does not
+/// wake the main thread, so it waited for the next display refresh before gpui saw it. A key
+/// from the keyboard wakes the main thread when it arrives, and so does a dispatched block.
 fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{Encode, Encoding, class, msg_send};
+    use std::ffi::c_void;
 
     #[repr(C)]
     struct Point {
@@ -517,15 +523,31 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
     };
     let number = window_number(window)?;
     let chars = std::ffi::CString::new(chars).map_err(|e| e.to_string())?;
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+    extern "C" fn send(event: *mut c_void) {
+        let event = event.cast::<AnyObject>();
+        // SAFETY: `event` is the `NSEvent` retained below, sent once on the main thread
+        // outside any gpui update, then released.
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let _: () = msg_send![app, sendEvent: event];
+            let _: () = msg_send![event, release];
+        }
+    }
     // SAFETY: plain AppKit class methods and getters, called on the main thread with valid
-    // arguments. `postEvent:atStart:` copies nothing we free: the event is autoreleased and
-    // retained by the queue.
+    // arguments. Each event is retained until `send` has sent it.
     unsafe {
         let string_class: &AnyClass = class!(NSString);
         let chars: *mut AnyObject = msg_send![string_class, stringWithUTF8String: chars.as_ptr()];
         let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
         let now: f64 = msg_send![info, systemUptime];
-        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         // NSEventTypeKeyDown and NSEventTypeKeyUp.
         for kind in [10u64, 11] {
             let event: *mut AnyObject = msg_send![
@@ -544,7 +566,8 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
             if event.is_null() {
                 return Err("AppKit made no key event".into());
             }
-            let _: () = msg_send![app, postEvent: event, atStart: Bool::NO];
+            let event: *mut AnyObject = msg_send![event, retain];
+            dispatch_async_f(&raw const _dispatch_main_q, event.cast(), send);
         }
     }
     Ok(())

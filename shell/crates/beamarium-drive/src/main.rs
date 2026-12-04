@@ -21,8 +21,8 @@ commands:
   wait-ready [--timeout <secs>]   wait for `Core connected`, then print `ready core=up`
   dispatch <action>               e.g. beamarium::RestartCore, beamarium::Quit
   key <keystroke>                 e.g. cmd-q
-  post-key <key>                  queue a key without modifiers through AppKit, as typing
-                                  does, so the frame draws right after it
+  post-key <key>                  send a key without modifiers through AppKit's sendEvent:,
+                                  as typing does, so the frame draws right after it
   click <x> <y>                   window coordinates, as `query regions` reports them
   click-tree <path>               click the tree row of a path relative to the folder
   open <path>                     open a file as a tree click would, without the mouse
