@@ -7,3 +7,5 @@ erl_crash.dump
 .elixir_ls/
 .expert/
 .beamarium/
+.e1-evidence/
+/core/tmp/

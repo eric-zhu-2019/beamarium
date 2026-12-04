@@ -1,0 +1,14 @@
+[package]
+name = "beamarium-drive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "beamarium-drive"
+path = "src/main.rs"
+
+[[bin]]
+name = "perf_boot"
+path = "src/bin/perf_boot.rs"
