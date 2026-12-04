@@ -9,7 +9,10 @@ defmodule Beamarium.ProtocolFixturesTest do
     files = Path.wildcard(Path.join(@fixtures, "*.json"))
 
     assert Enum.map(files, &Path.basename/1) ==
-             ~w(hello.json open_workspace.json toolchain.json toolchain_env.json workspace.json)
+             ~w(hello.json node_attach.json node_booting.json node_exited.json node_lost.json
+                node_refused.json node_start.json node_stop.json node_stopped.json node_up.json
+                open_workspace.json proc_detail.json proc_list.json proc_view.json procs.json
+                toolchain.json toolchain_env.json workspace.json)
 
     for file <- files do
       bytes = File.read!(file)
@@ -37,6 +40,19 @@ defmodule Beamarium.ProtocolFixturesTest do
     for major <- [-1, 256, 1.5, "29"] do
       assert {:error, {:bad_message, _}} = Protocol.decode(frame.(major)), inspect(major)
     end
+  end
+
+  test "a node message with a field of the wrong type is an error" do
+    good = File.read!(Path.join(@fixtures, "procs.json")) |> JSON.decode!()
+
+    for {key, bad} <- [{"limit", -1}, {"sort", "size"}, {"node", 7}, {"id", "1"}] do
+      frame = JSON.encode!(Map.put(good, key, bad))
+      assert {:error, {:bad_message, _}} = Protocol.decode(frame), key
+    end
+
+    up = File.read!(Path.join(@fixtures, "node_up.json")) |> JSON.decode!()
+    frame = JSON.encode!(put_in(up, ["state", "state"], "sleeping"))
+    assert {:error, {:bad_message, _}} = Protocol.decode(frame)
   end
 
   test "a frame of an unknown type is an error, not a crash" do

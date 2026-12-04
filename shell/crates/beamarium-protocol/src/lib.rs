@@ -22,6 +22,38 @@ pub enum ToCore {
         id: u64,
         project: PathBuf,
     },
+    /// Starts `project`'s managed node with extra emulator `flags`. Status arrives as `node`.
+    NodeStart {
+        id: u64,
+        project: PathBuf,
+        flags: Vec<String>,
+    },
+    /// Attaches `project` to a node someone else started. A `name` without `@` is on this host.
+    NodeAttach {
+        id: u64,
+        project: PathBuf,
+        name: String,
+        cookie: String,
+    },
+    /// Stops a managed node, or detaches from an attached one.
+    NodeStop {
+        id: u64,
+        project: PathBuf,
+    },
+    /// Asks for the top `limit` processes of `node`, which must still be `project`'s node.
+    Procs {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        sort: ProcSort,
+        limit: u32,
+    },
+    ProcDetail {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        pid: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +74,32 @@ pub enum ToShell {
         env: BTreeMap<String, String>,
         otp_major: Option<u8>,
     },
+    /// `project`'s node changed state. Sent on every change and once per project after
+    /// `open_workspace`.
+    Node {
+        project: PathBuf,
+        state: NodeState,
+    },
+    /// The reply to `procs`. `error` is set, and `rows` empty, when the node could not answer.
+    ProcList {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        sort: ProcSort,
+        total: u64,
+        rows: Vec<ProcRow>,
+        error: Option<String>,
+    },
+    /// The reply to `proc_detail`. `detail` is `None` when the process is gone or the node
+    /// could not answer, and `error` says which.
+    ProcView {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        pid: String,
+        detail: Option<Box<ProcInfo>>,
+        error: Option<String>,
+    },
     /// A message type this shell does not know, from a newer core. The shell skips it.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -61,6 +119,80 @@ pub enum ProjectKind {
     Mix,
     Umbrella,
     Rebar3,
+}
+
+/// A project node's lifecycle. `managed` nodes were started by Beamarium; the others were
+/// attached by name and never get hot-loaded code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum NodeState {
+    Stopped,
+    /// Starting or attaching. A managed node stays here until its applications have started.
+    Booting {
+        node: String,
+        managed: bool,
+    },
+    /// `boot_ms` is how long the project took to boot, for a node this core started.
+    Up {
+        node: String,
+        managed: bool,
+        otp_release: String,
+        boot_ms: Option<u64>,
+    },
+    /// The connection dropped while the node's OS process still runs. `since_ms` is Unix time.
+    Lost {
+        node: String,
+        managed: bool,
+        since_ms: u64,
+    },
+    /// The node's OS process ended. `status` is its exit status when the core saw it.
+    Exited {
+        node: String,
+        status: Option<i32>,
+        log_tail: Vec<String>,
+    },
+    /// Attaching failed, for example on a wrong cookie.
+    Refused {
+        node: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcSort {
+    Memory,
+    Mailbox,
+    Reductions,
+}
+
+/// One process, rendered on the node. `name` is the registered name, else the initial call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcRow {
+    pub pid: String,
+    pub name: String,
+    pub current: String,
+    pub memory: u64,
+    pub mailbox: u64,
+    pub reductions: u64,
+}
+
+/// One process in detail. `state` is the rendered OTP state, cut to a size limit on the node.
+/// `state_note` says why there is no state, or that it was cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcInfo {
+    pub pid: String,
+    pub name: String,
+    pub status: String,
+    pub memory: u64,
+    pub mailbox: u64,
+    pub reductions: u64,
+    pub current: String,
+    pub initial_call: String,
+    pub links: Vec<String>,
+    pub monitors: Vec<String>,
+    pub state: Option<String>,
+    pub state_note: Option<String>,
 }
 
 /// Compact JSON with object keys sorted, the same bytes Elixir's `JSON.encode!/1` gives

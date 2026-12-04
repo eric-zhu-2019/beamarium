@@ -22,6 +22,7 @@ use gpui_component::input::RopeExt as _;
 use serde_json::json;
 
 use crate::Workspace;
+use crate::runtime::PanelButton;
 
 type Request = (String, mpsc::Sender<String>);
 
@@ -319,6 +320,66 @@ fn execute(
             });
             Ok(next.to_string())
         }
+        ["runtime", "fill", name, cookie] => {
+            let panel = workspace.read(cx).runtime.clone();
+            panel.update(cx, |panel, cx| panel.fill_attach(name, cookie, window, cx));
+            Ok("ok".into())
+        }
+        ["runtime", "select", who] => {
+            let panel = workspace.read(cx).runtime.read(cx);
+            let pid = panel
+                .model
+                .list
+                .iter()
+                .flat_map(|l| l.rows.iter())
+                .find(|r| r.name == *who || r.pid == *who)
+                .map(|r| r.pid.clone())
+                .ok_or_else(|| format!("no process {who:?} in the list"))?;
+            click_runtime(window, workspace, &format!("runtime_row_{pid}"), cx)
+        }
+        // The same handlers as the clicks above, for a window that is not drawing, such as
+        // behind a locked screen, where no button has painted bounds to click.
+        ["runtime", "press", button] => {
+            let button = match *button {
+                "start" => PanelButton::Start,
+                "attach" => PanelButton::Attach,
+                "stop" => PanelButton::Stop,
+                "detach" => PanelButton::Detach,
+                _ => return Err(format!("no runtime button {button:?}")),
+            };
+            let panel = workspace.read(cx).runtime.clone();
+            panel.update(cx, |panel, cx| panel.press(button, window, cx));
+            Ok("ok".into())
+        }
+        ["runtime", "pick", who] => {
+            let panel = workspace.read(cx).runtime.clone();
+            let pid = panel
+                .read(cx)
+                .model
+                .list
+                .iter()
+                .flat_map(|l| l.rows.iter())
+                .find(|r| r.name == *who || r.pid == *who)
+                .map(|r| r.pid.clone())
+                .ok_or_else(|| format!("no process {who:?} in the list"))?;
+            panel.update(cx, |panel, cx| panel.select(pid, cx));
+            Ok("ok".into())
+        }
+        ["runtime", "connect-now"] => {
+            let panel = workspace.read(cx).runtime.clone();
+            panel.update(cx, |panel, cx| panel.connect(cx));
+            Ok("ok".into())
+        }
+        ["runtime", "refresh-now"] => {
+            let panel = workspace.read(cx).runtime.clone();
+            panel.update(cx, |panel, cx| panel.refresh(cx));
+            Ok("ok".into())
+        }
+        ["runtime", "sort", key] => {
+            click_runtime(window, workspace, &format!("runtime_sort_{key}"), cx)
+        }
+        ["runtime", button] => click_runtime(window, workspace, &format!("runtime_{button}"), cx),
+        ["query", "runtime"] => Ok(runtime_state(workspace.read(cx), cx).to_string()),
         ["query", what] => query(what, window, workspace.read(cx), cx),
         _ => Err(format!("unknown command {line:?}")),
     }
@@ -480,6 +541,57 @@ fn parse_modifiers(words: &[&str]) -> Result<Modifiers, String> {
         }
     }
     Ok(modifiers)
+}
+
+/// Clicks a runtime panel button or row where it was last painted, if it is inside the
+/// panel's visible area.
+fn click_runtime(
+    window: &mut Window,
+    workspace: &Entity<Workspace>,
+    name: &str,
+    cx: &mut App,
+) -> Result<String, String> {
+    let ws = workspace.read(cx);
+    let bounds = ws.runtime.read(cx).regions.borrow().get(name).copied();
+    let bounds = bounds.ok_or_else(|| format!("{name} is not shown"))?;
+    let panel = ws.regions.borrow().get("runtime").copied();
+    if panel.is_some_and(|p| !p.contains(&bounds.center())) {
+        return Err(format!("{name} is scrolled out of view"));
+    }
+    click(window, bounds.center(), Modifiers::default(), cx);
+    Ok("ok".into())
+}
+
+fn runtime_state(ws: &Workspace, cx: &App) -> serde_json::Value {
+    let panel = ws.runtime.read(cx);
+    let model = &panel.model;
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    json!({
+        "project": model.project,
+        "status": model.status_text(),
+        "node_text": model.node_text(),
+        "state": model.known_state(),
+        "buttons": model.buttons().iter().map(|b| b.key()).collect::<Vec<_>>(),
+        "list": model.list.as_ref().map(|l| json!({
+            "node": l.node,
+            "sort": l.sort,
+            "total": l.total,
+            "count": l.rows.len(),
+            "error": l.error,
+            "rows": l.rows.iter().take(20).map(|r| json!({
+                "pid": r.pid, "name": r.name, "memory": r.memory, "mailbox": r.mailbox,
+            })).collect::<Vec<_>>(),
+        })),
+        "selected": model.selected,
+        "detail": model.detail.as_ref().map(|d| json!({
+            "pid": d.pid,
+            "info": d.info,
+            "error": d.error,
+        })),
+        "start_to_list_ms": panel.perf.start_to_list.map(ms),
+        "refreshes": panel.perf.refreshes.len(),
+        "last_refresh_ms": panel.perf.refreshes.back().copied().map(ms),
+    })
 }
 
 fn click(

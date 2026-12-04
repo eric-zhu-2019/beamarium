@@ -5,3 +5,5 @@ mise_erlang? =
     match?({out, 0} when out != "\n", System.cmd("mise", ["latest", "--installed", "erlang"]))
 
 ExUnit.start(exclude: if(mise_erlang?, do: [], else: [:mise]))
+
+Code.require_file("support/node_case.exs", __DIR__)

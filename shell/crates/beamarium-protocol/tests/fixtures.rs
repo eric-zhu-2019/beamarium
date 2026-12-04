@@ -4,7 +4,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use beamarium_protocol::{
-    Project, ProjectKind, ToCore, ToShell, decode, encode, read_frame, write_frame,
+    NodeState, ProcInfo, ProcRow, ProcSort, Project, ProjectKind, ToCore, ToShell, decode, encode,
+    read_frame, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -13,6 +14,11 @@ fn to_core_name(m: &ToCore) -> &'static str {
     match m {
         ToCore::OpenWorkspace { .. } => "open_workspace",
         ToCore::ToolchainEnv { .. } => "toolchain_env",
+        ToCore::NodeStart { .. } => "node_start",
+        ToCore::NodeAttach { .. } => "node_attach",
+        ToCore::NodeStop { .. } => "node_stop",
+        ToCore::Procs { .. } => "procs",
+        ToCore::ProcDetail { .. } => "proc_detail",
     }
 }
 
@@ -21,6 +27,16 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         ToShell::Hello { .. } => "hello",
         ToShell::Workspace { .. } => "workspace",
         ToShell::Toolchain { .. } => "toolchain",
+        ToShell::Node { state, .. } => match state {
+            NodeState::Stopped => "node_stopped",
+            NodeState::Booting { .. } => "node_booting",
+            NodeState::Up { .. } => "node_up",
+            NodeState::Lost { .. } => "node_lost",
+            NodeState::Exited { .. } => "node_exited",
+            NodeState::Refused { .. } => "node_refused",
+        },
+        ToShell::ProcList { .. } => "proc_list",
+        ToShell::ProcView { .. } => "proc_view",
         ToShell::Unknown => unreachable!("Unknown is never encoded"),
     }
 }
@@ -34,6 +50,34 @@ fn to_core_examples() -> Vec<ToCore> {
         ToCore::ToolchainEnv {
             id: 2,
             project: "/work/toy_rebar3".into(),
+        },
+        ToCore::NodeStart {
+            id: 3,
+            project: "/work/toy_mix".into(),
+            flags: vec!["+S".into(), "2".into()],
+        },
+        ToCore::NodeAttach {
+            id: 4,
+            project: "/work/toy_mix".into(),
+            name: "ext".into(),
+            cookie: "c".into(),
+        },
+        ToCore::NodeStop {
+            id: 5,
+            project: "/work/toy_mix".into(),
+        },
+        ToCore::Procs {
+            id: 6,
+            project: "/work/toy_mix".into(),
+            node: "beamarium_toy_mix_k3x9@localhost".into(),
+            sort: ProcSort::Memory,
+            limit: 100,
+        },
+        ToCore::ProcDetail {
+            id: 7,
+            project: "/work/toy_mix".into(),
+            node: "beamarium_toy_mix_k3x9@localhost".into(),
+            pid: "<0.215.0>".into(),
         },
     ]
 }
@@ -67,6 +111,83 @@ fn to_shell_examples() -> Vec<ToShell> {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .into(),
             otp_major: Some(29),
+        },
+    ]
+    .into_iter()
+    .chain(node_states().into_iter().map(|state| ToShell::Node {
+        project: "/work/toy_mix".into(),
+        state,
+    }))
+    .chain([
+        ToShell::ProcList {
+            id: 6,
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            sort: ProcSort::Mailbox,
+            total: 10_042,
+            rows: vec![ProcRow {
+                pid: "<0.215.0>".into(),
+                name: "ToyMix.Counter".into(),
+                current: "gen_server:loop/7".into(),
+                memory: 2_840,
+                mailbox: 0,
+                reductions: 61,
+            }],
+            error: None,
+        },
+        ToShell::ProcView {
+            id: 7,
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            pid: "<0.215.0>".into(),
+            detail: Some(Box::new(ProcInfo {
+                pid: "<0.215.0>".into(),
+                name: "ToyMix.Counter".into(),
+                status: "waiting".into(),
+                memory: 2_840,
+                mailbox: 0,
+                reductions: 61,
+                current: "gen_server:loop/7".into(),
+                initial_call: "ToyMix.Counter.init/1".into(),
+                links: vec!["<0.214.0>".into()],
+                monitors: vec![],
+                state: Some("0".into()),
+                state_note: None,
+            })),
+            error: None,
+        },
+    ])
+    .collect()
+}
+
+const NODE: &str = "beamarium_toy_mix_k3x9@localhost";
+
+fn node_states() -> Vec<NodeState> {
+    vec![
+        NodeState::Stopped,
+        NodeState::Booting {
+            node: NODE.into(),
+            managed: true,
+        },
+        NodeState::Up {
+            node: NODE.into(),
+            managed: true,
+            otp_release: "29".into(),
+            boot_ms: Some(812),
+        },
+        NodeState::Lost {
+            node: NODE.into(),
+            managed: false,
+            since_ms: 1_764_806_400_000,
+        },
+        NodeState::Exited {
+            node: NODE.into(),
+            status: Some(137),
+            log_tail: vec!["** (RuntimeError) boom".into()],
+        },
+        NodeState::Refused {
+            node: "ext@localhost".into(),
+            reason: "Connection refused. Check the cookie.".into(),
         },
     ]
 }

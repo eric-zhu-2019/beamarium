@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use beamarium_protocol::{Project, ToCore, ToShell, decode, read_frame, write_frame};
 
+pub use beamarium_protocol::{NodeState, ProcInfo, ProcRow, ProcSort};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreStatus {
     Starting,
@@ -41,6 +43,8 @@ pub enum CoreUpdate {
     Status(CoreStatus),
     Workspace(Vec<Project>),
     Toolchain(Toolchain),
+    /// A `node`, `proc_list`, or `proc_view` message, for the runtime panel.
+    Runtime(ToShell),
 }
 
 /// The environment to start a language server in for one project.
@@ -104,6 +108,7 @@ impl CoreCommand {
 
 pub struct CoreClient {
     events: Sender<Event>,
+    next_request: Arc<AtomicU64>,
     socket_dir: PathBuf,
     supervisor: Mutex<Option<JoinHandle<()>>>,
 }
@@ -121,6 +126,7 @@ impl CoreClient {
         let listener = UnixListener::bind(&socket)?;
         let (events, rx) = mpsc::channel();
         let generation = Arc::new(AtomicU64::new(0));
+        let next_request = Arc::new(AtomicU64::new(1));
 
         let accept_events = events.clone();
         let accept_generation = generation.clone();
@@ -136,12 +142,13 @@ impl CoreClient {
             generation,
             child: None,
             conn: None,
-            next_request: 1,
+            next_request: next_request.clone(),
             on_update: Box::new(on_update),
         };
         let handle = thread::spawn(move || supervisor.run(rx));
         Ok(CoreClient {
             events,
+            next_request,
             socket_dir,
             supervisor: Mutex::new(Some(handle)),
         })
@@ -160,6 +167,14 @@ impl CoreClient {
     /// connects is the cue to ask again.
     pub fn toolchain_env(&self, project: PathBuf) {
         let _ = self.events.send(Event::ToolchainEnv { project });
+    }
+
+    /// Sends the request `make` builds around a fresh id, and returns that id. A core that is
+    /// not connected drops it, and no reply comes.
+    pub fn request(&self, make: impl FnOnce(u64) -> ToCore) -> u64 {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let _ = self.events.send(Event::Send(make(id)));
+        id
     }
 
     /// Kills the core and removes the socket directory. Safe to call more than once.
@@ -245,6 +260,7 @@ enum Event {
     ToolchainEnv {
         project: PathBuf,
     },
+    Send(ToCore),
     Shutdown,
 }
 
@@ -421,7 +437,8 @@ struct Supervisor {
     /// The current core, unreaped until `kill` or its `Exited` event, so its pid is never reused.
     child: Option<Child>,
     conn: Option<(u64, UnixStream)>,
-    next_request: u64,
+    /// Shared with `CoreClient::request`, so every request id is unique.
+    next_request: Arc<AtomicU64>,
     on_update: Box<dyn FnMut(CoreUpdate) + Send>,
 }
 
@@ -503,6 +520,14 @@ impl Supervisor {
                 }));
                 None
             }
+            Event::Message {
+                conn,
+                msg:
+                    msg @ (ToShell::Node { .. } | ToShell::ProcList { .. } | ToShell::ProcView { .. }),
+            } if self.is_current(conn) => {
+                (self.on_update)(CoreUpdate::Runtime(msg));
+                None
+            }
             Event::Message { .. } => None,
             Event::Closed { conn } if self.is_current(conn) => {
                 self.kill();
@@ -520,6 +545,10 @@ impl Supervisor {
             Event::Restart => Some(Input::RestartPressed),
             Event::ToolchainEnv { project } => {
                 self.request(|id| ToCore::ToolchainEnv { id, project });
+                None
+            }
+            Event::Send(request) => {
+                self.send(request);
                 None
             }
             Event::Shutdown => unreachable!("run handles shutdown"),
@@ -575,11 +604,14 @@ impl Supervisor {
     }
 
     fn request(&mut self, make: impl FnOnce(u64) -> ToCore) {
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        self.send(make(id));
+    }
+
+    fn send(&mut self, request: ToCore) {
         let Some((_, stream)) = self.conn.as_mut() else {
             return;
         };
-        let request = make(self.next_request);
-        self.next_request += 1;
         if let Err(e) = write_frame(stream, &request) {
             eprintln!("beamarium: cannot send {request:?}: {e}");
         }
@@ -624,7 +656,7 @@ mod tests {
             generation: Arc::new(AtomicU64::new(2)),
             child: None,
             conn: None,
-            next_request: 1,
+            next_request: Arc::new(AtomicU64::new(1)),
             on_update: Box::new(|_| {}),
         };
         let hello = |generation| Event::Hello {

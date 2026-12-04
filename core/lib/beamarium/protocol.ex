@@ -44,6 +44,80 @@ defmodule Beamarium.Protocol do
 
   @kinds %{"mix" => :mix, "umbrella" => :umbrella, "rebar3" => :rebar3}
 
+  # The node messages, as a table: each type's struct and its fields' wire types. A node
+  # state is a map with an atom `:state` and that state's fields.
+  @node_states %{
+    "stopped" => [],
+    "booting" => [node: :string, managed: :bool],
+    "up" => [node: :string, managed: :bool, otp_release: :string, boot_ms: {:nullable, :int}],
+    "lost" => [node: :string, managed: :bool, since_ms: :int],
+    "exited" => [node: :string, status: {:nullable, :int}, log_tail: {:list, :string}],
+    "refused" => [node: :string, reason: :string]
+  }
+
+  @proc_row [
+    pid: :string,
+    name: :string,
+    current: :string,
+    memory: :int,
+    mailbox: :int,
+    reductions: :int
+  ]
+
+  @proc_info @proc_row ++
+               [
+                 status: :string,
+                 initial_call: :string,
+                 links: {:list, :string},
+                 monitors: {:list, :string},
+                 state: {:nullable, :string},
+                 state_note: {:nullable, :string}
+               ]
+
+  @sorts %{"memory" => :memory, "mailbox" => :mailbox, "reductions" => :reductions}
+
+  @messages %{
+    "node_start" => {NodeStart, [id: :int, project: :string, flags: {:list, :string}]},
+    "node_attach" => {NodeAttach, [id: :int, project: :string, name: :string, cookie: :string]},
+    "node_stop" => {NodeStop, [id: :int, project: :string]},
+    "procs" =>
+      {Procs, [id: :int, project: :string, node: :string, sort: {:enum, @sorts}, limit: :int]},
+    "proc_detail" => {ProcDetail, [id: :int, project: :string, node: :string, pid: :string]},
+    "node" => {Node, [project: :string, state: {:tagged, :state, @node_states}]},
+    "proc_list" =>
+      {ProcList,
+       [
+         id: :int,
+         project: :string,
+         node: :string,
+         sort: {:enum, @sorts},
+         total: :int,
+         rows: {:list, {:map, @proc_row}},
+         error: {:nullable, :string}
+       ]},
+    "proc_view" =>
+      {ProcView,
+       [
+         id: :int,
+         project: :string,
+         node: :string,
+         pid: :string,
+         detail: {:nullable, {:map, @proc_info}},
+         error: {:nullable, :string}
+       ]}
+  }
+
+  for {type, {module, fields}} <- @messages do
+    keys = Keyword.keys(fields)
+
+    defmodule Module.concat(__MODULE__, module) do
+      @moduledoc false
+      @enforce_keys keys
+      defstruct keys
+      def __type__, do: unquote(type)
+    end
+  end
+
   def decode(binary) do
     with {:ok, map} <- JSON.decode(binary) do
       from_map(map)
@@ -86,7 +160,75 @@ defmodule Beamarium.Protocol do
       else: {:error, {:bad_message, env}}
   end
 
+  defp from_map(%{"type" => type} = map) when is_map_key(@messages, type) do
+    {module, fields} = Map.fetch!(@messages, type)
+
+    case fields(map, fields) do
+      {:ok, values} -> {:ok, struct!(Module.concat(__MODULE__, module), values)}
+      :error -> {:error, {:bad_message, map}}
+    end
+  end
+
   defp from_map(other), do: {:error, {:bad_message, other}}
+
+  defp fields(map, fields) do
+    Enum.reduce_while(fields, {:ok, []}, fn {key, type}, {:ok, acc} ->
+      case value(Map.fetch(map, Atom.to_string(key)), type) do
+        {:ok, value} -> {:cont, {:ok, [{key, value} | acc]}}
+        :error -> {:halt, :error}
+      end
+    end)
+  end
+
+  defp value({:ok, v}, :int) when is_integer(v) and v >= 0, do: {:ok, v}
+  defp value({:ok, v}, :string) when is_binary(v), do: {:ok, v}
+  defp value({:ok, v}, :bool) when is_boolean(v), do: {:ok, v}
+  defp value({:ok, nil}, {:nullable, _}), do: {:ok, nil}
+  defp value(found, {:nullable, type}), do: value(found, type)
+  defp value({:ok, v}, {:enum, values}) when is_map_key(values, v), do: {:ok, values[v]}
+
+  defp value({:ok, list}, {:list, type}) when is_list(list) do
+    Enum.reduce_while(Enum.reverse(list), {:ok, []}, fn item, {:ok, acc} ->
+      case value({:ok, item}, type) do
+        {:ok, v} -> {:cont, {:ok, [v | acc]}}
+        :error -> {:halt, :error}
+      end
+    end)
+  end
+
+  defp value({:ok, %{} = map}, {:map, fields}) do
+    with {:ok, values} <- fields(map, fields), do: {:ok, Map.new(values)}
+  end
+
+  defp value({:ok, %{} = map}, {:tagged, tag, variants}) do
+    with {:ok, name} when is_map_key(variants, name) <- Map.fetch(map, Atom.to_string(tag)),
+         {:ok, values} <- fields(map, Map.fetch!(variants, name)) do
+      {:ok, Map.new([{tag, String.to_atom(name)} | values])}
+    else
+      _ -> :error
+    end
+  end
+
+  defp value(_, _), do: :error
+
+  defp wire(v, {:nullable, _}) when is_nil(v), do: nil
+  defp wire(v, {:nullable, type}), do: wire(v, type)
+  defp wire(v, {:enum, values}), do: Enum.find_value(values, fn {k, a} -> a == v && k end)
+  defp wire(list, {:list, type}), do: Enum.map(list, &wire(&1, type))
+  defp wire(map, {:map, fields}), do: wire_fields(map, fields)
+
+  defp wire(%{} = map, {:tagged, tag, variants}) do
+    name = Atom.to_string(Map.fetch!(map, tag))
+    Map.put(wire_fields(map, Map.fetch!(variants, name)), Atom.to_string(tag), name)
+  end
+
+  defp wire(v, _scalar), do: v
+
+  defp wire_fields(map, fields),
+    do:
+      Map.new(fields, fn {key, type} ->
+        {Atom.to_string(key), wire(Map.fetch!(map, key), type)}
+      end)
 
   defp project(%{"kind" => kind, "path" => path, "apps" => apps} = project)
        when is_map_key(@kinds, kind) and is_binary(path) and is_list(apps) do
@@ -126,6 +268,12 @@ defmodule Beamarium.Protocol do
       "env" => env,
       "otp_major" => otp_major
     }
+  end
+
+  defp to_map(%module{} = message) do
+    type = module.__type__()
+    {_, fields} = Map.fetch!(@messages, type)
+    Map.put(wire_fields(Map.from_struct(message), fields), "type", type)
   end
 
   defp encode_sorted(map, encoder) when is_map(map) and not is_struct(map),

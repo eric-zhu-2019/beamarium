@@ -1,0 +1,160 @@
+defmodule Beamarium.Agent do
+  @moduledoc """
+  Puts `beamarium_agent` on a project node and calls it.
+
+  The agent travels as source and compiles with the node's own compiler, because the core's
+  OTP release often differs from the project's. A hash of the source rides along as a module
+  attribute, so a node that already runs this version is not compiled again.
+  """
+
+  @source_path Path.expand("../../priv/agent/beamarium_agent.erl", __DIR__)
+  @external_resource @source_path
+  @source File.read!(@source_path)
+  @hash Base.encode16(:erlang.md5(@source), case: :lower)
+
+  @timeout 5_000
+  @state_limit 4_096
+  @max_limit 1_000
+
+  @doc "Loads the agent on `node` unless this version is already loaded."
+  @spec inject(node()) :: {:ok, :compiled | :skipped} | {:error, term()}
+  def inject(node) do
+    if loaded_hash(node) == @hash, do: {:ok, :skipped}, else: compile(node)
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
+  @doc "The node's OTP release and OS pid."
+  @spec info(node()) ::
+          {:ok, %{otp_release: String.t(), os_pid: pos_integer()}} | {:error, term()}
+  def info(node) do
+    case call(node, :info, []) do
+      {:ok, %{otp_release: release, os_pid: pid}} = ok
+      when is_binary(release) and is_integer(pid) ->
+        ok
+
+      {:ok, other} ->
+        {:error, {:bad_reply, other}}
+
+      error ->
+        error
+    end
+  end
+
+  @doc "The top `limit` processes by `sort`, and how many processes the node runs."
+  @spec procs(node(), :memory | :mailbox | :reductions, non_neg_integer()) ::
+          {:ok, %{total: non_neg_integer(), rows: [map()]}} | {:error, term()}
+  def procs(node, sort, limit) when sort in [:memory, :mailbox, :reductions] do
+    with {:ok, %{total: total, rows: rows}} when is_integer(total) and is_list(rows) <-
+           call(node, :procs, [%{sort: sort, limit: min(limit, @max_limit)}]),
+         {:ok, rows} <- all(rows, &row/1) do
+      {:ok, %{total: total, rows: rows}}
+    else
+      {:ok, other} -> {:error, {:bad_reply, other}}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc "One process in detail, its state rendered on the node and cut to a size limit."
+  @spec proc_detail(node(), String.t()) :: {:ok, map()} | {:error, term()}
+  def proc_detail(node, pid) when is_binary(pid) do
+    case call(node, :proc_detail, [pid, %{limit: @state_limit}]) do
+      {:ok, {:ok, detail}} -> info_struct(detail)
+      {:ok, {:error, reason}} when is_binary(reason) -> {:error, reason}
+      {:ok, other} -> {:error, {:bad_reply, other}}
+      error -> error
+    end
+  end
+
+  def state_limit, do: @state_limit
+
+  defp call(node, function, args) do
+    {:ok, :erpc.call(node, :beamarium_agent, function, args, @timeout)}
+  catch
+    :error, {:erpc, reason} -> {:error, reason}
+    :error, {:exception, reason, _stack} -> {:error, {:agent_crashed, reason}}
+    :exit, reason -> {:error, {:exit, reason}}
+    :throw, value -> {:error, {:throw, value}}
+  end
+
+  @row_keys [:pid, :name, :current, :memory, :mailbox, :reductions]
+  @info_keys @row_keys ++ [:status, :initial_call, :links, :monitors, :state, :state_note]
+
+  defp row(%{} = map), do: shaped(map, @row_keys)
+  defp row(_), do: :error
+
+  defp info_struct(%{} = map) do
+    case shaped(map, @info_keys) do
+      {:ok, info} -> {:ok, info}
+      :error -> {:error, {:bad_reply, map}}
+    end
+  end
+
+  defp info_struct(other), do: {:error, {:bad_reply, other}}
+
+  # Every field must be present with the type the protocol says.
+  defp shaped(map, keys) do
+    if Enum.all?(keys, &field?(&1, Map.get(map, &1, :missing))),
+      do: {:ok, Map.take(map, keys)},
+      else: :error
+  end
+
+  defp field?(key, v) when key in [:memory, :mailbox, :reductions], do: is_integer(v) and v >= 0
+
+  defp field?(key, v) when key in [:links, :monitors],
+    do: is_list(v) and Enum.all?(v, &is_binary/1)
+
+  defp field?(key, v) when key in [:state, :state_note], do: is_nil(v) or is_binary(v)
+  defp field?(_key, v), do: is_binary(v)
+
+  defp all(items, parse) do
+    Enum.reduce_while(Enum.reverse(items), {:ok, []}, fn item, {:ok, acc} ->
+      case parse.(item) do
+        {:ok, v} -> {:cont, {:ok, [v | acc]}}
+        :error -> {:halt, {:error, {:bad_reply, item}}}
+      end
+    end)
+  end
+
+  defp loaded_hash(node) do
+    if :erpc.call(node, :erlang, :module_loaded, [:beamarium_agent], @timeout) do
+      attributes = :erpc.call(node, :erlang, :get_module_info, [:beamarium_agent, :attributes])
+      with [hash] <- Keyword.get(attributes, :beamarium_source_hash), do: hash
+    end
+  end
+
+  defp compile(node) do
+    rpc = fn m, f, a -> :erpc.call(node, m, f, a, @timeout) end
+    {:ok, tokens, _} = rpc.(:erl_scan, :string, [String.to_charlist(@source)])
+
+    forms =
+      for form_tokens <- split_forms(tokens) do
+        {:ok, form} = rpc.(:erl_parse, :parse_form, [form_tokens])
+        form
+      end
+
+    [{:attribute, anno, :module, _} = module | rest] = forms
+    forms = [module, {:attribute, anno, :beamarium_source_hash, [@hash]} | rest]
+
+    case rpc.(:compile, :forms, [forms, [:binary, :return_errors]]) do
+      {:ok, mod, beam} ->
+        _ = rpc.(:code, :soft_purge, [mod])
+        {:module, ^mod} = rpc.(:code, :load_binary, [mod, ~c"beamarium_agent.erl", beam])
+        {:ok, :compiled}
+
+      error ->
+        {:error, {:compile, error}}
+    end
+  end
+
+  defp split_forms(tokens) do
+    {forms, last} =
+      Enum.reduce(tokens, {[], []}, fn
+        {:dot, _} = dot, {forms, current} -> {[Enum.reverse([dot | current]) | forms], []}
+        token, {forms, current} -> {forms, [token | current]}
+      end)
+
+    [] = last
+    Enum.reverse(forms)
+  end
+end

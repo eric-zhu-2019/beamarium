@@ -2,6 +2,7 @@
 mod automation;
 mod editor;
 mod problems;
+mod runtime;
 mod servers_view;
 mod tree;
 
@@ -31,6 +32,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_component::{ActiveTheme as _, Root, Sizable as _};
+use runtime::RuntimePanel;
 use tree::FileTree;
 
 actions!(beamarium, [Quit, RestartCore, OpenSettings, Save]);
@@ -104,6 +106,7 @@ pub struct Workspace {
     pub root: PathBuf,
     pub editor: Entity<EditorPane>,
     pub tree: Entity<FileTree>,
+    pub runtime: Entity<RuntimePanel>,
     /// Watches the workspace folder until the window closes. `None` if watching failed.
     watch: Option<Rc<Watch>>,
 }
@@ -200,6 +203,9 @@ impl Workspace {
                 if matches!(status, CoreStatus::Connected { .. }) {
                     log_milestone("core_connected");
                 }
+                let connected = matches!(status, CoreStatus::Connected { .. });
+                self.runtime
+                    .update(cx, |panel, cx| panel.core_status(connected, cx));
                 self.status = status;
             }
             CoreUpdate::Workspace(projects) => {
@@ -211,6 +217,10 @@ impl Workspace {
                 }
                 self.tree
                     .update(cx, |tree, cx| tree.set_projects(projects.clone(), cx));
+                // The panel shows the first project's node until the window can pick one.
+                let first = projects.first().map(|p| p.path.clone());
+                self.runtime
+                    .update(cx, |panel, cx| panel.set_project(first, cx));
                 self.projects = Some(projects);
             }
             CoreUpdate::Toolchain(toolchain) => {
@@ -223,6 +233,10 @@ impl Workspace {
                     self.servers.need(ServerKind::Elp, toolchain.otp_major);
                 }
                 self.envs.insert(toolchain.project, toolchain.env);
+            }
+            CoreUpdate::Runtime(msg) => {
+                self.runtime.update(cx, |panel, cx| panel.message(msg, cx));
+                return;
             }
         }
         self.sync_clients(cx);
@@ -447,12 +461,15 @@ impl Render for Workspace {
             .children(pane);
         let runtime = self
             .region("runtime")
-            .w(px(260.))
+            .w(px(300.))
             .flex_shrink_0()
+            .flex()
+            .flex_col()
             .bg(theme.sidebar)
             .border_l_1()
             .border_color(theme.border)
-            .child(heading("Runtime"));
+            .child(heading("Runtime"))
+            .child(div().flex_1().min_h_0().child(self.runtime.clone()));
         let bottom = self
             .region("bottom")
             .h(px(160.))
@@ -662,6 +679,7 @@ fn main() {
                         }
                     });
                     let tree = cx.new(|cx| FileTree::new(folder, open, cx));
+                    let runtime = cx.new(|cx| RuntimePanel::new(core.clone(), cx));
                     let ws = cx.new(|_| Workspace {
                         status: CoreStatus::Starting,
                         projects: None,
@@ -681,6 +699,7 @@ fn main() {
                         root: args.folder.clone(),
                         editor,
                         tree,
+                        runtime,
                         watch,
                     });
                     workspace = Some(ws.clone());

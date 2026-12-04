@@ -2,7 +2,8 @@
 # with status 1 after FAKE_CORE_LIFE seconds. Exits 2 without replying unless the request is
 # exactly the open_workspace for FAKE_CORE_ROOT. With FAKE_CORE_SILENT set, it appends its pid
 # to that file and never says hello. With FAKE_CORE_TOOLCHAIN set, it then answers one
-# toolchain_env request for FAKE_CORE_ROOT with OTP major 29.
+# toolchain_env request for FAKE_CORE_ROOT with OTP major 29. With FAKE_CORE_PROCS set, it
+# instead answers one procs request with an empty list for the same id and node.
 use strict;
 use IO::Socket::UNIX;
 use JSON::PP;
@@ -33,6 +34,15 @@ if ($ENV{FAKE_CORE_TOOLCHAIN}) {
     $body =~ /\A\{"id":(\d+),"project":\Q$root\E,"type":"toolchain_env"\}\z/
         or die "bad toolchain_env request: $body";
     send_frame(qq({"env":{"PATH":"/otp/bin"},"id":$1,"otp_major":29,"project":$root,"type":"toolchain"}));
+}
+if ($ENV{FAKE_CORE_PROCS}) {
+    read($s, $len, 4) == 4 or exit 1;
+    $n = unpack("N", $len);
+    read($s, $body, $n) == $n or exit 1;
+    $body =~ /\A\{"id":(\d+),"limit":100,"node":"(\w+\@\w+)","project":\Q$root\E,"sort":"memory","type":"procs"\}\z/
+        or die "bad procs request: $body";
+    send_frame(qq({"project":$root,"state":{"state":"stopped"},"type":"node"}));
+    send_frame(qq({"error":null,"id":$1,"node":"$2","project":$root,"rows":[],"sort":"memory","total":0,"type":"proc_list"}));
 }
 select(undef, undef, undef, $ENV{FAKE_CORE_LIFE});
 exit 1;

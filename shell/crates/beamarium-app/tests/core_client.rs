@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use beamarium_app::core_client::{Backoff, CoreClient, CoreCommand, CoreStatus, CoreUpdate};
+use beamarium_app::core_client::{
+    Backoff, CoreClient, CoreCommand, CoreStatus, CoreUpdate, NodeState, ProcSort,
+};
+use beamarium_protocol::{ToCore, ToShell};
 
 const DELAYS: [Duration; 3] = [
     Duration::from_millis(50),
@@ -275,4 +278,43 @@ fn core_client_shutdown_kills_the_core_and_removes_its_private_socket_dir() {
         "core {os_pid} outlived shutdown"
     );
     assert!(!dir.exists(), "socket dir {dir:?} outlived shutdown");
+}
+
+#[test]
+fn a_request_carries_the_id_it_returns_and_node_messages_reach_the_runtime_panel() {
+    let (client, rx) = start_with(
+        fake_core(&[("FAKE_CORE_LIFE", "5"), ("FAKE_CORE_PROCS", "1")]),
+        backoff(Duration::from_secs(30)),
+    );
+    statuses_until(&rx, |s| matches!(s, CoreStatus::Connected { .. }));
+    let id = client.request(|id| ToCore::Procs {
+        id,
+        project: ROOT.into(),
+        node: "a@localhost".into(),
+        sort: ProcSort::Memory,
+        limit: 100,
+    });
+    let mut runtime = vec![];
+    while runtime.len() < 2 {
+        let (_, update) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if let CoreUpdate::Runtime(msg) = update {
+            runtime.push(msg);
+        }
+    }
+    assert!(matches!(
+        &runtime[0],
+        ToShell::Node {
+            state: NodeState::Stopped,
+            ..
+        }
+    ));
+    assert!(
+        matches!(&runtime[1], ToShell::ProcList { id: got, .. } if *got == id),
+        "{runtime:?}"
+    );
+    let next = client.request(|id| ToCore::NodeStop {
+        id,
+        project: ROOT.into(),
+    });
+    assert!(next > id, "ids never repeat");
 }

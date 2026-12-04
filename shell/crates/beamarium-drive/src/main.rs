@@ -4,6 +4,7 @@
 mod fake_releases;
 mod perf_diagnostics;
 mod perf_lsp;
+mod perf_runtime;
 mod perf_servers;
 mod perf_typing;
 mod servers;
@@ -39,7 +40,8 @@ commands:
   resize <width> <height>
   query <what>                    status, title, notice, regions, projects, core_pid,
                                   socket_dir, actions, servers, lsp, prompt, settings,
-                                  frames, paints, editor, problems, tree, or state
+                                  frames, paints, editor, problems, tree, runtime,
+                                  or state
   press <server> <button>         server expert or elp; button download, use-my-own,
                                   check-now, retry, restart-to-update, choose-binary,
                                   view-log, restart
@@ -61,6 +63,17 @@ commands:
                                   characters at 20 per second, check the frame budgets
   run perf-diagnostics <path>     the E4 perf probe: in an Elixir file, 20 break and fix
                                   cycles and 20 completions, checked against Expert's time
+  run perf-runtime start|refresh  the E5 perf probe: 10 Starts of the open project, or 20
+                                  refreshes of its process list, checked against budgets
+  runtime <button>                press start, attach, stop, detach, connect, or refresh
+  runtime sort <key>              sort the process list by memory, mailbox, or reductions
+  runtime select <name|pid>       click a process row
+  runtime press <button>          run a button's handler without a click, for a window that
+                                  does not draw; also runtime pick <name|pid>, connect-now,
+                                  refresh-now
+  runtime fill <name> <cookie>    fill in the open attach form
+  wait-runtime <what> [secs]      wait until the panel shows `up`, `stopped`, `exited`,
+                                  `lost`, `refused`, `booting`, `list`, or `detail`
 
 without --socket:
   servers <install|check|report-failed|state> ...
@@ -132,6 +145,12 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
         }
         ["run", "perf-typing", file] => perf_typing::main(socket, file),
         ["run", "perf-diagnostics", file] => perf_diagnostics::main(socket, file),
+        ["run", "perf-runtime", what] => perf_runtime::main(socket, what),
+        ["wait-runtime", what] => wait_runtime(socket, what, Duration::from_secs(120)),
+        ["wait-runtime", what, secs] => {
+            let secs = secs.parse().map_err(|_| format!("bad timeout {secs:?}"))?;
+            wait_runtime(socket, what, Duration::from_secs(secs))
+        }
         ["run", scenario] => {
             let text = std::fs::read_to_string(scenario).map_err(|e| format!("{scenario}: {e}"))?;
             for line in text.lines().map(str::trim) {
@@ -147,7 +166,8 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
         [
             "dispatch" | "key" | "post-key" | "click" | "resize" | "query" | "window-id" | "press"
             | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate"
-            | "click-tree" | "open" | "type" | "goto" | "keylat" | "move" | "point" | "lang",
+            | "click-tree" | "open" | "type" | "goto" | "keylat" | "move" | "point" | "lang"
+            | "runtime",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),
@@ -182,6 +202,15 @@ fn await_paint(socket: &Path, timeout: Duration) -> Result<(), String> {
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn wait_runtime(socket: &Path, what: &str, timeout: Duration) -> Result<(), String> {
+    let state = perf_runtime::wait(socket, timeout, what, |s| match what {
+        "list" => s["list"]["count"].as_u64() > Some(0),
+        "detail" => s["detail"]["info"].is_object() || s["detail"]["error"].is_string(),
+        state => s["state"]["state"] == state,
+    })?;
+    print(format!("runtime {what}: {}", state["status"]))
 }
 
 fn print(line: String) -> Result<(), String> {
