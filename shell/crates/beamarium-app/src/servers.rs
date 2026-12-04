@@ -322,8 +322,35 @@ pub struct SettingsRow {
     pub kind: ServerKind,
     pub source: Option<SourceSetting>,
     pub channel: Channel,
-    /// The installed version, for a managed or pinned source.
-    pub version: Option<Version>,
+    pub in_use: Option<InUse>,
+}
+
+/// What a Settings row's server runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InUse {
+    /// An installed version, from a managed or pinned source.
+    Version(Version),
+    /// The user's own binary, from a `path:` source.
+    Path(PathBuf),
+}
+
+impl SettingsRow {
+    pub fn version(&self) -> Option<&Version> {
+        match &self.in_use {
+            Some(InUse::Version(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The row's heading beside the server's name. The path itself shows in the path row.
+    pub fn in_use_text(&self) -> String {
+        match (&self.in_use, &self.source) {
+            (Some(InUse::Version(v)), _) => v.to_string(),
+            (Some(InUse::Path(_)), _) => "path in use".into(),
+            (None, Some(SourceSetting::Path(_))) => "path not usable".into(),
+            (None, _) => "not installed".into(),
+        }
+    }
 }
 
 enum Cmd {
@@ -599,14 +626,18 @@ impl Servers {
             .into_iter()
             .map(|kind| {
                 let id = self.shared.item(kind).and_then(|item| item.id);
-                let version = match (
+                // A path needs no store or project, so it shows even where nothing runs it.
+                let in_use = match (
                     self.shared.store.get().and_then(Option::as_ref),
                     id,
                     settings.choice(kind),
                 ) {
+                    (_, _, Choice::Use(Source::Path(exe))) => {
+                        beamarium_servers::install::is_executable(&exe).then_some(InUse::Path(exe))
+                    }
                     (Some(store), Some(id), Choice::Use(source)) => {
                         match store.resolve(id, &source) {
-                            Resolved::Ready { version, .. } => Some(version),
+                            Resolved::Ready { version, .. } => Some(InUse::Version(version)),
                             _ => None,
                         }
                     }
@@ -616,7 +647,7 @@ impl Servers {
                     kind,
                     source: settings.source(kind).cloned(),
                     channel: settings.channel(kind),
-                    version,
+                    in_use,
                 }
             })
             .collect()

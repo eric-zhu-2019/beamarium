@@ -198,10 +198,7 @@ pub fn settings_panel(ws: &Workspace, rows: Vec<SettingsRow>, cx: &mut Context<W
                         .flex()
                         .gap_2()
                         .child(div().w_16().child(row.kind.name()))
-                        .child(div().text_color(muted).child(match &row.version {
-                            Some(v) => SharedString::from(v.to_string()),
-                            None => "not installed".into(),
-                        })),
+                        .child(div().text_color(muted).child(row.in_use_text())),
                 )
                 .child(source_buttons(&row, cx))
                 .children(path_row(ws, choose, &row, cx))
@@ -213,7 +210,7 @@ pub fn settings_panel(ws: &Workspace, rows: Vec<SettingsRow>, cx: &mut Context<W
 fn source_buttons(row: &SettingsRow, cx: &mut Context<Workspace>) -> Div {
     let kind = row.kind;
     let current = row.source.clone();
-    let pinned = row.version.clone().map(SourceSetting::Pinned);
+    let pinned = row.version().cloned().map(SourceSetting::Pinned);
     let path = match &current {
         Some(SourceSetting::Path(p)) => SourceSetting::Path(p.clone()),
         _ => SourceSetting::Path(None),

@@ -626,6 +626,28 @@ fn a_failed_pinned_version_keeps_its_files_and_never_downloads_again() {
 }
 
 #[test]
+fn a_failed_only_managed_version_stays_with_nothing_to_roll_back_to() {
+    let f = Fixture::new();
+    f.check(ServerId::Expert, &managed()).unwrap();
+    assert_eq!(f.dirs("expert"), ["0.2.4"]);
+
+    assert_eq!(
+        f.store()
+            .report_failed(ServerId::Expert, &managed(), &v("0.2.4"))
+            .unwrap(),
+        Reported::Kept
+    );
+    let state = f.store().state(ServerId::Expert).unwrap();
+    assert_eq!(state.current, Some(v("0.2.4")));
+    assert!(state.bad.is_empty(), "not marked bad");
+    assert_eq!(f.dirs("expert"), ["0.2.4"], "the only install stays");
+    assert!(matches!(
+        f.store().resolve(ServerId::Expert, &managed()),
+        Resolved::Ready { version, .. } if version == v("0.2.4")
+    ));
+}
+
+#[test]
 fn a_pin_keeps_the_managed_versions_for_the_return_to_managed() {
     let f = Fixture::new();
     f.http.publish("expert", "0.2.3", false);

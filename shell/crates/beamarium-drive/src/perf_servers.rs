@@ -4,10 +4,8 @@
 //! the window draws; frame counts are printed beside it to show whether it drew. Needs a
 //! debug shell, since release builds ignore `BEAMARIUM_RELEASES_URL`.
 
-use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +16,7 @@ use beamarium_servers::{
 };
 
 use crate::fake_releases::{EXPERT_SIZE, FakeReleases, Mode};
+use crate::shell_process::ShellProcess;
 use crate::{REPLY_TIMEOUT, request};
 
 const FIRST_PAINT_SLACK_MS: u64 = 20;
@@ -45,9 +44,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 struct Shell {
-    child: Child,
-    lines: mpsc::Receiver<String>,
-    socket_dir: Option<PathBuf>,
+    process: ShellProcess,
 }
 
 impl Shell {
@@ -63,38 +60,18 @@ impl Shell {
         if let Some(socket) = socket {
             cmd.arg("--automation").arg(socket);
         }
-        let mut child = cmd
-            .arg(folder)
+        cmd.arg(folder)
             .env("BEAMARIUM_DATA_DIR", data)
-            .env("BEAMARIUM_RELEASES_URL", releases)
-            .stderr(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", bin.display()))?;
-        let stderr = child.stderr.take().expect("stderr is piped");
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let _ = tx.send(line);
-            }
-        });
+            .env("BEAMARIUM_RELEASES_URL", releases);
         Ok(Shell {
-            child,
-            lines,
-            socket_dir: None,
+            process: ShellProcess::spawn(&mut cmd)?,
         })
     }
 
     /// Milliseconds from `launched` to the shell's `first_frame` milestone.
     fn first_frame(&mut self, launched: u64) -> Result<u64, String> {
         let deadline = Instant::now() + Duration::from_secs(60);
-        while let Ok(line) = self
-            .lines
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            if let Some(dir) = line.strip_prefix("beamarium: socket_dir ") {
-                self.socket_dir = Some(dir.into());
-            }
+        while let Some(line) = self.process.next_line(deadline)? {
             if line.starts_with("beamarium: first_frame ") {
                 let ms = line
                     .rsplit_once("unix_ms=")
@@ -104,16 +81,6 @@ impl Shell {
             }
         }
         Err("no first_frame within 60 s".into())
-    }
-}
-
-impl Drop for Shell {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(dir) = &self.socket_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 }
 
@@ -148,6 +115,7 @@ fn first_paints(
 }
 
 fn wait_for(
+    shell: &mut Shell,
     socket: &Path,
     query: &str,
     what: &str,
@@ -156,6 +124,7 @@ fn wait_for(
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut last = String::new();
     while Instant::now() < deadline {
+        shell.process.alive()?;
         if let Ok(reply) = request(socket, &format!("query {query}"), REPLY_TIMEOUT) {
             if done(&reply) {
                 return Ok(reply);
@@ -175,15 +144,25 @@ struct Install {
 fn install_once(bin: &Path, folder: &Path, releases: &str, run: usize) -> Result<Install, String> {
     let data = scratch(&format!("install-{run}"));
     let socket = data.join("drive.sock");
-    let shell = Shell::launch(bin, folder, &data, releases, Some(&socket))?;
-    wait_for(&socket, "prompt", "download prompt", |p| {
+    let mut shell = Shell::launch(bin, folder, &data, releases, Some(&socket))?;
+    wait_for(&mut shell, &socket, "prompt", "download prompt", |p| {
         p.starts_with("Download Expert")
     })?;
     request(&socket, "frames start", REPLY_TIMEOUT)?;
     thread::sleep(Duration::from_millis(300));
     request(&socket, "press expert download", REPLY_TIMEOUT)?;
-    wait_for(&socket, "servers", "install", |s| {
-        s.contains("Expert 0.2.4 installed")
+    // Once installed, the item shows the started server's status, which can replace
+    // `installed` before a poll sees it. The fake binary exits, so it ends at `stopped`.
+    wait_for(&mut shell, &socket, "servers", "install", |s| {
+        [
+            "Expert 0.2.4 installed",
+            "Expert starting",
+            "Expert ready",
+            "Expert restarting",
+            "Expert stopped",
+        ]
+        .iter()
+        .any(|text| s.contains(text))
     })?;
     let frames = request(&socket, "query frames", REPLY_TIMEOUT)?;
     drop(shell);

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use beamarium_app::servers::{Button, ServerHost, Servers, Status};
+use beamarium_app::servers::{Button, InUse, ServerHost, Servers, Status};
 use beamarium_lsp::{Binary, Host as _, Status as LspStatus};
 use beamarium_servers::github::{Platform, Releases};
 use beamarium_servers::http::{Fetched, Http, HttpError};
@@ -369,4 +369,60 @@ fn a_failed_managed_version_rolls_back_and_the_stopped_server_restarts_on_the_ol
         )
     );
     assert!(item.replaces(&bad), "the workspace restarts it on 0.2.4");
+}
+
+#[test]
+fn a_failed_only_managed_version_stays_and_the_item_offers_view_log_and_restart() {
+    let f = Fixture::new("only");
+    f.install("0.2.4");
+    let servers = f.servers();
+    servers.need(ServerKind::Expert, None);
+    let installed = Status::Installed {
+        version: v("0.2.4"),
+    };
+    wait_for(&servers, "installed item", |s| *s == installed);
+
+    host(&servers).report_failed(&Binary {
+        exe: "expert".into(),
+        version: Some(v("0.2.4")),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let item = servers.items()[0].clone();
+    assert_eq!(item.status, installed);
+    assert_eq!(
+        item.shown(Some(&stopped())),
+        (
+            "Expert stopped".to_string(),
+            &[Button::ViewLog, Button::Restart][..]
+        )
+    );
+    assert!(
+        f.dir.join("servers/expert/0.2.4").is_dir(),
+        "the only install stays"
+    );
+}
+
+#[test]
+fn settings_shows_a_path_source_in_use() {
+    let f = Fixture::new("settings-path");
+    let exe = f.dir.join("my-expert");
+    std::fs::write(&exe, "").unwrap();
+    std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut settings = Settings::load(f.dir.join("settings.json"));
+    settings.set_source(ServerKind::Expert, SourceSetting::Path(Some(exe.clone())));
+    settings.save().unwrap();
+    let servers = f.servers();
+    assert_eq!(
+        servers.settings_rows()[0].in_use,
+        Some(InUse::Path(exe.clone())),
+        "shown before any project needs the server"
+    );
+    servers.need(ServerKind::Expert, None);
+    wait_for(&servers, "own item", |s| {
+        *s == Status::Own { exe: exe.clone() }
+    });
+
+    let row = servers.settings_rows().remove(0);
+    assert_eq!(row.in_use, Some(InUse::Path(exe)));
+    assert_eq!(row.in_use_text(), "path in use");
 }

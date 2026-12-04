@@ -4,10 +4,8 @@
 //! before the timed runs, so Expert's `.expert/` and engine caches are warm and the repo
 //! stays clean. Both servers run from `path:` sources, so nothing downloads.
 
-use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +13,7 @@ use beamarium_servers::settings::SourceSetting;
 use beamarium_servers::{Resolved, ServerKind, Settings, Source};
 
 use crate::fake_releases::{FakeReleases, Mode};
+use crate::shell_process::ShellProcess;
 
 pub const USAGE: &str = "usage: beamarium-drive run perf-lsp-ready [--bin <debug beamarium>]
            [--runs <n>] [--expert <file>] [--elp <file>]
@@ -62,43 +61,29 @@ fn ready(line: &str, server: &str) -> Option<(u32, u64)> {
 }
 
 struct Shell {
-    child: Child,
-    lines: mpsc::Receiver<String>,
+    process: ShellProcess,
     pids: Vec<u32>,
 }
 
 impl Shell {
     fn launch(bin: &Path, folder: &Path, data: &Path, releases: &str) -> Result<Shell, String> {
-        let mut child = Command::new(bin)
-            .arg("--core-dev")
-            .arg(repo().join("core"))
-            .arg(folder)
-            .env("BEAMARIUM_DATA_DIR", data)
-            .env("BEAMARIUM_RELEASES_URL", releases)
-            .stderr(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", bin.display()))?;
-        let stderr = child.stderr.take().expect("stderr is piped");
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let _ = tx.send(line);
-            }
-        });
+        let process = ShellProcess::spawn(
+            Command::new(bin)
+                .arg("--core-dev")
+                .arg(repo().join("core"))
+                .arg(folder)
+                .env("BEAMARIUM_DATA_DIR", data)
+                .env("BEAMARIUM_RELEASES_URL", releases),
+        )?;
         Ok(Shell {
-            child,
-            lines,
+            process,
             pids: Vec::new(),
         })
     }
 
     fn next_ready(&mut self, server: &str) -> Result<(u32, u64), String> {
         let deadline = Instant::now() + WAIT;
-        while let Ok(line) = self
-            .lines
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
+        while let Some(line) = self.process.next_line(deadline)? {
             if let Some((pid, ms)) = ready(&line, server) {
                 self.pids.push(pid);
                 return Ok((pid, ms));
@@ -113,8 +98,8 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.process.child.kill();
+        let _ = self.process.child.wait();
         // A killed shell cannot stop its servers; each runs in its own process group.
         for pid in &self.pids {
             // SAFETY: kill(2) on a process group this probe's shell started.

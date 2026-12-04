@@ -5,6 +5,7 @@ mod fake_releases;
 mod perf_lsp;
 mod perf_servers;
 mod servers;
+mod shell_process;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;

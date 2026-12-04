@@ -449,7 +449,7 @@ fn main() {
         }
     };
     let data_dir = beamarium_servers::data_dir();
-    let holder = match workspace_lock::claim(&data_dir.join("windows"), &args.folder) {
+    let mut holder = match workspace_lock::claim(&data_dir.join("windows"), &args.folder) {
         Ok(Claim::Holder(holder)) => holder,
         Ok(Claim::Forwarded) => {
             eprintln!(
@@ -459,10 +459,14 @@ fn main() {
             return;
         }
         Err(e) => {
-            eprintln!("beamarium: cannot open {}: {e}", args.folder.display());
+            eprintln!(
+                "beamarium: cannot take the one-window lock for {}: {e}",
+                args.folder.display()
+            );
             std::process::exit(1);
         }
     };
+    eprintln!("beamarium: window_socket {}", holder.socket().display());
     let title: SharedString = args
         .folder
         .file_name()
@@ -552,11 +556,11 @@ fn main() {
         cx.activate(true);
 
         let (activate, mut activations) = futures::channel::mpsc::unbounded();
-        holder.serve(move || {
-            let _ = activate.unbounded_send(());
+        holder.serve(move |activation| {
+            let _ = activate.unbounded_send(activation);
         });
         cx.spawn(async move |cx| {
-            while activations.next().await.is_some() {
+            while let Some(activation) = activations.next().await {
                 eprintln!("beamarium: another launch on this folder, bringing the window forward");
                 let shown = window.update(cx, |_, window, cx| {
                     cx.activate(true);
@@ -565,13 +569,17 @@ fn main() {
                 if shown.is_err() {
                     break;
                 }
+                activation.shown();
             }
         })
         .detach();
 
         let quit_core = core_for_quit;
         let ws = workspace.clone();
+        let mut holder = Some(holder);
         cx.on_app_quit(move |cx| {
+            // A launch from here on opens its own window.
+            drop(holder.take());
             quit_core.shutdown();
             let clients = ws.update(cx, |ws, _| std::mem::take(&mut ws.clients));
             // Each drop stops its server within about a second, so stop them together, and

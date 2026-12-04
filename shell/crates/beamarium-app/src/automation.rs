@@ -281,9 +281,10 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
             .map(|row| {
                 json!({
                     "server": row.kind.key(),
+                    "in_use": row.in_use_text(),
+                    "version": row.version().cloned().map(String::from),
                     "source": row.source.map(String::from),
                     "channel": row.channel,
-                    "version": row.version.map(String::from),
                 })
             })
             .collect();

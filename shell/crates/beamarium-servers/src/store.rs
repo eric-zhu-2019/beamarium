@@ -49,7 +49,8 @@ pub enum Trigger {
 pub enum Reported {
     /// The version is marked bad and deleted, and `current` is what runs now.
     RolledBack { current: Option<Version> },
-    /// A pinned or path source: nothing is marked bad, deleted, or downloaded again.
+    /// A pinned or path source, or a managed version with nothing to roll back to: nothing
+    /// is marked bad, deleted, or downloaded again.
     Kept,
 }
 
@@ -347,8 +348,10 @@ impl Store {
     }
 
     /// Reports that `version` reached `Failed` for a server run from `source`. A managed version
-    /// is marked bad, rolled back to the previous one, and deleted. A pinned or path source is
-    /// the user's choice, so its files stay and nothing downloads again.
+    /// is marked bad, rolled back to the previous one, and deleted. With no previous version
+    /// there is nothing to roll back to, so the only install stays and is not marked bad. A
+    /// pinned or path source is the user's choice, so its files stay and nothing downloads
+    /// again.
     ///
     /// Blocks on `servers/.lock`, which another Beamarium process may hold for a whole install.
     /// Never call it on the UI thread: the app calls `Servers::report_failed`, which runs it on
@@ -365,6 +368,9 @@ impl Store {
         let _lock = install::lock(&self.layout.root)?;
         self.remove_stale_temps(id)?;
         let mut state = self.state(id)?;
+        if state.current.as_ref() == Some(version) && state.previous.is_none() {
+            return Ok(Reported::Kept);
+        }
         state.mark_bad(version);
         state.write(&self.layout.state_path(id))?;
         install::prune(&self.layout, id, &state)?;
