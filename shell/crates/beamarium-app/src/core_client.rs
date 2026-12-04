@@ -2,6 +2,7 @@
 //!
 //! One supervisor thread owns all state. Every other thread only sends it `Event`s.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufReader};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -39,6 +40,15 @@ impl CoreStatus {
 pub enum CoreUpdate {
     Status(CoreStatus),
     Workspace(Vec<Project>),
+    Toolchain(Toolchain),
+}
+
+/// The environment to start a language server in for one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toolchain {
+    pub project: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub otp_major: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +155,13 @@ impl CoreClient {
         let _ = self.events.send(Event::Restart);
     }
 
+    /// Asks the core for `project`'s toolchain. The answer arrives as `CoreUpdate::Toolchain`.
+    /// A core that is not connected drops the request; the next `Workspace` update after it
+    /// connects is the cue to ask again.
+    pub fn toolchain_env(&self, project: PathBuf) {
+        let _ = self.events.send(Event::ToolchainEnv { project });
+    }
+
     /// Kills the core and removes the socket directory. Safe to call more than once.
     pub fn shutdown(&self) {
         let _ = self.events.send(Event::Shutdown);
@@ -225,6 +242,9 @@ enum Event {
         conn: u64,
     },
     Restart,
+    ToolchainEnv {
+        project: PathBuf,
+    },
     Shutdown,
 }
 
@@ -466,6 +486,23 @@ impl Supervisor {
                 (self.on_update)(CoreUpdate::Workspace(projects));
                 None
             }
+            Event::Message {
+                conn,
+                msg:
+                    ToShell::Toolchain {
+                        project,
+                        env,
+                        otp_major,
+                        ..
+                    },
+            } if self.is_current(conn) => {
+                (self.on_update)(CoreUpdate::Toolchain(Toolchain {
+                    project,
+                    env,
+                    otp_major,
+                }));
+                None
+            }
             Event::Message { .. } => None,
             Event::Closed { conn } if self.is_current(conn) => {
                 self.kill();
@@ -481,6 +518,10 @@ impl Supervisor {
             }
             Event::Exited { .. } => None,
             Event::Restart => Some(Input::RestartPressed),
+            Event::ToolchainEnv { project } => {
+                self.request(|id| ToCore::ToolchainEnv { id, project });
+                None
+            }
             Event::Shutdown => unreachable!("run handles shutdown"),
         }
     }
@@ -529,16 +570,18 @@ impl Supervisor {
     }
 
     fn open_workspace(&mut self) {
+        let root = self.root.clone();
+        self.request(|id| ToCore::OpenWorkspace { id, root });
+    }
+
+    fn request(&mut self, make: impl FnOnce(u64) -> ToCore) {
         let Some((_, stream)) = self.conn.as_mut() else {
             return;
         };
-        let request = ToCore::OpenWorkspace {
-            id: self.next_request,
-            root: self.root.clone(),
-        };
+        let request = make(self.next_request);
         self.next_request += 1;
         if let Err(e) = write_frame(stream, &request) {
-            eprintln!("beamarium: cannot send open_workspace: {e}");
+            eprintln!("beamarium: cannot send {request:?}: {e}");
         }
     }
 }

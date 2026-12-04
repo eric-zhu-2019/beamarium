@@ -130,6 +130,7 @@ fn core_client_sends_open_workspace_and_reports_the_reply() {
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok((_, CoreUpdate::Workspace(projects))) => break projects,
             Ok((_, CoreUpdate::Status(_))) => {}
+            Ok((_, other)) => panic!("unexpected {other:?}"),
             Err(e) => panic!("no workspace reply: {e}"),
         }
     };
@@ -150,8 +151,38 @@ fn core_client_gets_no_workspace_when_the_core_rejects_the_request() {
             CoreUpdate::Workspace(projects) => panic!("got a workspace {projects:?}"),
             CoreUpdate::Status(CoreStatus::Stopped) => break,
             CoreUpdate::Status(_) => {}
+            other => panic!("unexpected {other:?}"),
         }
     }
+}
+
+#[test]
+fn core_client_asks_for_a_toolchain_and_reports_the_reply() {
+    let (client, rx) = start_with(
+        fake_core(&[("FAKE_CORE_TOOLCHAIN", "1"), ("FAKE_CORE_LIFE", "30")]),
+        backoff(Duration::from_secs(60)),
+    );
+    loop {
+        match rx.recv_timeout(Duration::from_secs(10)).expect("an update") {
+            (_, CoreUpdate::Workspace(_)) => break,
+            (_, CoreUpdate::Status(_)) => {}
+            (_, other) => panic!("unexpected {other:?}"),
+        }
+    }
+    client.toolchain_env(ROOT.into());
+    let toolchain = loop {
+        match rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a toolchain reply")
+        {
+            (_, CoreUpdate::Toolchain(toolchain)) => break toolchain,
+            (_, CoreUpdate::Status(status)) => assert!(status.label() == "Core connected"),
+            (_, other) => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(toolchain.project, PathBuf::from(ROOT));
+    assert_eq!(toolchain.otp_major, Some(29));
+    assert_eq!(toolchain.env["PATH"], "/otp/bin");
 }
 
 #[test]

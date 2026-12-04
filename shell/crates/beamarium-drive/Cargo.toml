@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+beamarium-servers.workspace = true
+serde_json.workspace = true
+tiny_http = "0.12"
+ureq = "3"
+
 [[bin]]
 name = "beamarium-drive"
 path = "src/main.rs"

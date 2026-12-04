@@ -14,6 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 beamarium-protocol.workspace = true
+beamarium-servers.workspace = true
 gpui.workspace = true
 gpui-platform.workspace = true
 gpui-component.workspace = true

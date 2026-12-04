@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 fn to_core_name(m: &ToCore) -> &'static str {
     match m {
         ToCore::OpenWorkspace { .. } => "open_workspace",
+        ToCore::ToolchainEnv { .. } => "toolchain_env",
     }
 }
 
@@ -19,15 +20,22 @@ fn to_shell_name(m: &ToShell) -> &'static str {
     match m {
         ToShell::Hello { .. } => "hello",
         ToShell::Workspace { .. } => "workspace",
+        ToShell::Toolchain { .. } => "toolchain",
         ToShell::Unknown => unreachable!("Unknown is never encoded"),
     }
 }
 
 fn to_core_examples() -> Vec<ToCore> {
-    vec![ToCore::OpenWorkspace {
-        id: 1,
-        root: "/work/toy_umbrella".into(),
-    }]
+    vec![
+        ToCore::OpenWorkspace {
+            id: 1,
+            root: "/work/toy_umbrella".into(),
+        },
+        ToCore::ToolchainEnv {
+            id: 2,
+            project: "/work/toy_rebar3".into(),
+        },
+    ]
 }
 
 fn to_shell_examples() -> Vec<ToShell> {
@@ -46,6 +54,17 @@ fn to_shell_examples() -> Vec<ToShell> {
                     path: "/work/toy_umbrella".into(),
                 },
             ],
+        },
+        ToShell::Toolchain {
+            id: 2,
+            project: "/work/toy_rebar3".into(),
+            env: [
+                ("PATH", "/opt/erlang/29.1.3/bin:/usr/bin:/bin"),
+                ("MIX_HOME", "/opt/elixir/.mix"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+            otp_major: Some(29),
         },
     ]
 }
