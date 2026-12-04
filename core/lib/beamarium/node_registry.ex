@@ -28,17 +28,17 @@ defmodule Beamarium.NodeRegistry do
   @spec delete(Path.t(), Path.t()) :: :ok
   def delete(root, project), do: GenServer.call(__MODULE__, {:delete, root, project})
 
-  @doc "The folder for Beamarium's files in `root`, created on first use."
+  @doc """
+  The folder for Beamarium's files in `root`, created on first use. Its mode is set on every
+  call, so a folder another tool opened up is closed again before a cookie goes in.
+  """
   @spec dir(Path.t()) :: Path.t()
   def dir(root) do
     dir = Path.join(root, ".beamarium")
-
-    unless File.dir?(dir) do
-      File.mkdir_p!(dir)
-      File.chmod!(dir, 0o700)
-      File.write!(Path.join(dir, ".gitignore"), "*\n")
-    end
-
+    File.mkdir_p!(dir)
+    File.chmod!(dir, 0o700)
+    ignore = Path.join(dir, ".gitignore")
+    unless File.exists?(ignore), do: File.write!(ignore, "*\n")
     dir
   end
 

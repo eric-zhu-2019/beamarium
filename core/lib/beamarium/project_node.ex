@@ -6,12 +6,17 @@ defmodule Beamarium.ProjectNode do
       :stopped → :booting → :up → :lost → :up
                          ↘ :exited    ↘ :exited
       :booting | :up | :lost → (stop) → :stopping → :stopped
-      :stopped → (attach) → :up | :refused
+      :stopped → (attach) → :booting → :up | :refused
 
   A managed node runs detached from the core under a small `sh` wrapper that writes the
   node's exit status to a file, so the node outlives a core restart and the next core finds
   it again through `Beamarium.NodeRegistry`. The node writes a ready file once its
   applications have started; the core counts the node up only then.
+
+  Connecting and loading the agent can each block for seconds on a node that hangs, so a
+  short-lived probe process does that work and sends its result back. The state machine
+  keeps only the reference of the probe it waits for and drops any other probe's result, so
+  Stop and status queries never wait on the network.
 
   Every state change goes to `notify` as `{:node_state, project, state}`, where `state` is the
   `Beamarium.Protocol` node state map.
@@ -30,6 +35,8 @@ defmodule Beamarium.ProjectNode do
   @tail_lines 40
   @tail_bytes 16_384
   @line_chars 300
+  @log_max_bytes 4_194_304
+  @log_keep_bytes 1_048_576
 
   defstruct [
     :root,
@@ -43,6 +50,7 @@ defmodule Beamarium.ProjectNode do
     :since_ms,
     :exit,
     :reason,
+    :probe,
     polls: 0,
     agent_failures: 0
   ]
@@ -124,7 +132,11 @@ defmodule Beamarium.ProjectNode do
         {:ok, :stopped, data}
 
       entry ->
-        {:ok, :booting, %{data | target: struct(Target, Map.put(entry, :managed, true))}}
+        target = struct(Target, Map.put(entry, :managed, true))
+        data = %{data | target: target, since_ms: now_ms()}
+
+        # A node that had booted runs on unseen by this core, which is what lost means.
+        if ready?(target), do: {:ok, :lost, data}, else: {:ok, :booting, data}
     end
   end
 
@@ -140,7 +152,7 @@ defmodule Beamarium.ProjectNode do
         {:keep_state, %{data | polls: 0, agent_failures: 0}, [{:state_timeout, 0, :poll}]}
 
       :lost ->
-        {:keep_state_and_data, [{:state_timeout, @lost_poll, :poll}]}
+        {:keep_state_and_data, [{:state_timeout, 0, :poll}]}
 
       _ ->
         :keep_state_and_data
@@ -178,25 +190,19 @@ defmodule Beamarium.ProjectNode do
 
   def handle_event(:cast, {:attach, name, cookie}, state, data)
       when state in [:stopped, :exited, :refused] do
-    again(state, attach_node(%{data | pending_start: nil}, name, cookie))
+    again(state, attach_node(%{data | pending_start: nil, exit: nil}, name, cookie))
   end
 
-  # A managed node counts as stopped only once its OS process is gone, so a Start cannot
-  # race the old node, and a core that dies meanwhile leaves the registry entry for the next
-  # core to find.
-  def handle_event(:cast, :stop, state, %{target: %Target{managed: true}} = data)
-      when state in [:booting, :up, :lost] do
-    stop_target(data.target, self())
-    {:next_state, :stopping, %{data | info: nil, pending_start: nil}}
-  end
-
+  # A node counts as stopped only once a managed node's OS process is gone, or an attached
+  # node holds nothing of Beamarium's, so a Start or Attach cannot race the old node, and a
+  # core that dies meanwhile leaves the registry entry for the next core to find.
   def handle_event(:cast, :stop, state, data) when state in [:booting, :up, :lost] do
-    :erlang.disconnect_node(node_atom(data.target))
-    {:next_state, :stopped, %{data | target: nil, info: nil, pending_start: nil}}
+    stop_target(data.target, self())
+    {:next_state, :stopping, %{data | info: nil, pending_start: nil, probe: nil}}
   end
 
   def handle_event(:info, {:stopped, node}, :stopping, %{target: %Target{node: node}} = data) do
-    NodeRegistry.delete(data.root, data.project)
+    if data.target.managed, do: NodeRegistry.delete(data.root, data.project)
     {:next_state, :stopped, %{data | target: nil}}
   end
 
@@ -206,17 +212,27 @@ defmodule Beamarium.ProjectNode do
   def handle_event(:cast, _ignored, _state, _data), do: :keep_state_and_data
 
   def handle_event(:state_timeout, :poll, :booting, data), do: poll_booting(data)
-  def handle_event(:state_timeout, :poll, :lost, data), do: poll_lost(data)
+  def handle_event(:state_timeout, :poll, :lost, data), do: {:keep_state, probe(data, true)}
 
+  def handle_event(:info, {:probe, ref, result}, state, %{probe: ref} = data),
+    do: probed(state, result, watch(%{data | probe: nil}, result))
+
+  def handle_event(:info, {:probe, _stale, result}, state, data) do
+    drop_probe(result, state, data)
+    :keep_state_and_data
+  end
+
+  # An attached node may run on another host, so whether it still runs is left to the probe
+  # in the lost state, which may wait on the network.
   def handle_event(:info, {:nodedown, node}, state, %{target: %Target{} = target} = data)
       when state in [:booting, :up] do
-    if node == node_atom(target) do
+    if Atom.to_string(node) == target.node do
       data = %{data | target: %{target | connected: false}}
 
       cond do
         state == :booting -> {:keep_state, data}
-        alive?(target) -> {:next_state, :lost, %{data | since_ms: now_ms()}}
-        true -> exited(data)
+        target.managed and not alive?(target) -> exited(data)
+        true -> {:next_state, :lost, %{data | since_ms: now_ms()}}
       end
     else
       :keep_state_and_data
@@ -269,7 +285,6 @@ defmodule Beamarium.ProjectNode do
     env =
       Map.merge(data.env, %{
         "MIX_ENV" => "dev",
-        "ERL_EPMD_ADDRESS" => "127.0.0.1",
         "BM_LOG" => files.log,
         "BM_PID" => files.pid,
         "BM_STATUS" => files.status,
@@ -278,7 +293,8 @@ defmodule Beamarium.ProjectNode do
 
     port_env =
       Enum.map(env, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end) ++
-        Enum.map(~w(BEAMARIUM_SOCKET ERL_CRASH_DUMP_SECONDS), &{String.to_charlist(&1), false})
+        Enum.map(~w(BEAMARIUM_SOCKET ERL_CRASH_DUMP_SECONDS), &{String.to_charlist(&1), false}) ++
+        [{~c"ERL_EPMD_ADDRESS", epmd_address()}]
 
     argv = command(data.kind, data.project, name, cookie, flags)
     spawned_at = now_ms()
@@ -288,6 +304,18 @@ defmodule Beamarium.ProjectNode do
     case open_port(opts) do
       {:ok, port} -> await_wrapper(port, name, cookie, dir, spawned_at)
       error -> error
+    end
+  end
+
+  # `erl` starts an epmd on every boot, which exits when port 4369 is taken. With
+  # ERL_EPMD_ADDRESS set, that epmd binds loopback beside one already listening on every
+  # address, and shadows it for each lookup through 127.0.0.1, so the user's nodes vanish.
+  # The address is set only when no epmd answers. The node's own port stays on loopback
+  # either way, through `inet_dist_use_interface`.
+  defp epmd_address do
+    case :erl_epmd.names({127, 0, 0, 1}) do
+      {:ok, _} -> false
+      _ -> ~c"127.0.0.1"
     end
   end
 
@@ -324,13 +352,25 @@ defmodule Beamarium.ProjectNode do
 
   # Runs the node in the background with no terminal, writes its pid, and after it ends,
   # its exit status. The outer shell returns at once, so the node is no child of the core.
+  # The node appends to its log, so the log can be cut to its last part while the node
+  # writes, which keeps a chatty node from filling the disk.
   defp wrapper do
-    ~S"""
+    """
     exec </dev/null >/dev/null 2>&1
     (
-      "$@" >"$BM_LOG" 2>&1 </dev/null &
-      echo $! >"$BM_PID.tmp" && mv "$BM_PID.tmp" "$BM_PID"
-      wait $!
+      "$@" >>"$BM_LOG" 2>&1 </dev/null &
+      node=$!
+      echo $node >"$BM_PID.tmp" && mv "$BM_PID.tmp" "$BM_PID"
+      (
+        while kill -0 $node; do
+          sleep 2
+          if [ "$(wc -c <"$BM_LOG")" -gt #{@log_max_bytes} ]; then
+            tail -c #{@log_keep_bytes} "$BM_LOG" >"$BM_LOG.cut" && cat "$BM_LOG.cut" >"$BM_LOG"
+            rm -f "$BM_LOG.cut"
+          fi
+        done
+      ) &
+      wait $node
       echo $? >"$BM_STATUS.tmp" && mv "$BM_STATUS.tmp" "$BM_STATUS"
     ) &
     """
@@ -379,26 +419,60 @@ defmodule Beamarium.ProjectNode do
 
   ## Attaching to an external node
 
+  # Each node name and cookie that reaches an atom stays in the atom table, so input is
+  # checked first, and the probe makes atoms only for a name that epmd lists.
+  @node_name ~r/\A[A-Za-z0-9_-]{1,64}(@[A-Za-z0-9_.-]{1,190})?\z/
+  @cookie ~r/\A[\x21-\x7e]{1,255}\z/
+
   defp attach_node(data, name, cookie) do
     name = if String.contains?(name, "@"), do: name, else: "#{name}@#{short_host()}"
-    node = String.to_atom(name)
     target = %Target{node: name, cookie: cookie, managed: false}
 
-    with :ok <- ensure_distributed(),
-         true <- :erlang.set_cookie(node, String.to_atom(cookie)),
-         true <- Node.connect(node),
-         {:ok, data} <- connected(%{data | target: target, exit: nil}) do
-      {:next_state, :up, data}
-    else
-      _ ->
-        reason =
-          if registered?(name),
-            do: "Connection refused. Check the cookie.",
-            else: "No node named #{name} is running on this computer."
+    cond do
+      not Regex.match?(@node_name, name) ->
+        {:next_state, :refused, %{data | target: target, reason: "#{name} is not a node name."}}
 
+      not Regex.match?(@cookie, cookie) ->
+        reason = "A cookie is 1 to 255 printable characters with no spaces."
         {:next_state, :refused, %{data | target: target, reason: reason}}
+
+      true ->
+        {:next_state, :booting, %{data | target: target, info: nil}}
     end
   end
+
+  # Runs in the probe. Any failure leaves the core disconnected from the node and the node
+  # without the agent.
+  defp attach_probe(target) do
+    if registered?(target.node) do
+      case reach(target, true) do
+        {:reached, _, _} = reached ->
+          reached
+
+        {:unreachable, _} ->
+          release(target)
+          {:refused, "Connection refused. Check the cookie."}
+
+        {:agent_failed, target, error} ->
+          release(target)
+          {:refused, agent_refusal(target.node, error)}
+      end
+    else
+      {:refused, "No node named #{target.node} is running on this computer."}
+    end
+  end
+
+  defp agent_refusal(node, error) do
+    "Connected to #{node}, but Beamarium could not load its agent there: " <>
+      agent_cause(error)
+  end
+
+  defp agent_cause({:error, {:error, {:exception, :undef, [{module, _, _, _} | _]}}})
+       when module in [:compile, :erl_scan, :erl_parse],
+       do: "the node has no Erlang compiler (#{module} is missing)."
+
+  defp agent_cause(error),
+    do: String.slice(inspect(error, limit: 8, printable_limit: 200), 0, 300)
 
   defp short_host do
     {:ok, host} = :inet.gethostname()
@@ -416,6 +490,9 @@ defmodule Beamarium.ProjectNode do
 
   ## Polling
 
+  defp poll_booting(%{target: %Target{managed: false}} = data),
+    do: {:keep_state, start_probe(data, &attach_probe/1)}
+
   defp poll_booting(%{target: target} = data) do
     data = %{data | polls: data.polls + 1}
     target = if target.os_pid, do: target, else: %{target | os_pid: read_pid(file(target, :pid))}
@@ -425,28 +502,17 @@ defmodule Beamarium.ProjectNode do
       File.exists?(file(target, :status)) ->
         exited(data)
 
-      not target.connected and (ready?(target) or rem(data.polls, @connect_every) == 1) ->
-        case connect(data) do
-          {:ok, data} -> poll_booting_connected(data)
-          :error -> check_alive_then_poll(data)
-        end
+      target.connected and ready?(target) ->
+        {:keep_state, probe(data, true)}
 
       target.connected ->
-        poll_booting_connected(data)
+        {:keep_state, data, [{:state_timeout, @boot_poll, :poll}]}
+
+      ready?(target) or rem(data.polls, @connect_every) == 1 ->
+        {:keep_state, probe(data, ready?(target))}
 
       true ->
         check_alive_then_poll(data)
-    end
-  end
-
-  defp poll_booting_connected(data) do
-    if ready?(data.target) do
-      case up(data) do
-        {:ok, data} -> {:next_state, :up, data}
-        {:error, data} -> {:keep_state, data, [{:state_timeout, backoff(data), :poll}]}
-      end
-    else
-      {:keep_state, data, [{:state_timeout, @boot_poll, :poll}]}
     end
   end
 
@@ -456,61 +522,137 @@ defmodule Beamarium.ProjectNode do
       else: {:keep_state, data, [{:state_timeout, @boot_poll, :poll}]}
   end
 
-  defp poll_lost(data) do
-    with {:ok, data} <- connect(data),
-         {:ok, data} <- up(data) do
-      {:next_state, :up, data}
-    else
-      failed ->
-        data =
-          case failed do
-            {:error, data} -> data
-            :error -> data
-          end
+  ## Probes
 
-        if alive?(data.target),
-          do: {:keep_state, data, [{:state_timeout, max(@lost_poll, backoff(data)), :poll}]},
-          else: exited(data)
+  defp probe(data, agent?), do: start_probe(data, &reach(&1, agent?))
+
+  # The probe is linked, so it ends with the state machine. It never raises, so the state
+  # machine never ends with it.
+  defp start_probe(data, work) do
+    ref = make_ref()
+    owner = self()
+    target = data.target
+
+    spawn_link(fn ->
+      result =
+        try do
+          work.(target)
+        catch
+          kind, reason -> {:unreachable, {kind, reason}}
+        end
+
+      send(owner, {:probe, ref, result})
+    end)
+
+    %{data | probe: ref}
+  end
+
+  # Results: `{:reached, target, info}` once connected with the agent loaded,
+  # `{:connected, target}` when the agent was not asked for, `{:agent_failed, target, error}`,
+  # `{:unreachable, alive?}`, and, for an attach, `{:refused, reason}`.
+  defp reach(target, agent?) do
+    case connect(target) do
+      {:ok, target} when agent? -> load_agent(target)
+      {:ok, target} -> {:connected, target}
+      :error -> {:unreachable, alive?(target)}
     end
   end
 
-  defp connect(%{target: target} = data) do
+  defp connect(%Target{connected: true} = target), do: {:ok, target}
+
+  defp connect(target) do
+    node = node_atom(target)
+
     with :ok <- ensure_distributed(),
-         true <- :erlang.set_cookie(node_atom(target), String.to_atom(target.cookie)),
-         true <- Node.connect(node_atom(target)) do
-      :erlang.monitor_node(node_atom(target), true)
-      {:ok, %{data | target: %{target | connected: true}}}
+         true <- :erlang.set_cookie(node, String.to_atom(target.cookie)),
+         true <- Node.connect(node) do
+      {:ok, %{target | connected: true}}
     else
       _ -> :error
     end
   end
 
-  # For an attached node, which is up as soon as it is connected.
-  defp connected(%{target: target} = data) do
-    :erlang.monitor_node(node_atom(target), true)
-    up(%{data | target: %{target | connected: true}})
-  end
-
-  defp up(%{target: target} = data) do
+  defp load_agent(target) do
     node = node_atom(target)
 
     with {:ok, _} <- Agent.inject(node),
          {:ok, info} <- Agent.info(node) do
-      target = %{target | os_pid: info.os_pid}
-      if target.managed, do: remember(data, target)
-
-      info = Map.put(info, :boot_ms, boot_ms(target))
-      {:ok, %{data | target: target, info: info, agent_failures: 0}}
+      {:reached, %{target | os_pid: info.os_pid}, info}
     else
-      error ->
-        if data.agent_failures == 0,
-          do:
-            Logger.warning(
-              "node #{target.node} is connected but the agent failed: #{inspect(error)}"
-            )
-
-        {:error, %{data | agent_failures: data.agent_failures + 1}}
+      error -> {:agent_failed, target, error}
     end
+  end
+
+  # Node monitors belong to the process that sets them, so the state machine watches a node
+  # the probe connected.
+  defp watch(%{target: current} = data, result) do
+    case probed_target(result) do
+      %Target{connected: true} = target ->
+        unless current.connected, do: :erlang.monitor_node(node_atom(target), true)
+        %{data | target: target}
+
+      _ ->
+        data
+    end
+  end
+
+  defp probed_target({:reached, target, _}), do: target
+  defp probed_target({:connected, target}), do: target
+  defp probed_target({:agent_failed, target, _}), do: target
+  defp probed_target(_), do: nil
+
+  defp probed(:booting, {:reached, target, info}, data), do: up(data, target, info)
+  defp probed(:lost, {:reached, target, info}, data), do: up(data, target, info)
+
+  defp probed(:booting, {:refused, reason}, data),
+    do: {:next_state, :refused, %{data | reason: reason}}
+
+  defp probed(:booting, {:connected, _}, data),
+    do: {:keep_state, data, [{:state_timeout, @boot_poll, :poll}]}
+
+  defp probed(:booting, {:agent_failed, _, error}, data) do
+    data = agent_failed(data, error)
+    {:keep_state, data, [{:state_timeout, backoff(data), :poll}]}
+  end
+
+  defp probed(:booting, {:unreachable, _}, data), do: check_alive_then_poll(data)
+
+  defp probed(:lost, {:unreachable, false}, data), do: exited(data)
+
+  defp probed(:lost, result, data) do
+    data =
+      case result do
+        {:agent_failed, _, error} -> agent_failed(data, error)
+        _ -> data
+      end
+
+    {:keep_state, data, [{:state_timeout, max(@lost_poll, backoff(data)), :poll}]}
+  end
+
+  # A probe whose result nobody waits for may still have connected, for example to a node
+  # the user detached meanwhile. Unless that node is the one this state machine now holds,
+  # it is let go.
+  defp drop_probe(result, state, data) do
+    with %Target{connected: true} = target <- probed_target(result),
+         false <- state in [:booting, :up, :lost] and data.target.node == target.node do
+      spawn(fn -> release(target) end)
+    end
+  end
+
+  defp up(data, target, info) do
+    if target.managed, do: remember(data, target)
+    info = Map.put(info, :boot_ms, boot_ms(target))
+    {:next_state, :up, %{data | target: target, info: info, agent_failures: 0}}
+  end
+
+  defp agent_failed(data, error) do
+    if data.agent_failures == 0,
+      do:
+        Logger.warning(
+          "node #{data.target.node} is connected but the agent failed: #{inspect(error)}"
+        )
+
+    %{data | agent_failures: data.agent_failures + 1}
   end
 
   # An agent that keeps failing is tried less and less often, up to every 5 s, so the user's
@@ -561,7 +703,7 @@ defmodule Beamarium.ProjectNode do
 
     case File.open(path, [:read, :binary]) do
       {:ok, io} ->
-        size = File.stat!(path).size
+        {:ok, size} = :file.position(io, :eof)
 
         bytes =
           case :file.pread(io, max(size - @tail_bytes, 0), @tail_bytes) do
@@ -586,26 +728,44 @@ defmodule Beamarium.ProjectNode do
     end
   end
 
-  # Asks a managed node to stop, kills it after a grace period, and tells `owner` once it is
-  # gone. Runs apart from the state machine, which shows the node stopping meanwhile, and
-  # reports even if a step fails, so the node never stays stopping.
+  # Asks a managed node to stop and kills it after a grace period, or releases an attached
+  # node, and tells `owner` once done. Runs apart from the state machine, which shows the
+  # node stopping meanwhile, and reports even if a step fails, so the node never stays
+  # stopping.
   defp stop_target(%Target{} = target, owner) do
-    node = node_atom(target)
-    :erlang.monitor_node(node, false)
+    if node = existing_atom(target), do: :erlang.monitor_node(node, false)
 
     spawn(fn ->
       try do
-        target = %{target | os_pid: target.os_pid || await_pid(target, 2_000)}
-        if target.connected, do: :erpc.cast(node, :init, :stop, []), else: signal(target, "TERM")
-        await_exit(target, @stop_grace)
-        if alive?(target), do: signal(target, "KILL")
-        await_exit(target, 1_000)
-        :erlang.disconnect_node(node)
-        remove_dir(target)
+        if target.managed, do: stop_managed(target), else: release(target)
       after
         send(owner, {:stopped, target.node})
       end
     end)
+  end
+
+  defp stop_managed(target) do
+    node = node_atom(target)
+    target = %{target | os_pid: target.os_pid || await_pid(target, 2_000)}
+    if target.connected, do: :erpc.cast(node, :init, :stop, []), else: signal(target, "TERM")
+    await_exit(target, @stop_grace)
+    if alive?(target), do: signal(target, "KILL")
+    await_exit(target, 1_000)
+    :erlang.disconnect_node(node)
+    remove_dir(target)
+  end
+
+  # Leaves an attached node as it was before Beamarium connected: no agent module and no
+  # connection to this core.
+  defp release(%Target{} = target) do
+    node = existing_atom(target)
+
+    if node in Node.list(:connected) do
+      if not target.managed, do: Agent.remove(node)
+      :erlang.disconnect_node(node)
+    end
+
+    :ok
   end
 
   # The wrapper writes the pid a moment after it starts the node.
@@ -678,6 +838,13 @@ defmodule Beamarium.ProjectNode do
   defp ready?(target), do: File.exists?(file(target, :ready))
   defp file(%Target{dir: dir}, name), do: Path.join(dir, Atom.to_string(name))
   defp node_atom(%Target{node: node}), do: String.to_atom(node)
+
+  # A node whose name never became an atom was never connected.
+  defp existing_atom(%Target{node: node}) do
+    String.to_existing_atom(node)
+  rescue
+    ArgumentError -> nil
+  end
 
   defp read(path) do
     case File.read(path) do

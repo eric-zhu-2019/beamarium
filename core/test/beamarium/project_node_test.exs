@@ -4,7 +4,7 @@ defmodule Beamarium.ProjectNodeTest do
 
   import Beamarium.NodeCase
 
-  alias Beamarium.NodeRegistry
+  alias Beamarium.{Agent, NodeRegistry, ProjectNode}
 
   @moduletag timeout: 180_000
 
@@ -120,6 +120,19 @@ defmodule Beamarium.ProjectNodeTest do
     assert second =~ "bm_absent_two@localhost"
   end
 
+  test "attach input that cannot name a node is refused before it becomes an atom",
+       %{project: project} do
+    name = "bm bad #{System.unique_integer([:positive])}@localhost"
+    ProjectNode.attach(project, name, "c")
+    assert %{state: :refused, reason: reason} = await_state(project, [:refused, :booting])
+    assert reason =~ "not a node name"
+    assert_raise ArgumentError, fn -> String.to_existing_atom(name) end
+
+    ProjectNode.attach(project, "bm_absent_three@localhost", "two words")
+    assert %{state: :refused, reason: reason} = await_state(project, [:refused, :booting])
+    assert reason =~ "cookie"
+  end
+
   test "a project folder that is gone shows why the node could not start", %{root: root} do
     gone = Path.join(root, "gone")
     Beamarium.Projects.open(root, [%{path: gone, kind: :mix}], self())
@@ -129,5 +142,85 @@ defmodule Beamarium.ProjectNodeTest do
     assert %{state: :exited, log_tail: [message]} = await_state(gone, [:exited, :booting])
     assert message =~ "could not start the node"
     stop(root, gone)
+  end
+
+  test "starting a node beside a running epmd leaves the user's nodes findable by name",
+       %{project: project} do
+    external = start_external("bm#{System.unique_integer([:positive])}")
+    [short, host] = String.split(external, "@")
+    epmds = epmd_count()
+
+    start_up(project)
+
+    assert epmd_count() == epmds, "no second epmd starts"
+
+    assert {:port, _, _} =
+             :erl_epmd.port_please(String.to_charlist(short), String.to_charlist(host))
+  end
+
+  test "an attach whose agent cannot load says why and leaves the node untouched",
+       %{project: project} do
+    cookie = "bm#{System.unique_integer([:positive])}"
+
+    external =
+      start_external(
+        cookie,
+        "code:del_path(compiler), code:purge(compile), code:delete(compile), " <>
+          "code:purge(compile)."
+      )
+
+    ProjectNode.attach(project, external, cookie)
+    assert %{state: :booting, managed: false} = await_state(project, [:booting])
+    assert %{state: :refused, reason: reason} = await_state(project, [:refused, :up])
+    assert reason =~ "no Erlang compiler", reason
+    refute reason =~ "cookie"
+    assert Node.list(:connected) == []
+  end
+
+  test "a detached node keeps no agent and no connection", %{project: project} do
+    cookie = "bm#{System.unique_integer([:positive])}"
+    external = start_external(cookie)
+    node = String.to_atom(external)
+
+    ProjectNode.attach(project, external, cookie)
+    assert %{state: :up, managed: false} = await_state(project, [:up, :refused])
+    assert :erpc.call(node, :code, :is_loaded, [:beamarium_agent]) != false
+
+    ProjectNode.stop(project)
+    assert %{state: :stopped} = await_state(project, [:stopped])
+    assert Node.list(:connected) == []
+
+    true = Node.connect(node)
+    on_exit(fn -> :erlang.disconnect_node(node) end)
+    assert :erpc.call(node, :code, :is_loaded, [:beamarium_agent]) == false
+    assert Agent.remove(node) == :ok
+  end
+
+  test "a node that hangs while lost still stops and answers at once",
+       %{root: root, project: project} do
+    %{node: node} = start_up(project)
+    os_pid = os_pid(root, project)
+    on_exit(fn -> System.cmd("kill", ["-CONT", "#{os_pid}"]) end)
+
+    System.cmd("kill", ["-STOP", "#{os_pid}"])
+    :erlang.disconnect_node(String.to_atom(node))
+    assert %{state: :lost} = await_state(project, [:lost, :exited])
+    # The reconnect is now waiting on the hung node's handshake.
+    Process.sleep(300)
+
+    {query_us, :error} = :timer.tc(fn -> ProjectNode.target(project) end)
+    ProjectNode.stop(project)
+    {stop_us, %{state: :stopping}} = :timer.tc(fn -> await_state(project, [:stopping]) end)
+
+    assert query_us < 100_000, "a status query took #{div(query_us, 1000)} ms"
+    assert stop_us < 500_000, "Stop took #{div(stop_us, 1000)} ms to show stopping"
+    assert %{state: :stopped} = await_state(project, [:stopped], 15_000)
+  end
+
+  test "the state folder is closed to other users every time it is used", %{root: root} do
+    dir = NodeRegistry.dir(root)
+    File.chmod!(dir, 0o755)
+    assert NodeRegistry.dir(root) == dir
+    assert File.stat!(dir).mode |> Bitwise.band(0o777) == 0o700
   end
 end

@@ -78,8 +78,10 @@ defmodule Beamarium.AgentTest do
     # A fresh core has no distribution yet, and must not need it to read the registry.
     :ok = :net_kernel.stop()
 
-    assert %{state: :booting} = open(root, project)
+    Projects.open(root, [%{path: project, kind: :mix}], self())
     name = Atom.to_string(node)
+    # The node had booted, so it shows as running out of reach until the core reconnects.
+    assert %{state: :lost, node: ^name, managed: true} = await_state(project, [:lost, :booting])
     assert %{state: :up, node: ^name} = await_state(project, [:up, :exited])
     assert os_pid(root, project) == os_pid
 

@@ -24,6 +24,20 @@ defmodule Beamarium.Agent do
     kind, reason -> {:error, {kind, reason}}
   end
 
+  @doc """
+  Unloads the agent from `node` and ends any process still running its code, so a node
+  Beamarium detaches from keeps nothing of it.
+  """
+  @spec remove(node()) :: :ok | {:error, term()}
+  def remove(node) do
+    for step <- [:purge, :delete, :purge],
+        do: :erpc.call(node, :code, step, [:beamarium_agent], @timeout)
+
+    :ok
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
   @doc "The node's OTP release and OS pid."
   @spec info(node()) ::
           {:ok, %{otp_release: String.t(), os_pid: pos_integer()}} | {:error, term()}

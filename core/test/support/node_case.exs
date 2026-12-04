@@ -72,6 +72,48 @@ defmodule Beamarium.NodeCase do
     NodeRegistry.delete(root, project)
   end
 
+  @doc """
+  Starts a plain `erl` node outside Beamarium, the way a user runs one, after running
+  `eval` on it. Returns its full name, and kills it when the test ends.
+  """
+  def start_external(cookie, eval \\ "ok.") do
+    short = "bm_ext_#{System.unique_integer([:positive])}"
+    {:ok, host} = :inet.gethostname()
+
+    # The node joins distribution only after `eval`, so nobody reaches it half set up.
+    join =
+      "{ok, _} = net_kernel:start('#{short}', \#{name_domain => shortnames}), " <>
+        "erlang:set_cookie('#{cookie}')."
+
+    args =
+      ["-noinput", "-kernel", "inet_dist_use_interface", "{127,0,0,1}"] ++
+        ["-eval", eval, "-eval", join]
+
+    port = Port.open({:spawn_executable, System.find_executable("erl")}, [:binary, args: args])
+    {:os_pid, os_pid} = Port.info(port, :os_pid)
+    ExUnit.Callbacks.on_exit(fn -> System.cmd("kill", ["-9", "#{os_pid}"]) end)
+    await_registered(short, host, 100)
+    "#{short}@#{host}"
+  end
+
+  defp await_registered(_short, _host, 0), do: flunk("the external node never registered")
+
+  defp await_registered(short, host, tries) do
+    case :erl_epmd.port_please(String.to_charlist(short), host) do
+      {:port, _, _} ->
+        :ok
+
+      _ ->
+        Process.sleep(100)
+        await_registered(short, host, tries - 1)
+    end
+  end
+
+  def epmd_count do
+    {out, _} = System.cmd("pgrep", ["-x", "epmd"])
+    length(String.split(out, "\n", trim: true))
+  end
+
   def await_gone(_os_pid, 0), do: flunk("the node's OS process did not exit")
 
   def await_gone(os_pid, tries) do
