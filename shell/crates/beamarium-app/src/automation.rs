@@ -15,8 +15,8 @@ use beamarium_servers::{Channel, ServerKind};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
-    AnyWindowHandle, App, Entity, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px, size,
+    AnyWindowHandle, App, Entity, Focusable as _, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px, size,
 };
 use serde_json::json;
 
@@ -115,6 +115,19 @@ fn execute(
     workspace: &Entity<Workspace>,
     cx: &mut App,
 ) -> Result<String, String> {
+    if let Some(text) = line.strip_prefix("type ") {
+        for ch in text.chars() {
+            let keystroke = Keystroke {
+                modifiers: Modifiers::default(),
+                key: ch.to_string(),
+                key_char: Some(ch.to_string()),
+            };
+            let sent = std::time::Instant::now();
+            window.dispatch_keystroke(keystroke, cx);
+            mark_key(workspace, sent, cx);
+        }
+        return Ok("ok".into());
+    }
     let words: Vec<&str> = line.split_whitespace().collect();
     match words.as_slice() {
         ["dispatch", name] => {
@@ -126,35 +139,50 @@ fn execute(
             // `Keystroke::parse` wants a `&'static str`. Leaking a few bytes per dev command is fine.
             let source: &'static str = Box::leak(keystroke.to_string().into_boxed_str());
             let keystroke = Keystroke::parse(source).map_err(|e| e.to_string())?;
+            let sent = std::time::Instant::now();
             window.dispatch_keystroke(keystroke, cx);
+            mark_key(workspace, sent, cx);
             Ok("ok".into())
         }
         ["click", x, y] => {
-            let position = point(px(number(x)?), px(number(y)?));
-            let down = MouseDownEvent {
-                button: MouseButton::Left,
-                position,
-                modifiers: Modifiers::default(),
-                click_count: 1,
-                first_mouse: false,
-            };
-            window.dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position,
-                    ..Default::default()
-                }),
-                cx,
-            );
-            window.dispatch_event(PlatformInput::MouseDown(down), cx);
-            window.dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                }),
-                cx,
-            );
+            click(window, point(px(number(x)?), px(number(y)?)), cx);
+            Ok("ok".into())
+        }
+        ["click-tree", path] => {
+            let ws = workspace.read(cx);
+            let path = ws.root.join(path);
+            let bounds = ws.tree.read(cx).row_bounds.borrow().get(&path).copied();
+            let bounds =
+                bounds.ok_or_else(|| format!("no visible tree row for {}", path.display()))?;
+            click(window, bounds.center(), cx);
+            Ok("ok".into())
+        }
+        ["open", path] => {
+            let path = workspace.read(cx).root.join(path);
+            let editor = workspace.read(cx).editor.clone();
+            editor.update(cx, |pane, cx| pane.open(path, window, cx));
+            Ok("ok".into())
+        }
+        ["goto", line, column] => {
+            let line: u32 = line.parse().map_err(|_| format!("bad line {line:?}"))?;
+            let column: u32 = column
+                .parse()
+                .map_err(|_| format!("bad column {column:?}"))?;
+            let state = workspace.read(cx).editor.read(cx).active_state().cloned();
+            let state = state.ok_or("no file is open")?;
+            state.update(cx, |state, cx| {
+                state.set_cursor_position(
+                    gpui_component::input::Position::new(line, column),
+                    window,
+                    cx,
+                )
+            });
+            Ok("ok".into())
+        }
+        ["keylat", "reset"] => {
+            workspace.update(cx, |ws, cx| {
+                ws.editor.update(cx, |pane, _| pane.perf.clear_keys())
+            });
             Ok("ok".into())
         }
         ["resize", w, h] => {
@@ -309,6 +337,24 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
             None => json!(null),
         },
         "paints" => json!(ws.paints),
+        "editor" => editor(ws, window, cx),
+        "tree" => {
+            let tree = ws.tree.read(cx);
+            let rows: Vec<_> = tree
+                .rows
+                .iter()
+                .take(2000)
+                .map(|r| {
+                    json!({
+                        "path": r.path.strip_prefix(&ws.root).unwrap_or(&r.path),
+                        "depth": r.depth,
+                        "kind": format!("{:?}", r.kind),
+                        "expanded": r.expanded,
+                    })
+                })
+                .collect();
+            json!({ "rows": rows, "truncated": tree.truncated })
+        }
         "socket_dir" => return Ok(ws.core.socket_dir().display().to_string()),
         "core_pid" => core_pid,
         "regions" => regions(),
@@ -336,6 +382,83 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
         _ => return Err(format!("unknown query {what:?}")),
     };
     Ok(value.to_string())
+}
+
+/// The next painted frame closes the latency sample of the keystroke dispatched at `sent`.
+fn mark_key(workspace: &Entity<Workspace>, sent: std::time::Instant, cx: &mut App) {
+    let dispatch_ms = sent.elapsed().as_secs_f64() * 1000.0;
+    let editor = workspace.read(cx).editor.clone();
+    editor.update(cx, |pane, _| pane.perf.key_sent = Some((sent, dispatch_ms)));
+}
+
+fn click(window: &mut Window, position: gpui::Point<gpui::Pixels>, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
+fn editor(ws: &Workspace, window: &Window, cx: &App) -> serde_json::Value {
+    let pane = ws.editor.read(cx);
+    let tabs: Vec<_> = pane
+        .tab_paths()
+        .map(|path| {
+            let buffer = pane.store.get(path);
+            json!({
+                "path": path.strip_prefix(&ws.root).unwrap_or(path),
+                "active": pane.active_path() == Some(path),
+                "dirty": buffer.is_some_and(|b| b.is_dirty()),
+                "version": buffer.map(|b| b.version()),
+                "conflict": buffer.is_some_and(|b| b.conflict().is_some()),
+            })
+        })
+        .collect();
+    let active = pane.active_state().map(|state| {
+        let state = state.read(cx);
+        json!({
+            "len": state.text().len(),
+            "focused": state.focus_handle(cx).is_focused(window),
+        })
+    });
+    let stats = |samples: &std::collections::VecDeque<f64>| {
+        let mut v: Vec<f64> = samples.iter().copied().collect();
+        v.sort_by(f64::total_cmp);
+        let pct = |p: f64| (!v.is_empty()).then(|| v[((v.len() - 1) as f64 * p).round() as usize]);
+        json!({ "count": v.len(), "p50": pct(0.5), "p95": pct(0.95), "max": pct(1.0) })
+    };
+    json!({
+        "tabs": tabs,
+        "active": active,
+        "message": pane.message.as_ref().map(|m| m.to_string()),
+        "open_ms": pane.perf.open_ms,
+        "keys": stats(&pane.perf.key_ms),
+        "key_cpu": stats(&pane.perf.key_cpu_ms),
+        "key_wait": stats(
+            &pane.perf.key_ms.iter().zip(&pane.perf.key_cpu_ms).map(|(ms, cpu)| ms - cpu).collect()
+        ),
+    })
 }
 
 fn server_kind(key: &str) -> Result<ServerKind, String> {

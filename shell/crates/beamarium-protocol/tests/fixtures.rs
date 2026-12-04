@@ -48,10 +48,12 @@ fn to_shell_examples() -> Vec<ToShell> {
                 Project {
                     kind: ProjectKind::Umbrella,
                     path: "/work/toy_umbrella".into(),
+                    apps: vec!["/work/toy_umbrella/apps/toy_app".into()],
                 },
                 Project {
                     kind: ProjectKind::Rebar3,
                     path: "/work/toy_umbrella".into(),
+                    apps: vec![],
                 },
             ],
         },
@@ -127,7 +129,7 @@ fn encoding_sorts_keys_at_every_level() {
     let bytes = encode(&to_shell_examples()[1]);
     assert_eq!(
         String::from_utf8(bytes).unwrap(),
-        r#"{"id":1,"projects":[{"kind":"umbrella","path":"/work/toy_umbrella"},{"kind":"rebar3","path":"/work/toy_umbrella"}],"root":"/work/toy_umbrella","type":"workspace"}"#
+        r#"{"id":1,"projects":[{"apps":["/work/toy_umbrella/apps/toy_app"],"kind":"umbrella","path":"/work/toy_umbrella"},{"apps":[],"kind":"rebar3","path":"/work/toy_umbrella"}],"root":"/work/toy_umbrella","type":"workspace"}"#
     );
 }
 

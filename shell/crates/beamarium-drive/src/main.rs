@@ -4,6 +4,7 @@
 mod fake_releases;
 mod perf_lsp;
 mod perf_servers;
+mod perf_typing;
 mod servers;
 mod shell_process;
 
@@ -21,10 +22,15 @@ commands:
   dispatch <action>               e.g. beamarium::RestartCore, beamarium::Quit
   key <keystroke>                 e.g. cmd-q
   click <x> <y>                   window coordinates, as `query regions` reports them
+  click-tree <path>               click the tree row of a path relative to the folder
+  open <path>                     open a file as a tree click would, without the mouse
+  type <text>                     type each character, emoji and CJK included
+  goto <line> <column>            move the active editor's caret, both 0-based
+  keylat reset                    forget the keystroke latencies `query editor` reports
   resize <width> <height>
   query <what>                    status, title, notice, regions, projects, core_pid,
                                   socket_dir, actions, servers, lsp, prompt, settings,
-                                  frames, paints, or state
+                                  frames, paints, editor, tree, or state
   press <server> <button>         server expert or elp; button download, use-my-own,
                                   check-now, retry, restart-to-update, choose-binary,
                                   view-log, restart
@@ -42,6 +48,8 @@ commands:
   run <scenario>                  run a file of these commands, one per line, # for comments
   run perf-servers [...]          the E2a perf probe; needs no --socket
   run perf-lsp-ready [...]        the E2 perf probe; needs no --socket
+  run perf-typing <path>          the E3 perf probe: open <path> from the tree, type 1,000
+                                  characters at 20 per second, check the frame budgets
 
 without --socket:
   servers <install|check|report-failed|state> ...
@@ -84,7 +92,7 @@ fn main() -> ExitCode {
 }
 
 /// How long a one-shot command waits for the shell's reply.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
     match words {
@@ -111,6 +119,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
             thread::sleep(Duration::from_millis(ms));
             Ok(())
         }
+        ["run", "perf-typing", file] => perf_typing::main(socket, file),
         ["run", scenario] => {
             let text = std::fs::read_to_string(scenario).map_err(|e| format!("{scenario}: {e}"))?;
             for line in text.lines().map(str::trim) {
@@ -125,7 +134,8 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
         }
         [
             "dispatch" | "key" | "click" | "resize" | "query" | "window-id" | "press"
-            | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate",
+            | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate"
+            | "click-tree" | "open" | "type" | "goto" | "keylat",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),
@@ -170,7 +180,7 @@ fn print(line: String) -> Result<(), String> {
 /// Sends one command line and returns the shell's reply. A shell that quits on the command
 /// closes the socket instead of replying, which counts as `ok`. No reply within `timeout` is an
 /// error.
-fn request(socket: &Path, line: &str, timeout: Duration) -> Result<String, String> {
+pub(crate) fn request(socket: &Path, line: &str, timeout: Duration) -> Result<String, String> {
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     stream

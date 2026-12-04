@@ -1,6 +1,8 @@
 #[cfg(debug_assertions)]
 mod automation;
+mod editor;
 mod servers_view;
+mod tree;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -16,18 +18,21 @@ use beamarium_app::workspace_lock::{self, Claim};
 use beamarium_lsp::{Config, LspClient, Status as LspStatus};
 use beamarium_protocol::{Project, ProjectKind};
 use beamarium_servers::{ServerKind, Settings};
+use editor::EditorPane;
+use editor::watch::Watch;
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
-    App, AppContext as _, Bounds, Context, Div, IntoElement, ParentElement as _, Pixels, Render,
-    SharedString, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
-    canvas, div, px, size,
+    App, AppContext as _, Bounds, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, canvas, div, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_component::{ActiveTheme as _, Root, Sizable as _};
+use tree::FileTree;
 
-actions!(beamarium, [Quit, RestartCore, OpenSettings]);
+actions!(beamarium, [Quit, RestartCore, OpenSettings, Save]);
 
 const USAGE: &str = "usage: beamarium [--core-dev <core-dir>] <folder>";
 
@@ -93,6 +98,11 @@ pub struct Workspace {
     /// Painted bounds of each region by name, for automation queries.
     pub regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
     first_frame_logged: bool,
+    pub root: PathBuf,
+    pub editor: Entity<EditorPane>,
+    pub tree: Entity<FileTree>,
+    /// Watches the workspace folder until the window closes. `None` if watching failed.
+    watch: Option<Watch>,
 }
 
 /// The longest quit waits for the language servers to stop.
@@ -181,7 +191,7 @@ impl Workspace {
         }
     }
 
-    fn apply(&mut self, update: CoreUpdate) {
+    fn apply(&mut self, update: CoreUpdate, cx: &mut Context<Self>) {
         match update {
             CoreUpdate::Status(status) => {
                 if matches!(status, CoreStatus::Connected { .. }) {
@@ -196,6 +206,8 @@ impl Workspace {
                     }
                     self.core.toolchain_env(project.path.clone());
                 }
+                self.tree
+                    .update(cx, |tree, cx| tree.set_projects(projects.clone(), cx));
                 self.projects = Some(projects);
             }
             CoreUpdate::Toolchain(toolchain) => {
@@ -273,6 +285,30 @@ impl Workspace {
             .collect()
     }
 
+    /// Rechecks each open buffer whose file changed and walks the folder again.
+    fn files_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(paths) = self.watch.as_ref().map(Watch::take) else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        self.editor.update(cx, |pane, cx| {
+            // A changed folder (FSEvents asks for a rescan that way) covers every open file
+            // under it.
+            let open: Vec<PathBuf> = pane
+                .store
+                .paths()
+                .filter(|open| paths.iter().any(|changed| open.starts_with(changed)))
+                .cloned()
+                .collect();
+            for path in open {
+                pane.check_disk(path, window, cx);
+            }
+        });
+        self.tree.update(cx, |tree, cx| tree.rewalk(cx));
+    }
+
     pub fn restart_clients(&self, kind: ServerKind) {
         for ((k, _), client) in &self.clients {
             if *k == kind {
@@ -302,6 +338,9 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.regions.borrow_mut().clear();
+        let prompt = self
+            .prompt()
+            .map(|(kind, text)| servers_view::prompt_banner(kind, text, cx));
         let editor_content = if let Some(kind) = self.log_open {
             let lines = self
                 .client(kind)
@@ -322,8 +361,7 @@ impl Render for Workspace {
                 cx,
             ))
         } else {
-            self.prompt()
-                .map(|(kind, text)| servers_view::prompt_banner(kind, text, cx))
+            None
         };
         let server_items = servers_view::status_items(self.shown_items(), cx);
         let theme = cx.theme();
@@ -344,16 +382,24 @@ impl Render for Workspace {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
+            .flex()
+            .flex_col()
             .child(heading("Files"))
             .children(
                 self.notice()
                     .map(|notice| div().px_2().text_sm().child(notice)),
-            );
+            )
+            .child(self.tree.clone());
+        let pane = editor_content.is_none().then(|| self.editor.clone());
         let editor = self
             .region("editor")
             .flex_1()
             .min_w_0()
-            .children(editor_content);
+            .flex()
+            .flex_col()
+            .children(prompt)
+            .children(editor_content)
+            .children(pane);
         let runtime = self
             .region("runtime")
             .w(px(260.))
@@ -403,6 +449,9 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|ws, _: &Save, window, cx| {
+                ws.editor.update(cx, |pane, cx| pane.save(window, cx))
+            }))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
@@ -481,8 +530,12 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         name_fonts_before_init(cx);
         gpui_component::init(cx);
+        editor::languages::register();
         adopt_default_themes(cx);
-        cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([
+            gpui::KeyBinding::new("cmd-q", Quit, None),
+            gpui::KeyBinding::new("cmd-s", Save, None),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let (tx, mut updates) = futures::channel::mpsc::unbounded();
@@ -517,6 +570,14 @@ fn main() {
             },
         );
 
+        let (files_tx, mut files_changed) = futures::channel::mpsc::unbounded();
+        let watch = Watch::start(&args.folder, move || {
+            let _ = files_tx.unbounded_send(());
+        })
+        .map_err(|e| eprintln!("beamarium: cannot watch {}: {e}", args.folder.display()))
+        .ok();
+        let folder = args.folder.clone();
+
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         let mut workspace = None;
         let window = cx
@@ -531,6 +592,16 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    let regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>> =
+                        Default::default();
+                    let editor = cx.new(|_| EditorPane::new(regions.clone()));
+                    let open: tree::OpenFile = Rc::new({
+                        let editor = editor.clone();
+                        move |path, window, cx| {
+                            editor.update(cx, |pane, cx| pane.open(path, window, cx))
+                        }
+                    });
+                    let tree = cx.new(|cx| FileTree::new(folder, open, cx));
                     let ws = cx.new(|_| Workspace {
                         status: CoreStatus::Starting,
                         projects: None,
@@ -544,8 +615,12 @@ fn main() {
                         frames: None,
                         frames_generation: 0,
                         paints: 0,
-                        regions: Default::default(),
+                        regions,
                         first_frame_logged: false,
+                        root: args.folder.clone(),
+                        editor,
+                        tree,
+                        watch,
                     });
                     workspace = Some(ws.clone());
                     cx.new(|cx| Root::new(ws, window, cx))
@@ -612,7 +687,7 @@ fn main() {
             while let Some(update) = updates.next().await {
                 let applied = window.update(cx, |_, window, cx| {
                     ws.update(cx, |ws, cx| {
-                        ws.apply(update);
+                        ws.apply(update, cx);
                         cx.notify();
                     });
                     window.refresh();
@@ -633,6 +708,19 @@ fn main() {
                         cx.notify();
                     });
                     window.refresh();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let ws = workspace.clone();
+        cx.spawn(async move |cx| {
+            while files_changed.next().await.is_some() {
+                let applied = window.update(cx, |_, window, cx| {
+                    ws.update(cx, |ws, cx| ws.files_changed(window, cx));
                 });
                 if applied.is_err() {
                     break;

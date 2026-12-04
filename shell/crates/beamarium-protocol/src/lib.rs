@@ -51,6 +51,8 @@ pub enum ToShell {
 pub struct Project {
     pub kind: ProjectKind,
     pub path: PathBuf,
+    /// The app folders of an umbrella or a multi-app rebar3 project. Empty for a single app.
+    pub apps: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

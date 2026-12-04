@@ -9,8 +9,16 @@ defmodule Beamarium.WorkspaceTest do
   for {dir, kind} <- [toy_mix: :mix, toy_umbrella: :umbrella, toy_rebar3: :rebar3] do
     test "#{dir} is one #{kind} project" do
       root = Path.join(@fixtures, unquote(to_string(dir)))
-      assert Workspace.detect(root) == [%Project{kind: unquote(kind), path: root}]
+      assert [%Project{kind: unquote(kind), path: ^root}] = Workspace.detect(root)
     end
+  end
+
+  test "an umbrella's apps come back as absolute paths" do
+    root = Path.join(@fixtures, "toy_umbrella")
+
+    assert Workspace.detect(root) == [
+             %Project{kind: :umbrella, path: root, apps: [Path.join(root, "apps/toy_app")]}
+           ]
   end
 
   test "a folder with no project file has no projects" do
@@ -27,7 +35,7 @@ defmodule Beamarium.WorkspaceTest do
     end
     """)
 
-    assert Workspace.detect(root) == [%Project{kind: :mix, path: root}]
+    assert Workspace.detect(root) == [%Project{kind: :mix, path: root, apps: []}]
   end
 
   @tag :tmp_dir
@@ -39,7 +47,7 @@ defmodule Beamarium.WorkspaceTest do
     end
     """)
 
-    assert Workspace.detect(root) == [%Project{kind: :umbrella, path: root}]
+    assert Workspace.detect(root) == [%Project{kind: :umbrella, path: root, apps: []}]
   end
 
   @tag :tmp_dir
@@ -54,6 +62,6 @@ defmodule Beamarium.WorkspaceTest do
     end
     ''')
 
-    assert Workspace.detect(root) == [%Project{kind: :mix, path: root}]
+    assert Workspace.detect(root) == [%Project{kind: :mix, path: root, apps: []}]
   end
 end

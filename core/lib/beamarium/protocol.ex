@@ -38,8 +38,8 @@ defmodule Beamarium.Protocol do
 
   defmodule Project do
     @moduledoc false
-    @enforce_keys [:kind, :path]
-    defstruct [:kind, :path]
+    @enforce_keys [:kind, :path, :apps]
+    defstruct [:kind, :path, :apps]
   end
 
   @kinds %{"mix" => :mix, "umbrella" => :umbrella, "rebar3" => :rebar3}
@@ -88,9 +88,12 @@ defmodule Beamarium.Protocol do
 
   defp from_map(other), do: {:error, {:bad_message, other}}
 
-  defp project(%{"kind" => kind, "path" => path})
-       when is_map_key(@kinds, kind) and is_binary(path),
-       do: %Project{kind: Map.fetch!(@kinds, kind), path: path}
+  defp project(%{"kind" => kind, "path" => path, "apps" => apps} = project)
+       when is_map_key(@kinds, kind) and is_binary(path) and is_list(apps) do
+    if Enum.all?(apps, &is_binary/1),
+      do: %Project{kind: Map.fetch!(@kinds, kind), path: path, apps: apps},
+      else: project
+  end
 
   defp project(other), do: other
 
@@ -104,7 +107,11 @@ defmodule Beamarium.Protocol do
       "type" => "workspace",
       "id" => id,
       "root" => root,
-      "projects" => Enum.map(projects, &%{"kind" => Atom.to_string(&1.kind), "path" => &1.path})
+      "projects" =>
+        Enum.map(
+          projects,
+          &%{"kind" => Atom.to_string(&1.kind), "path" => &1.path, "apps" => &1.apps}
+        )
     }
   end
 
