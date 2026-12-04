@@ -1,6 +1,8 @@
 //! Writing a buffer to its file. A save formats within [`FORMAT_LIMIT`], then writes a
 //! temp file next to the target, syncs it, and renames it over the target, so a crash leaves
-//! either the old file or the new one and never a torn one.
+//! either the old file or the new one and never a torn one. A hard-linked file is rewritten in
+//! place instead, behind a synced backup copy that a failed write restores and a crash leaves
+//! next to it.
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -63,6 +65,12 @@ pub fn temp_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".{name}.beamarium-save"))
 }
 
+/// The copy of a hard-linked `target` a save keeps while it rewrites the file in place.
+pub fn backup_path(target: &Path) -> PathBuf {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    target.with_file_name(format!(".{name}.beamarium-backup"))
+}
+
 /// The file a save of `path` writes: the end of any symlink chain, even when that end does
 /// not exist yet, so the save never replaces a link with a regular file.
 pub fn target_of(path: &Path) -> io::Result<PathBuf> {
@@ -85,7 +93,8 @@ pub fn target_of(path: &Path) -> io::Result<PathBuf> {
 /// Writes `bytes` to the file at `path`. A symlink is written through to its target, a
 /// read-only file is refused with [`io::ErrorKind::PermissionDenied`], and an existing file
 /// keeps its permissions. A file with other hard links is rewritten in place so the links
-/// keep sharing it; any other file is replaced through a synced temp file and a rename.
+/// keep sharing it (see [`rewrite_in_place`]); any other file is replaced through a synced
+/// temp file and a rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let target = target_of(path)?;
     let meta = match fs::metadata(&target) {
@@ -99,13 +108,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             "the file is read-only",
         ));
     }
-    if meta.as_ref().is_some_and(|m| m.is_file() && m.nlink() > 1) {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&target)?;
-        file.write_all(bytes)?;
-        return file.sync_all();
+    if let Some(meta) = meta.as_ref().filter(|m| m.is_file() && m.nlink() > 1) {
+        return rewrite_in_place(
+            &target,
+            meta.permissions().mode() & 0o7777,
+            bytes,
+            |f, b| f.write_all(b),
+        );
     }
     let temp = temp_path(&target);
     let written = (|| {
@@ -136,6 +145,57 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = target.parent() {
         let _ = File::open(dir).and_then(|dir| dir.sync_all());
     }
+    Ok(())
+}
+
+/// Rewrites `target` in place with `write`. A synced backup copy of the old bytes sits next
+/// to it first; a failed write copies it back, and a crash leaves it for the user.
+fn rewrite_in_place(
+    target: &Path,
+    mode: u32,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let backup = backup_path(target);
+    match fs::remove_file(&backup) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let copied = (|| {
+        let mut copy = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&backup)?;
+        io::copy(&mut File::open(target)?, &mut copy)?;
+        copy.sync_all()
+    })();
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&backup);
+        return Err(e);
+    }
+    if let Some(dir) = backup.parent() {
+        let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    }
+    let written = (|| {
+        let mut file = OpenOptions::new().write(true).truncate(true).open(target)?;
+        write(&mut file, bytes)?;
+        file.sync_all()
+    })();
+    if let Err(e) = written {
+        let restored = (|| {
+            let mut file = OpenOptions::new().write(true).truncate(true).open(target)?;
+            io::copy(&mut File::open(&backup)?, &mut file)?;
+            file.sync_all()
+        })();
+        // A backup that could not be copied back stays, so the old bytes are not lost.
+        if restored.is_ok() {
+            let _ = fs::remove_file(&backup);
+        }
+        return Err(e);
+    }
+    let _ = fs::remove_file(&backup);
     Ok(())
 }
 
@@ -238,6 +298,25 @@ mod tests {
         write_atomic(&path, b"new").unwrap();
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(fs::read(&other).unwrap(), b"new");
+        assert!(!backup_path(&path).exists());
+    }
+
+    #[test]
+    fn a_failed_in_place_write_restores_the_hard_linked_file_and_removes_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ex");
+        let other = dir.path().join("b.ex");
+        fs::write(&path, "old text").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        let err = rewrite_in_place(&path, 0o644, b"new text", |file, bytes| {
+            file.write_all(&bytes[..3])?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert_eq!(fs::read(&path).unwrap(), b"old text");
+        assert_eq!(fs::read(&other).unwrap(), b"old text");
+        assert!(!backup_path(&path).exists());
     }
 
     #[test]

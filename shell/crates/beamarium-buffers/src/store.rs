@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -101,6 +102,15 @@ pub enum DiskOutcome {
     NotOpen,
 }
 
+/// Why the last save or reload of a file failed. Each kind clears on its own evidence.
+#[derive(Debug, Clone)]
+enum Failure {
+    /// Clears on the next disk read the store takes.
+    Reload(String),
+    /// Clears on a successful save, or on a disk read that finds a read-only file writable.
+    Save(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Buffer {
     text: Rope,
@@ -108,11 +118,14 @@ pub struct Buffer {
     /// The text the file holds as far as the buffer knows. The buffer is dirty when its text
     /// differs, so undoing back to it clears the dirty mark.
     saved_text: Rope,
+    /// Whether `text` differed from `saved_text` at a version, so renders skip the compare.
+    /// Cleared whenever `saved_text` changes.
+    dirty: Cell<Option<(Version, bool)>>,
     encoding: Encoding,
     read_only: bool,
-    /// Why the last save or reload of this file failed, until a save succeeds or the user
-    /// settles a conflict.
-    error: Option<String>,
+    /// Why the last save or reload of this file failed. A successful save and a settled
+    /// conflict clear either kind.
+    error: Option<Failure>,
     /// The bytes the store last loaded, wrote, or was told to keep, by hash.
     disk_hash: Hash,
     conflict: Option<Conflict>,
@@ -130,6 +143,7 @@ impl Buffer {
         let text = Rope::from_str(&loaded.text);
         Buffer {
             saved_text: text.clone(),
+            dirty: Cell::new(None),
             text,
             version: 0,
             encoding: loaded.encoding,
@@ -153,7 +167,21 @@ impl Buffer {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.text.len() != self.saved_text.len() || self.text != self.saved_text
+        if let Some((version, dirty)) = self.dirty.get()
+            && version == self.version
+        {
+            return dirty;
+        }
+        #[cfg(test)]
+        COMPARES.set(COMPARES.get() + 1);
+        let dirty = self.text.len() != self.saved_text.len() || self.text != self.saved_text;
+        self.dirty.set(Some((self.version, dirty)));
+        dirty
+    }
+
+    fn set_saved(&mut self, text: Rope) {
+        self.saved_text = text;
+        self.dirty.set(None);
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -161,7 +189,10 @@ impl Buffer {
     }
 
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        match &self.error {
+            Some(Failure::Reload(e) | Failure::Save(e)) => Some(e),
+            None => None,
+        }
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -363,7 +394,13 @@ impl BufferStore {
         if read.generation != buffer.generation {
             return DiskOutcome::Stale;
         }
+        let became_writable = buffer.read_only && !read.loaded.read_only;
         buffer.read_only = read.loaded.read_only;
+        if matches!(buffer.error, Some(Failure::Reload(_)))
+            || (became_writable && matches!(buffer.error, Some(Failure::Save(_))))
+        {
+            buffer.error = None;
+        }
         if read.loaded.hash == buffer.disk_hash {
             buffer.conflict = None;
             return DiskOutcome::Unchanged;
@@ -371,7 +408,7 @@ impl BufferStore {
         if buffer.is_dirty() {
             if read.base_version == buffer.version && read.edit.is_none() {
                 // The file now holds exactly the buffer's text.
-                buffer.saved_text = buffer.text.clone();
+                buffer.set_saved(buffer.text.clone());
                 buffer.disk_hash = read.loaded.hash;
                 buffer.encoding = read.loaded.encoding;
                 buffer.conflict = None;
@@ -389,7 +426,7 @@ impl BufferStore {
             Err(_) => return DiskOutcome::Stale,
         };
         let buffer = self.buffers.get_mut(path).expect("edit found it");
-        buffer.saved_text = buffer.text.clone();
+        buffer.set_saved(buffer.text.clone());
         buffer.disk_hash = read.loaded.hash;
         buffer.encoding = read.loaded.encoding;
         if applied.edits.is_empty() {
@@ -406,7 +443,7 @@ impl BufferStore {
             && let Some(conflict) = buffer.conflict.take()
         {
             buffer.disk_hash = conflict.disk.hash;
-            buffer.saved_text = Rope::from_str(&conflict.disk.text);
+            buffer.set_saved(Rope::from_str(&conflict.disk.text));
             buffer.error = None;
         }
     }
@@ -429,18 +466,18 @@ impl BufferStore {
             .edit(path, self.buffers[path].version, edits, Origin::Disk)
             .ok()?;
         let buffer = self.buffers.get_mut(path)?;
-        buffer.saved_text = buffer.text.clone();
+        buffer.set_saved(buffer.text.clone());
         buffer.disk_hash = disk.hash;
         buffer.encoding = disk.encoding;
         buffer.error = None;
         Some(applied)
     }
 
-    /// Records why reading the file failed. It shows until a save succeeds or the user
-    /// settles a conflict.
+    /// Records why reading the file failed. It shows until a read succeeds, a save
+    /// succeeds, or the user settles a conflict.
     pub fn reload_failed(&mut self, path: &Path, error: String) {
         if let Some(buffer) = self.buffers.get_mut(path) {
-            buffer.error = Some(error);
+            buffer.error = Some(Failure::Reload(error));
         }
     }
 
@@ -475,13 +512,59 @@ impl BufferStore {
         buffer.generation += 1;
         match result {
             Ok(hash) => {
-                buffer.saved_text = written;
+                buffer.set_saved(written);
                 buffer.disk_hash = hash;
                 buffer.conflict = None;
                 buffer.error = None;
             }
-            Err(e) => buffer.error = Some(e),
+            Err(e) => buffer.error = Some(Failure::Save(e)),
         }
         again
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPARES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dirty_mark_is_compared_once_per_version_and_saved_text() {
+        let path = Path::new("/w/a.ex");
+        let mut store = BufferStore::new();
+        store.open(path, crate::disk::decode(b"a").unwrap());
+        let edit = |store: &mut BufferStore, text: &str| {
+            let version = store.get(path).unwrap().version();
+            store
+                .edit(
+                    path,
+                    version,
+                    vec![Edit {
+                        range: 0..0,
+                        text: text.into(),
+                    }],
+                    Origin::Typing,
+                )
+                .unwrap();
+        };
+        let compares = |store: &BufferStore| {
+            let before = COMPARES.get();
+            for _ in 0..3 {
+                store.get(path).unwrap().is_dirty();
+            }
+            COMPARES.get() - before
+        };
+        assert_eq!(compares(&store), 1);
+        edit(&mut store, "b");
+        assert_eq!(compares(&store), 1);
+        assert!(store.get(path).unwrap().is_dirty());
+        store.begin_save(path).unwrap();
+        store.finish_save(path, Ok(crate::disk::hash(b"ba")));
+        assert_eq!(compares(&store), 1);
+        assert!(!store.get(path).unwrap().is_dirty());
     }
 }

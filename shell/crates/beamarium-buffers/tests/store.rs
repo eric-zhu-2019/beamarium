@@ -370,6 +370,43 @@ fn a_save_error_belongs_to_its_buffer_and_clears_when_the_conflict_or_a_save_set
 }
 
 #[test]
+fn a_good_read_clears_a_reload_error_and_a_writable_file_clears_a_read_only_save_error() {
+    let (mut store, mut editor) = open("a");
+    store.reload_failed(path(), "Cannot reload a.ex: not UTF-8 text".into());
+    let reloaded = store.disk_changed(path(), read(&store, "b"));
+    assert!(matches!(reloaded, DiskOutcome::Reloaded(_)));
+    assert_eq!(store.get(path()).unwrap().error(), None);
+
+    let mut locked = read(&store, "b");
+    locked.loaded.read_only = true;
+    store.disk_changed(path(), locked);
+    editor.text = Rope::from_str("b");
+    editor.replace(&mut store, 1..1, "!");
+    store.begin_save(path()).unwrap();
+    store.finish_save(
+        path(),
+        Err("Cannot save a.ex: the file is read-only".into()),
+    );
+    let mut still_locked = read(&store, "b");
+    still_locked.loaded.read_only = true;
+    store.disk_changed(path(), still_locked);
+    assert!(store.get(path()).unwrap().error().is_some());
+    assert_eq!(
+        store.disk_changed(path(), read(&store, "b")),
+        DiskOutcome::Unchanged
+    );
+    assert_eq!(store.get(path()).unwrap().error(), None);
+
+    store.begin_save(path()).unwrap();
+    store.finish_save(path(), Err("Cannot save a.ex: disk full".into()));
+    store.disk_changed(path(), read(&store, "b"));
+    assert_eq!(
+        store.get(path()).unwrap().error(),
+        Some("Cannot save a.ex: disk full")
+    );
+}
+
+#[test]
 fn a_disk_read_carries_whether_the_file_is_read_only() {
     let (mut store, _) = open("a");
     assert!(!store.get(path()).unwrap().is_read_only());
