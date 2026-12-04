@@ -1,7 +1,8 @@
 # Stands in for the core. Says hello, answers open_workspace with no projects, then exits
 # with status 1 after FAKE_CORE_LIFE seconds. Exits 2 without replying unless the request is
 # exactly the open_workspace for FAKE_CORE_ROOT. With FAKE_CORE_SILENT set, it appends its pid
-# to that file and never says hello.
+# to that file and never says hello. With FAKE_CORE_TOOLCHAIN set, it then answers one
+# toolchain_env request for FAKE_CORE_ROOT with OTP major 29.
 use strict;
 use IO::Socket::UNIX;
 use JSON::PP;
@@ -25,5 +26,13 @@ my $root = JSON::PP->new->allow_nonref->encode($ENV{FAKE_CORE_ROOT});
 $body =~ /\A\{"id":(\d+),"root":\Q$root\E,"type":"open_workspace"\}\z/
     or die "bad open_workspace request: $body";
 send_frame(qq({"id":$1,"projects":[],"root":$root,"type":"workspace"}));
+if ($ENV{FAKE_CORE_TOOLCHAIN}) {
+    read($s, $len, 4) == 4 or exit 1;
+    $n = unpack("N", $len);
+    read($s, $body, $n) == $n or exit 1;
+    $body =~ /\A\{"id":(\d+),"project":\Q$root\E,"type":"toolchain_env"\}\z/
+        or die "bad toolchain_env request: $body";
+    send_frame(qq({"env":{"PATH":"/otp/bin"},"id":$1,"otp_major":29,"project":$root,"type":"toolchain"}));
+}
 select(undef, undef, undef, $ENV{FAKE_CORE_LIFE});
 exit 1;

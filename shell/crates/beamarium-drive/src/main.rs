@@ -1,8 +1,13 @@
-//! Drives a dev build of the shell through its `--automation` socket.
+//! Drives a dev build of the shell through its `--automation` socket, and the server store
+//! and a fake release server for live checks.
+
+mod fake_releases;
+mod perf_servers;
+mod servers;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,15 +21,42 @@ commands:
   click <x> <y>                   window coordinates, as `query regions` reports them
   resize <width> <height>
   query <what>                    status, title, notice, regions, projects, core_pid,
-                                  socket_dir, actions, or state
+                                  socket_dir, actions, servers, prompt, settings, frames,
+                                  or state
+  press <server> <button>         server expert or elp; button download, use-my-own,
+                                  check-now, retry, restart-to-update, choose-binary
+  set-source <server> <source>    managed, pinned:<version>, path:<file>, or path:
+  set-channel <server> <channel>  stable or nightly
+  frames start|stop               time every frame; read with `query frames`
   state                           same as `query state`
   window-id                       the CGWindowID for screencapture -l
   shot <out.png>                  capture the window
   sleep <ms>
-  run <scenario>                  run a file of these commands, one per line, # for comments";
+  run <scenario>                  run a file of these commands, one per line, # for comments
+  run perf-servers [...]          the E2a perf probe; needs no --socket
+
+without --socket:
+  servers <install|check|report-failed|state> ...
+  fake-releases [serve|publish|mode|log] ...";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let socketless = match words.as_slice() {
+        ["servers", rest @ ..] => Some(servers::main(rest)),
+        ["fake-releases", rest @ ..] => Some(fake_releases::main(rest)),
+        ["run", "perf-servers", rest @ ..] => Some(perf_servers::main(rest)),
+        _ => None,
+    };
+    if let Some(result) = socketless {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("beamarium-drive: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let socket = match args.iter().position(|a| a == "--socket") {
         Some(i) if i + 1 < args.len() => PathBuf::from(args.drain(i..i + 2).nth(1).unwrap()),
         _ => {
@@ -45,7 +77,7 @@ fn main() -> ExitCode {
 /// How long a one-shot command waits for the shell's reply.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn run(socket: &PathBuf, words: &[&str]) -> Result<(), String> {
+fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
     match words {
         ["wait-ready"] => wait_ready(socket, Duration::from_secs(60)),
         ["wait-ready", "--timeout", secs] => {
@@ -82,7 +114,8 @@ fn run(socket: &PathBuf, words: &[&str]) -> Result<(), String> {
             Ok(())
         }
         [
-            "dispatch" | "key" | "click" | "resize" | "query" | "window-id",
+            "dispatch" | "key" | "click" | "resize" | "query" | "window-id" | "press"
+            | "set-source" | "set-channel" | "frames",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),
@@ -97,7 +130,7 @@ fn print(line: String) -> Result<(), String> {
 /// Sends one command line and returns the shell's reply. A shell that quits on the command
 /// closes the socket instead of replying, which counts as `ok`. No reply within `timeout` is an
 /// error.
-fn request(socket: &PathBuf, line: &str, timeout: Duration) -> Result<String, String> {
+fn request(socket: &Path, line: &str, timeout: Duration) -> Result<String, String> {
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     stream
@@ -115,7 +148,7 @@ fn request(socket: &PathBuf, line: &str, timeout: Duration) -> Result<String, St
     }
 }
 
-fn wait_ready(socket: &PathBuf, timeout: Duration) -> Result<(), String> {
+fn wait_ready(socket: &Path, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut last = String::from("no reply");
     while Instant::now() < deadline {

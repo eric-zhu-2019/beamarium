@@ -1,6 +1,7 @@
 //! Every message between the shell and the core. Frames are a 4-byte big-endian length
 //! followed by one JSON object whose `type` names the message.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
@@ -12,7 +13,15 @@ pub const MAX_FRAME: usize = 64 << 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToCore {
-    OpenWorkspace { id: u64, root: PathBuf },
+    OpenWorkspace {
+        id: u64,
+        root: PathBuf,
+    },
+    /// Asks for the environment to start a language server in for `project`.
+    ToolchainEnv {
+        id: u64,
+        project: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +34,13 @@ pub enum ToShell {
         id: u64,
         root: PathBuf,
         projects: Vec<Project>,
+    },
+    /// The reply to `toolchain_env`. `otp_major` is `None` when no `erl` was found.
+    Toolchain {
+        id: u64,
+        project: PathBuf,
+        env: BTreeMap<String, String>,
+        otp_major: Option<u8>,
     },
     /// A message type this shell does not know, from a newer core. The shell skips it.
     #[serde(other, skip_serializing)]

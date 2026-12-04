@@ -24,6 +24,18 @@ defmodule Beamarium.Protocol do
     defstruct [:id, :root, :projects]
   end
 
+  defmodule ToolchainEnv do
+    @moduledoc false
+    @enforce_keys [:id, :project]
+    defstruct [:id, :project]
+  end
+
+  defmodule Toolchain do
+    @moduledoc false
+    @enforce_keys [:id, :project, :env, :otp_major]
+    defstruct [:id, :project, :env, :otp_major]
+  end
+
   defmodule Project do
     @moduledoc false
     @enforce_keys [:kind, :path]
@@ -56,6 +68,24 @@ defmodule Beamarium.Protocol do
       else: {:error, {:bad_message, projects}}
   end
 
+  defp from_map(%{"type" => "toolchain_env", "id" => id, "project" => project})
+       when is_integer(id) and is_binary(project),
+       do: {:ok, %ToolchainEnv{id: id, project: project}}
+
+  defp from_map(%{
+         "type" => "toolchain",
+         "id" => id,
+         "project" => project,
+         "env" => env,
+         "otp_major" => otp_major
+       })
+       when is_integer(id) and is_binary(project) and is_map(env) and
+              (is_nil(otp_major) or is_integer(otp_major)) do
+    if Enum.all?(env, fn {k, v} -> is_binary(k) and is_binary(v) end),
+      do: {:ok, %Toolchain{id: id, project: project, env: env, otp_major: otp_major}},
+      else: {:error, {:bad_message, env}}
+  end
+
   defp from_map(other), do: {:error, {:bad_message, other}}
 
   defp project(%{"kind" => kind, "path" => path})
@@ -75,6 +105,19 @@ defmodule Beamarium.Protocol do
       "id" => id,
       "root" => root,
       "projects" => Enum.map(projects, &%{"kind" => Atom.to_string(&1.kind), "path" => &1.path})
+    }
+  end
+
+  defp to_map(%ToolchainEnv{id: id, project: project}),
+    do: %{"type" => "toolchain_env", "id" => id, "project" => project}
+
+  defp to_map(%Toolchain{id: id, project: project, env: env, otp_major: otp_major}) do
+    %{
+      "type" => "toolchain",
+      "id" => id,
+      "project" => project,
+      "env" => env,
+      "otp_major" => otp_major
     }
   end
 

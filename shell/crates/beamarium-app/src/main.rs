@@ -1,15 +1,19 @@
 #[cfg(debug_assertions)]
 mod automation;
+mod servers_view;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use beamarium_app::core_client::{Backoff, CoreClient, CoreCommand, CoreStatus, CoreUpdate};
 use beamarium_app::log_milestone;
-use beamarium_protocol::Project;
+use beamarium_app::servers::Servers;
+use beamarium_protocol::{Project, ProjectKind};
+use beamarium_servers::{ServerKind, Settings};
 use futures::StreamExt as _;
 use gpui::{
     App, AppContext as _, Bounds, Context, Div, IntoElement, ParentElement as _, Pixels, Render,
@@ -20,7 +24,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_component::{ActiveTheme as _, Root, Sizable as _};
 
-actions!(beamarium, [Quit, RestartCore]);
+actions!(beamarium, [Quit, RestartCore, OpenSettings]);
 
 const USAGE: &str = "usage: beamarium [--core-dev <core-dir>] <folder>";
 
@@ -67,9 +71,31 @@ pub struct Workspace {
     /// `None` until the core has answered `open_workspace`.
     pub projects: Option<Vec<Project>>,
     pub core: Arc<CoreClient>,
+    pub servers: Arc<Servers>,
+    pub settings_open: bool,
+    /// Frame intervals while the automation socket's frame timer runs.
+    pub frames: Option<FrameStats>,
     /// Painted bounds of each region by name, for automation queries.
     pub regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
     first_frame_logged: bool,
+}
+
+/// The longest gap between two painted frames while the window redraws every frame.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FrameStats {
+    last: Option<Instant>,
+    pub count: u64,
+    pub max: Duration,
+}
+
+impl FrameStats {
+    fn tick(&mut self, now: Instant) {
+        if let Some(last) = self.last {
+            self.count += 1;
+            self.max = self.max.max(now - last);
+        }
+        self.last = Some(now);
+    }
 }
 
 impl Workspace {
@@ -88,7 +114,27 @@ impl Workspace {
                 }
                 self.status = status;
             }
-            CoreUpdate::Workspace(projects) => self.projects = Some(projects),
+            CoreUpdate::Workspace(projects) => {
+                for project in &projects {
+                    match project.kind {
+                        ProjectKind::Mix | ProjectKind::Umbrella => {
+                            self.servers.need(ServerKind::Expert, None)
+                        }
+                        ProjectKind::Rebar3 => self.core.toolchain_env(project.path.clone()),
+                    }
+                }
+                self.projects = Some(projects);
+            }
+            CoreUpdate::Toolchain(toolchain) => {
+                let rebar3 = self
+                    .projects
+                    .iter()
+                    .flatten()
+                    .any(|p| p.kind == ProjectKind::Rebar3 && p.path == toolchain.project);
+                if rebar3 {
+                    self.servers.need(ServerKind::Elp, toolchain.otp_major);
+                }
+            }
         }
     }
 
@@ -113,6 +159,16 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.regions.borrow_mut().clear();
+        let editor_content = if self.settings_open {
+            Some(servers_view::settings_panel(
+                self.servers.settings_rows(),
+                cx,
+            ))
+        } else {
+            self.prompt()
+                .map(|(kind, text)| servers_view::prompt_banner(kind, text, cx))
+        };
+        let server_items = servers_view::status_items(&self.servers.items(), cx);
         let theme = cx.theme();
         let heading = |text: &'static str| {
             div()
@@ -136,7 +192,11 @@ impl Render for Workspace {
                 self.notice()
                     .map(|notice| div().px_2().text_sm().child(notice)),
             );
-        let editor = self.region("editor").flex_1().min_w_0();
+        let editor = self
+            .region("editor")
+            .flex_1()
+            .min_w_0()
+            .children(editor_content);
         let runtime = self
             .region("runtime")
             .w(px(260.))
@@ -179,7 +239,8 @@ impl Render for Workspace {
             .border_color(theme.border)
             .text_xs()
             .child(self.status.label())
-            .children(restart);
+            .children(restart)
+            .children(server_items);
 
         div()
             .size_full()
@@ -201,11 +262,15 @@ impl Render for Workspace {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |_, _, _, cx| {
+                    move |_, _, window, cx| {
                         entity.update(cx, |ws, _| {
                             if !ws.first_frame_logged {
                                 ws.first_frame_logged = true;
                                 log_milestone("first_frame");
+                            }
+                            if let Some(frames) = &mut ws.frames {
+                                frames.tick(Instant::now());
+                                window.request_animation_frame();
                             }
                         })
                     },
@@ -269,6 +334,17 @@ fn main() {
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
+        let data_dir = beamarium_servers::data_dir();
+        eprintln!("beamarium: data_dir {}", data_dir.display());
+        let (servers_tx, mut servers_changed) = futures::channel::mpsc::unbounded();
+        let servers = Servers::new(
+            beamarium_servers::default_store,
+            Settings::load(data_dir.join("settings.json")),
+            move || {
+                let _ = servers_tx.unbounded_send(());
+            },
+        );
+
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         let mut workspace = None;
         let window = cx
@@ -287,6 +363,9 @@ fn main() {
                         status: CoreStatus::Starting,
                         projects: None,
                         core,
+                        servers,
+                        settings_open: false,
+                        frames: None,
                         regions: Default::default(),
                         first_frame_logged: false,
                     });
@@ -314,6 +393,29 @@ fn main() {
             }
         })
         .detach();
+
+        let ws = workspace.clone();
+        cx.spawn(async move |cx| {
+            while servers_changed.next().await.is_some() {
+                let applied = window.update(cx, |_, window, cx| {
+                    ws.update(cx, |_, cx| cx.notify());
+                    window.refresh();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let ws = workspace.clone();
+        cx.on_action(move |_: &OpenSettings, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.settings_open = true;
+                cx.notify();
+            })
+        });
+        cx.bind_keys([gpui::KeyBinding::new("cmd-,", OpenSettings, None)]);
 
         #[cfg(debug_assertions)]
         if let Some(path) = args.automation

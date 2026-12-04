@@ -1,0 +1,266 @@
+//! The servers' status items, the first-download prompt, and the Servers section of Settings.
+
+use beamarium_app::servers::{Button as ItemButton, Item, SettingsRow};
+use beamarium_servers::settings::SourceSetting;
+use beamarium_servers::{Channel, ServerKind};
+use gpui::{
+    Context, Div, ElementId, ParentElement as _, PathPromptOptions, SharedString, Styled as _, div,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
+
+use crate::Workspace;
+
+impl Workspace {
+    /// Presses a status item, prompt, or Settings button, the same way for a click and for
+    /// the automation socket.
+    pub fn press(&mut self, kind: ServerKind, button: ItemButton, cx: &mut Context<Self>) {
+        match button {
+            ItemButton::UseMyOwn => {
+                self.servers.press(kind, button);
+                self.settings_open = true;
+            }
+            ItemButton::ChooseBinary => {
+                self.settings_open = true;
+                let answer = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(format!("Use as {}", kind.name()).into()),
+                });
+                let servers = self.servers.clone();
+                cx.spawn(async move |_, _| {
+                    if let Ok(Ok(Some(paths))) = answer.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        servers.set_source(kind, SourceSetting::Path(Some(path)));
+                    }
+                })
+                .detach();
+            }
+            _ => self.servers.press(kind, button),
+        }
+        cx.notify();
+    }
+
+    pub fn prompt(&self) -> Option<(ServerKind, String)> {
+        self.servers
+            .items()
+            .into_iter()
+            .find_map(|item| Some((item.kind, item.prompt()?)))
+    }
+}
+
+fn press_button(kind: ServerKind, button: ItemButton, cx: &mut Context<Workspace>) -> Button {
+    Button::new(ElementId::Name(
+        format!("{}-{}", kind.key(), button.key()).into(),
+    ))
+    .label(button.label())
+    .xsmall()
+    .on_click(cx.listener(move |ws, _, _, cx| ws.press(kind, button, cx)))
+}
+
+/// One status-bar item per server the workspace needs.
+pub fn status_items(items: &[Item], cx: &mut Context<Workspace>) -> Vec<Div> {
+    items
+        .iter()
+        .map(|item| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl_2()
+                .border_l_1()
+                .border_color(cx.theme().border)
+                .child(item.text())
+                .children(
+                    item.buttons()
+                        .iter()
+                        .map(|b| press_button(item.kind, *b, cx).outline()),
+                )
+        })
+        .collect()
+}
+
+pub fn prompt_banner(kind: ServerKind, text: String, cx: &mut Context<Workspace>) -> Div {
+    let theme = cx.theme();
+    div()
+        .m_2()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_1()
+        .border_color(theme.border)
+        .rounded_md()
+        .bg(theme.secondary)
+        .text_sm()
+        .child(text)
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(press_button(kind, ItemButton::Download, cx).primary())
+                .child(press_button(kind, ItemButton::UseMyOwn, cx).outline()),
+        )
+}
+
+pub fn settings_panel(rows: Vec<SettingsRow>, cx: &mut Context<Workspace>) -> Div {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let border = theme.border;
+    div()
+        .size_full()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .text_sm()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_lg().child("Settings"))
+                .child(
+                    Button::new("settings-close")
+                        .label("Close")
+                        .xsmall()
+                        .outline()
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.settings_open = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(div().text_color(muted).child("Servers"))
+        .children(rows.into_iter().map(|row| {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .p_2()
+                .border_1()
+                .border_color(border)
+                .rounded_md()
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().w_16().child(row.kind.name()))
+                        .child(div().text_color(muted).child(match &row.version {
+                            Some(v) => SharedString::from(v.to_string()),
+                            None => "not installed".into(),
+                        })),
+                )
+                .child(source_buttons(&row, cx))
+                .children(path_row(&row, cx))
+                .children(channel_buttons(&row, cx))
+                .child(div().child(press_button(row.kind, ItemButton::CheckNow, cx).outline()))
+        }))
+}
+
+fn source_buttons(row: &SettingsRow, cx: &mut Context<Workspace>) -> Div {
+    let kind = row.kind;
+    let current = row.source.clone();
+    let pinned = row.version.clone().map(SourceSetting::Pinned);
+    let path = match &current {
+        Some(SourceSetting::Path(p)) => SourceSetting::Path(p.clone()),
+        _ => SourceSetting::Path(None),
+    };
+    let choice = |label: &'static str, key: &str, target: Option<SourceSetting>, selected: bool| {
+        Button::new(ElementId::Name(
+            format!("{}-source-{key}", kind.key()).into(),
+        ))
+        .label(label)
+        .xsmall()
+        .outline()
+        .selected(selected)
+        .disabled(target.is_none())
+        .on_click(cx.listener(move |ws, _, _, cx| {
+            if let Some(target) = target.clone() {
+                ws.servers.set_source(kind, target);
+                cx.notify();
+            }
+        }))
+    };
+    div()
+        .flex()
+        .gap_1()
+        .items_center()
+        .child("Source")
+        .child(choice(
+            "Managed",
+            "managed",
+            Some(SourceSetting::Managed),
+            current == Some(SourceSetting::Managed),
+        ))
+        .child(choice(
+            "Pinned",
+            "pinned",
+            match &current {
+                Some(pin @ SourceSetting::Pinned(_)) => Some(pin.clone()),
+                _ => pinned,
+            },
+            matches!(current, Some(SourceSetting::Pinned(_))),
+        ))
+        .child(choice(
+            "Path",
+            "path",
+            Some(path),
+            matches!(current, Some(SourceSetting::Path(_))),
+        ))
+        .children(match &current {
+            Some(SourceSetting::Pinned(v)) => Some(div().child(format!("at {v}"))),
+            _ => None,
+        })
+}
+
+/// The path picker, shown while the source is `path:`.
+fn path_row(row: &SettingsRow, cx: &mut Context<Workspace>) -> Option<Div> {
+    let Some(SourceSetting::Path(path)) = &row.source else {
+        return None;
+    };
+    let shown: SharedString = match path {
+        Some(p) => p.display().to_string().into(),
+        None => "No binary chosen".into(),
+    };
+    Some(
+        div()
+            .flex()
+            .gap_2()
+            .items_center()
+            .child(shown)
+            .child(press_button(row.kind, ItemButton::ChooseBinary, cx).outline()),
+    )
+}
+
+fn channel_buttons(row: &SettingsRow, cx: &mut Context<Workspace>) -> Option<Div> {
+    if !row.kind.has_nightly() {
+        return None;
+    }
+    let kind = row.kind;
+    let button = |label: &'static str, channel: Channel| {
+        Button::new(ElementId::Name(
+            format!("{}-channel-{label}", kind.key()).into(),
+        ))
+        .label(label)
+        .xsmall()
+        .outline()
+        .selected(row.channel == channel)
+        .on_click(cx.listener(move |ws, _, _, cx| {
+            ws.servers.set_channel(kind, channel);
+            cx.notify();
+        }))
+    };
+    Some(
+        div()
+            .flex()
+            .gap_1()
+            .items_center()
+            .child("Channel")
+            .child(button("Stable", Channel::Stable))
+            .child(button("Nightly", Channel::Nightly)),
+    )
+}

@@ -7,7 +7,9 @@ defmodule Beamarium.ProtocolFixturesTest do
 
   test "every fixture parses into a domain struct and re-encodes byte for byte" do
     files = Path.wildcard(Path.join(@fixtures, "*.json"))
-    assert Enum.map(files, &Path.basename/1) == ~w(hello.json open_workspace.json workspace.json)
+
+    assert Enum.map(files, &Path.basename/1) ==
+             ~w(hello.json open_workspace.json toolchain.json toolchain_env.json workspace.json)
 
     for file <- files do
       bytes = File.read!(file)

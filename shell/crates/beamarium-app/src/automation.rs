@@ -9,6 +9,9 @@ use std::sync::mpsc;
 use std::thread;
 
 use beamarium_app::core_client::CoreStatus;
+use beamarium_app::servers::Button;
+use beamarium_servers::settings::SourceSetting;
+use beamarium_servers::{Channel, ServerKind};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
@@ -17,7 +20,7 @@ use gpui::{
 };
 use serde_json::json;
 
-use crate::Workspace;
+use crate::{FrameStats, Workspace};
 
 type Request = (String, mpsc::Sender<String>);
 
@@ -159,6 +162,36 @@ fn execute(
             Ok("ok".into())
         }
         ["window-id"] => window_number(window).map(|n| n.to_string()),
+        ["press", server, button] => {
+            let kind = server_kind(server)?;
+            let button = Button::parse(button).ok_or_else(|| format!("no button {button:?}"))?;
+            workspace.update(cx, |ws, cx| ws.press(kind, button, cx));
+            Ok("ok".into())
+        }
+        ["set-source", server, source] => {
+            let kind = server_kind(server)?;
+            let source = SourceSetting::parse(source)?;
+            workspace.read(cx).servers.set_source(kind, source);
+            Ok("ok".into())
+        }
+        ["set-channel", server, channel] => {
+            let kind = server_kind(server)?;
+            let channel = match *channel {
+                "stable" => Channel::Stable,
+                "nightly" => Channel::Nightly,
+                _ => return Err(format!("no channel {channel:?}")),
+            };
+            workspace.read(cx).servers.set_channel(kind, channel);
+            Ok("ok".into())
+        }
+        ["frames", on @ ("start" | "stop")] => {
+            let on = *on == "start";
+            workspace.update(cx, |ws, cx| {
+                ws.frames = on.then(FrameStats::default);
+                cx.notify();
+            });
+            Ok("ok".into())
+        }
         ["query", what] => query(what, window, workspace.read(cx), cx),
         _ => Err(format!("unknown command {line:?}")),
     }
@@ -181,10 +214,50 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
         _ => json!(null),
     };
     let projects = || serde_json::to_value(&ws.projects).expect("projects serialize");
+    let servers = || {
+        let items: Vec<_> = ws
+            .servers
+            .items()
+            .iter()
+            .map(|item| {
+                json!({
+                    "server": item.kind.key(),
+                    "id": item.id.map(|id| id.to_string()),
+                    "text": item.text(),
+                    "buttons": item.buttons().iter().map(|b| b.key()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        json!(items)
+    };
+    let prompt = || ws.prompt().map(|(_, text)| text).unwrap_or_default();
+    let settings = || {
+        let rows: Vec<_> = ws
+            .servers
+            .settings_rows()
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "server": row.kind.key(),
+                    "source": row.source.map(String::from),
+                    "channel": row.channel,
+                    "version": row.version.map(String::from),
+                })
+            })
+            .collect();
+        json!({ "open": ws.settings_open, "servers": rows })
+    };
     let value = match what {
         "status" => return Ok(ws.status.label().into()),
         "title" => return Ok(window.window_title()),
         "notice" => return Ok(ws.notice().unwrap_or("").into()),
+        "prompt" => return Ok(prompt()),
+        "servers" => servers(),
+        "settings" => settings(),
+        "frames" => match ws.frames {
+            Some(f) => json!({ "count": f.count, "max_ms": f.max.as_secs_f64() * 1000.0 }),
+            None => json!(null),
+        },
         "socket_dir" => return Ok(ws.core.socket_dir().display().to_string()),
         "core_pid" => core_pid,
         "regions" => regions(),
@@ -203,10 +276,17 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
             "socket_dir": ws.core.socket_dir(),
             "projects": projects(),
             "regions": regions(),
+            "servers": servers(),
+            "prompt": prompt(),
+            "settings": settings(),
         }),
         _ => return Err(format!("unknown query {what:?}")),
     };
     Ok(value.to_string())
+}
+
+fn server_kind(key: &str) -> Result<ServerKind, String> {
+    ServerKind::parse(key).ok_or_else(|| format!("no server {key:?}; use expert or elp"))
 }
 
 fn number(s: &str) -> Result<f32, String> {
