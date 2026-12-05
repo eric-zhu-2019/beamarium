@@ -195,7 +195,7 @@ defmodule Beamarium.BuildTest do
     start_up(project)
   end
 
-  test "a process blocked in old code is named, and killed only when asked",
+  test "a process blocked in old code is named, later syncs say it is still blocked, and it is killed only when asked",
        %{project: project} do
     %{node: node} = start_up(project)
     target = String.to_atom(node)
@@ -225,10 +225,18 @@ defmodule Beamarium.BuildTest do
     File.write!(counter, String.replace(File.read!(counter), ~s("v1"), ~s("v2")))
     Beamarium.Build.saved(project, counter, 3)
     assert_receive {:build, %Reload{saved: %{version: 3}, modules: modules}}, 30_000
-    assert %{result: :loaded, module: "ToyMix.Counter"} in modules
 
-    assert %{result: :blocked, loaded: true, procs: [%{pid: ^pid}]} =
-             Enum.find(modules, &(&1.module == "ToyMix.Waiter"))
+    assert [
+             %{result: :loaded, module: "ToyMix.Counter"},
+             %{result: :still_blocked, module: "ToyMix.Waiter", procs: [%{pid: ^pid}]}
+           ] = Enum.sort_by(modules, & &1.module)
+
+    File.write!(waiter_file, String.replace(File.read!(waiter_file), "v2, do: 2", "v2, do: 3"))
+    Beamarium.Build.saved(project, waiter_file, 4)
+    assert_receive {:build, %Reload{saved: %{version: 4}, modules: modules}}, 30_000
+
+    assert [%{result: :blocked, module: "ToyMix.Waiter", loaded: false, procs: [%{pid: ^pid}]}] =
+             modules
 
     Beamarium.Build.kill_old_code(project, node, "ToyMix.Waiter", [pid])
     assert_receive {:build, %Reload{modules: after_kill}}, 30_000

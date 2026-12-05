@@ -273,7 +273,9 @@ pub enum Severity {
 
 /// What loading one changed module did. `Blocked` names the processes that still run its
 /// old code: when `loaded`, the new code is in and they stay on the old until they end;
-/// otherwise older code was still in use and the new code waits. Nothing was killed.
+/// otherwise older code was still in use and the new code waits. `StillBlocked` is code an
+/// earlier reload loaded that still waits on such processes, so this reload loaded nothing
+/// of it. Nothing was killed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum ModuleReload {
@@ -284,6 +286,10 @@ pub enum ModuleReload {
         module: String,
         procs: Vec<OldCodeProc>,
         loaded: bool,
+    },
+    StillBlocked {
+        module: String,
+        procs: Vec<OldCodeProc>,
     },
     Failed {
         module: String,

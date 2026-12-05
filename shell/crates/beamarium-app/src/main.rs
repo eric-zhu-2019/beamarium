@@ -395,7 +395,7 @@ impl Workspace {
     /// Answers the old-code prompt. Only a kill sends anything.
     pub fn answer_prompt(&mut self, kill: bool, cx: &mut Context<Self>) {
         if !kill {
-            self.hotload.prompt = None;
+            self.hotload.keep();
         } else if let Some(prompt) = self.hotload.kill() {
             self.core.request(|_| ToCore::KillOldCode {
                 project: prompt.project,

@@ -148,13 +148,12 @@ defmodule Beamarium.Protocol do
     "failed" => [ms: :int, diagnostics: {:list, {:map, @diagnostic}}]
   }
 
+  @old_code_procs {:list, {:map, [pid: :string, name: :string]}}
+
   @module_reloads %{
     "loaded" => [module: :string],
-    "blocked" => [
-      module: :string,
-      procs: {:list, {:map, [pid: :string, name: :string]}},
-      loaded: :bool
-    ],
+    "blocked" => [module: :string, procs: @old_code_procs, loaded: :bool],
+    "still_blocked" => [module: :string, procs: @old_code_procs],
     "failed" => [module: :string, reason: :string]
   }
 

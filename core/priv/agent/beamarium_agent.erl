@@ -457,8 +457,9 @@ undirected(A, B, Kind) -> #{from => A, to => B, kind => Kind}.
 %% Loads each beam in `Dirs` whose code differs from the loaded module's, and a module that is
 %% in none of the code path's folders, which a code path cache would never find. A module
 %% not loaded yet is left to load on its first call. Returns `{Module, Result}` per beam:
-%% `unchanged`, `loaded`, `{blocked, Procs, Loaded}` when processes still run the old code,
-%% or `{error, Reason}`. Nothing is killed here.
+%% `unchanged`, `loaded`, `{blocked, Procs, Loaded}` when this sync's code meets processes
+%% that still run the old code, `{still_blocked, Procs}` when the code an earlier sync loaded
+%% still waits on them, or `{error, Reason}`. Nothing is killed here.
 sync_code(Dirs) ->
     [sync_beam(File) || Dir <- Dirs,
                         File <- filelib:wildcard(filename:join(unicode:characters_to_list(Dir), "*.beam"))].
@@ -522,7 +523,7 @@ still_blocked(Module) ->
             _ = code:soft_purge(Module),
             unchanged;
         Procs ->
-            {blocked, Procs, true}
+            {still_blocked, Procs}
     end.
 
 old_code_procs(Module) ->

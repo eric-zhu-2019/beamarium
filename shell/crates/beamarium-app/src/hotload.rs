@@ -67,6 +67,20 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    fn same_module(&self, other: &Prompt) -> bool {
+        self.project == other.project && self.node == other.node && self.module == other.module
+    }
+
+    /// Whether `block` is this kept block again: the same old code, and no new process on it.
+    fn covers(&self, block: &Prompt) -> bool {
+        self.same_module(block)
+            && self.loaded == block.loaded
+            && block
+                .procs
+                .iter()
+                .all(|p| self.procs.iter().any(|k| k.pid == p.pid))
+    }
+
     pub fn text(&self) -> String {
         let who = self
             .procs
@@ -120,6 +134,8 @@ pub struct HotLoad {
     pub perf: Perf,
     /// The module and process count of a kill the user confirmed, until its reload comes.
     killed: Option<(String, usize)>,
+    /// The prompts the user answered with Keep, while their modules are still blocked.
+    kept: Vec<Prompt>,
 }
 
 impl HotLoad {
@@ -143,6 +159,15 @@ impl HotLoad {
         });
     }
 
+    /// Puts the prompt away and remembers the answer, so the same processes on the same old
+    /// code do not bring it back.
+    pub fn keep(&mut self) {
+        if let Some(prompt) = self.prompt.take() {
+            self.kept.retain(|k| !k.same_module(&prompt));
+            self.kept.push(prompt);
+        }
+    }
+
     /// Takes the prompt the user answered with a kill, so the next toast says what it did.
     pub fn kill(&mut self) -> Option<Prompt> {
         let prompt = self.prompt.take()?;
@@ -151,8 +176,9 @@ impl HotLoad {
     }
 
     /// Shows what a reload did, and asks about the first module whose old code is still in
-    /// use. The node reports old code in use on every reload until it is gone, so the prompt
-    /// stays until then, and a reload that failed leaves it as it was.
+    /// use. The node reports old code in use on every reload until it is gone, so an
+    /// unanswered prompt stays until then, and a reload that failed leaves it as it was. A
+    /// kept block asks again only when new code meets it or more processes join it.
     pub fn reload(
         &mut self,
         project: PathBuf,
@@ -167,25 +193,42 @@ impl HotLoad {
             self.show(error.to_string(), now);
             return;
         }
-        self.prompt = modules.iter().find_map(|m| match m {
-            ModuleReload::Blocked {
-                module,
-                procs,
-                loaded,
-            } if !procs.is_empty() => Some(Prompt {
-                project: project.clone(),
-                node: node.clone(),
-                module: module.clone(),
-                procs: procs.clone(),
-                loaded: *loaded,
-            }),
-            _ => None,
-        });
+        let blocks: Vec<(Prompt, bool)> = modules
+            .iter()
+            .filter_map(|m| {
+                // Code that could not load is tried again on every reload, so only code that
+                // loaded is sure to be new.
+                let (module, procs, loaded, new) = match m {
+                    ModuleReload::Blocked {
+                        module,
+                        procs,
+                        loaded,
+                    } => (module, procs, *loaded, *loaded),
+                    ModuleReload::StillBlocked { module, procs } => (module, procs, true, false),
+                    _ => return None,
+                };
+                let prompt = Prompt {
+                    project: project.clone(),
+                    node: node.clone(),
+                    module: module.clone(),
+                    procs: procs.clone(),
+                    loaded,
+                };
+                (!procs.is_empty()).then_some((prompt, new))
+            })
+            .collect();
+        self.kept
+            .retain(|k| k.project != project || blocks.iter().any(|(b, _)| b.same_module(k)));
+        self.prompt = blocks
+            .into_iter()
+            .find(|(b, new)| *new || !self.kept.iter().any(|k| k.covers(b)))
+            .map(|(b, _)| b);
         let mut text = toast_text(modules);
         if let Some((module, n)) = self.killed.take()
-            && !modules
-                .iter()
-                .any(|m| matches!(m, ModuleReload::Blocked { module: b, .. } if *b == module))
+            && !modules.iter().any(|m| {
+                matches!(m, ModuleReload::Blocked { module: b, .. }
+                    | ModuleReload::StillBlocked { module: b, .. } if *b == module)
+            })
         {
             let killed = format!("Killed {}. {module} runs the new code", count(n, "process"));
             text = if modules.is_empty() {
@@ -193,7 +236,9 @@ impl HotLoad {
             } else {
                 format!("{killed} · {text}")
             };
-        } else if modules.is_empty()
+        } else if modules
+            .iter()
+            .all(|m| matches!(m, ModuleReload::StillBlocked { .. }))
             && let Some(showing) = self.toast(now)
         {
             // The last build of a burst finds the code its first build already loaded, so the
@@ -247,6 +292,7 @@ pub fn toast_text(modules: &[ModuleReload]) -> String {
             ModuleReload::Failed { module, reason } => {
                 parts.push(format!("Could not load {module}: {reason}"))
             }
+            ModuleReload::StillBlocked { .. } => {}
         }
     }
     if !loaded.is_empty() {
@@ -263,7 +309,8 @@ pub fn toast_text(modules: &[ModuleReload]) -> String {
                 procs,
                 loaded: true,
                 ..
-            } => procs.len(),
+            }
+            | ModuleReload::StillBlocked { procs, .. } => procs.len(),
             _ => 0,
         })
         .sum();
@@ -308,6 +355,73 @@ mod tests {
         assert_eq!(toast_text(&[]), "Saved. No loaded module changed");
     }
 
+    fn still_blocked(m: &str, pids: &[&str]) -> ModuleReload {
+        ModuleReload::StillBlocked {
+            module: m.into(),
+            procs: pids
+                .iter()
+                .map(|pid| OldCodeProc {
+                    pid: (*pid).into(),
+                    name: m.into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn keep_is_remembered_until_a_new_block() {
+        let mut hl = HotLoad::default();
+        let now = Instant::now();
+        let reload = |hl: &mut HotLoad, modules: &[ModuleReload]| {
+            hl.reload("/p".into(), "n".into(), 1, modules, None, now)
+        };
+        let waiter_still = || still_blocked("ToyMix.Waiter", &["<0.230.0>"]);
+        reload(&mut hl, &[waiter(true)]);
+        hl.keep();
+        assert!(hl.prompt.is_none());
+
+        for _ in 0..2 {
+            reload(&mut hl, &[loaded("ToyMix.Counter"), waiter_still()]);
+            assert!(hl.prompt.is_none());
+            assert_eq!(
+                hl.toast(now),
+                Some("Reloaded ToyMix.Counter · 1 process still on old code")
+            );
+        }
+
+        reload(
+            &mut hl,
+            &[still_blocked("ToyMix.Waiter", &["<0.230.0>", "<0.231.0>"])],
+        );
+        assert_eq!(hl.prompt.as_ref().unwrap().procs.len(), 2);
+        hl.keep();
+        reload(&mut hl, &[waiter_still()]);
+        assert!(hl.prompt.is_none());
+
+        reload(&mut hl, &[waiter(false)]);
+        assert!(!hl.prompt.as_ref().unwrap().loaded);
+        hl.keep();
+        reload(&mut hl, &[loaded("ToyMix.Counter"), waiter(false)]);
+        assert!(hl.prompt.is_none());
+
+        reload(&mut hl, &[waiter(true)]);
+        assert!(hl.prompt.as_ref().unwrap().loaded);
+    }
+
+    #[test]
+    fn a_kept_block_that_ends_is_forgotten() {
+        let mut hl = HotLoad::default();
+        let now = Instant::now();
+        let reload = |hl: &mut HotLoad, modules: &[ModuleReload]| {
+            hl.reload("/p".into(), "n".into(), 1, modules, None, now)
+        };
+        reload(&mut hl, &[waiter(false)]);
+        hl.keep();
+        reload(&mut hl, &[loaded("ToyMix.Waiter")]);
+        reload(&mut hl, &[waiter(false)]);
+        assert!(hl.prompt.is_some());
+    }
+
     #[test]
     fn the_prompt_stays_while_old_code_is_in_use_and_goes_with_it() {
         let mut hl = HotLoad::default();
@@ -318,8 +432,19 @@ mod tests {
         reload(&mut hl, &[waiter(true)], None);
         assert!(hl.prompt.is_some());
 
-        reload(&mut hl, &[loaded("ToyMix.Counter"), waiter(true)], None);
+        reload(
+            &mut hl,
+            &[
+                loaded("ToyMix.Counter"),
+                still_blocked("ToyMix.Waiter", &["<0.230.0>"]),
+            ],
+            None,
+        );
         assert_eq!(hl.prompt.as_ref().unwrap().module, "ToyMix.Waiter");
+        assert_eq!(
+            hl.toast(now),
+            Some("Reloaded ToyMix.Counter · 1 process still on old code")
+        );
         reload(&mut hl, &[], Some("The node did not load the code"));
         assert_eq!(hl.toast(now), Some("The node did not load the code"));
         assert!(hl.prompt.is_some());
@@ -338,7 +463,19 @@ mod tests {
         assert_eq!(hl.toast(t1), Some("Reloaded M"));
         assert_eq!(hl.toasts, 2);
 
-        let later = t1 + TOAST_FOR;
+        let t2 = t1 + Duration::from_millis(400);
+        hl.reload("/p".into(), "n".into(), 1, &[loaded("M")], None, t2);
+        hl.reload(
+            "/p".into(),
+            "n".into(),
+            1,
+            &[still_blocked("W", &["<0.1.0>"])],
+            None,
+            t2,
+        );
+        assert_eq!(hl.toast(t2), Some("Reloaded M"));
+
+        let later = t2 + TOAST_FOR;
         hl.reload("/p".into(), "n".into(), 1, &[], None, later);
         assert_eq!(hl.toast(later), Some("Saved. No loaded module changed"));
     }

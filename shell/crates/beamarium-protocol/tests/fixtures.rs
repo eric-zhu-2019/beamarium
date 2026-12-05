@@ -205,6 +205,13 @@ fn build_examples() -> Vec<ToShell> {
                     }],
                     loaded: true,
                 },
+                ModuleReload::StillBlocked {
+                    module: "ToyMix.Poller".into(),
+                    procs: vec![OldCodeProc {
+                        pid: "<0.231.0>".into(),
+                        name: "ToyMix.Poller".into(),
+                    }],
+                },
                 ModuleReload::Failed {
                     module: "toy_rebar3_counter".into(),
                     reason: "cannot load: not_purged".into(),

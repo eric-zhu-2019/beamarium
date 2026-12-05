@@ -86,10 +86,16 @@ defmodule Beamarium.Agent do
 
   @sync_timeout 30_000
 
-  @typedoc "What loading one changed module did."
+  @type old_code_proc :: %{pid: String.t(), name: String.t()}
+
+  @typedoc """
+  What loading one module did. `:blocked` is this sync's code meeting processes on the old
+  code, and `:still_blocked` is code an earlier sync loaded that still waits on them.
+  """
   @type reload ::
           :loaded
-          | %{result: :blocked, procs: [%{pid: String.t(), name: String.t()}], loaded: boolean()}
+          | %{result: :blocked, procs: [old_code_proc()], loaded: boolean()}
+          | %{result: :still_blocked, procs: [old_code_proc()]}
           | %{result: :failed, reason: String.t()}
 
   @doc """
@@ -127,16 +133,25 @@ defmodule Beamarium.Agent do
   defp synced({module, :loaded}) when is_binary(module), do: {:ok, {module, :loaded}}
 
   defp synced({module, {:blocked, procs, loaded}})
-       when is_binary(module) and is_list(procs) and is_boolean(loaded) do
-    if Enum.all?(procs, &match?(%{pid: p, name: n} when is_binary(p) and is_binary(n), &1)),
+       when is_binary(module) and is_boolean(loaded) do
+    if procs?(procs),
       do: {:ok, {module, %{result: :blocked, procs: procs, loaded: loaded}}},
       else: :error
+  end
+
+  defp synced({module, {:still_blocked, procs}}) when is_binary(module) do
+    if procs?(procs), do: {:ok, {module, %{result: :still_blocked, procs: procs}}}, else: :error
   end
 
   defp synced({module, {:error, reason}}) when is_binary(module) and is_binary(reason),
     do: {:ok, {module, %{result: :failed, reason: reason}}}
 
   defp synced(_), do: :error
+
+  defp procs?(procs),
+    do:
+      is_list(procs) and
+        Enum.all?(procs, &match?(%{pid: p, name: n} when is_binary(p) and is_binary(n), &1))
 
   @typedoc "A diagram graph in the protocol's shape, and the agent's time on the node."
   @type polled :: %{graph: %{vertices: [map()], edges: [map()]}, cost_us: non_neg_integer()}
