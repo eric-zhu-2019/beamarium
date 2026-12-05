@@ -81,6 +81,106 @@ defmodule Beamarium.BuildTest do
     assert builds in 1..2, "#{builds} builds"
   end
 
+  test "five saves a fifth of a second apart cause at most two builds, and the last one loads",
+       %{project: project, counter: counter, source: source} do
+    %{node: node} = start_up(project)
+    node = String.to_atom(node)
+    flush_builds()
+
+    for version <- 1..5 do
+      File.write!(counter, String.replace(source, ~s("v1"), ~s("v1.#{version}")))
+      Beamarium.Build.saved(project, counter, version)
+      Process.sleep(200)
+    end
+
+    %{build: %{state: :ok}} = await_built(project, 5)
+    assert_receive {:build, %Reload{saved: %{version: 5}}}, 30_000
+    assert :erpc.call(node, ToyMix.Counter, :greet, []) == "v1.5"
+    Process.sleep(1_000)
+
+    builds = count_running(0)
+    assert builds in 1..2, "#{builds} builds"
+  end
+
+  test "an exception raised while compiling is placed on its own line",
+       %{project: project, counter: counter, source: source} do
+    broken =
+      String.replace(
+        source,
+        ~s(def greet, do: "v1"),
+        ~s(def greet do\n    @impl true\n    "v1"\n  end)
+      )
+
+    File.write!(counter, broken)
+    Beamarium.Build.saved(project, counter, 2)
+    %{build: %{state: :failed, diagnostics: diagnostics}} = await_built(project, 2)
+
+    assert %{line: 8, severity: :error, message: "** (ArgumentError) cannot set attribute" <> _} =
+             Enum.find(diagnostics, &(&1.file == counter))
+  end
+
+  test "a build that stops before compiling shows the error it raised",
+       %{project: project, counter: counter} do
+    mix_exs = Path.join(project, "mix.exs")
+    deps = ~s(      # {:dep_from_hexpm, "~> 0.3.0"},)
+
+    File.write!(
+      mix_exs,
+      String.replace(File.read!(mix_exs), deps, ~s(      {:gone, path: "gone"},))
+    )
+
+    Beamarium.Build.saved(project, counter, 2)
+    %{build: %{state: :failed, diagnostics: diagnostics}} = await_built(project, 2)
+
+    assert [%{file: ^mix_exs, message: "Can't continue due to errors on dependencies"}] =
+             diagnostics
+  end
+
+  test "closing a project ends its running build and leaves no crash dump",
+       %{project: project, counter: counter} do
+    pid_file = Path.join(project, "compiling.pid")
+
+    File.write!(Path.join(project, "lib/slow.ex"), """
+    defmodule Slow do
+      File.write!(#{inspect(pid_file)}, System.pid())
+      Process.sleep(60_000)
+    end
+    """)
+
+    Beamarium.Build.saved(project, counter, 2)
+    os_pid = await_file(pid_file, 100)
+    assert alive?(os_pid)
+
+    [{build, _}] = Registry.lookup(Beamarium.ProjectNodes, {:build, project})
+    DynamicSupervisor.terminate_child(Beamarium.Projects.Supervisor, build)
+
+    await_gone(os_pid, 30)
+    refute File.exists?(Path.join(project, "erl_crash.dump"))
+  end
+
+  test "a rebar3 save within the second of its last compile still compiles", %{root: root} do
+    project = Path.join(root, "toy_rebar3")
+    File.cp_r!(Path.expand("../../../fixtures/toy_rebar3", __DIR__), project)
+    {_, 0} = System.cmd("rebar3", ["compile"], cd: project, stderr_to_stdout: true)
+    open(root, project, :rebar3)
+
+    source = Path.join(project, "src/toy_rebar3_counter.erl")
+    beam = Path.join(project, "_build/default/lib/toy_rebar3/ebin/toy_rebar3_counter.beam")
+    original = File.read!(source)
+    second = System.os_time(:second) - 30
+
+    md5s =
+      for {version, step} <- [{2, "2"}, {3, "3"}] do
+        File.write!(source, String.replace(original, "Count + 1}", "Count + #{step}}"))
+        File.touch!(source, second)
+        Beamarium.Build.saved(project, source, version)
+        %{build: %{state: :ok}} = await_built(project, version)
+        :erlang.md5(File.read!(beam))
+      end
+
+    assert Enum.uniq(md5s) == md5s
+  end
+
   test "Start with a broken build does not start a node and says the build failed",
        %{project: project, counter: counter, source: source} do
     File.write!(counter, String.replace(source, "def greet", "def greet("))
@@ -120,6 +220,15 @@ defmodule Beamarium.BuildTest do
 
     Process.sleep(500)
     assert :erpc.call(target, Process, :alive?, [waiter])
+
+    counter = Path.join(project, "lib/toy_mix/counter.ex")
+    File.write!(counter, String.replace(File.read!(counter), ~s("v1"), ~s("v2")))
+    Beamarium.Build.saved(project, counter, 3)
+    assert_receive {:build, %Reload{saved: %{version: 3}, modules: modules}}, 30_000
+    assert %{result: :loaded, module: "ToyMix.Counter"} in modules
+
+    assert %{result: :blocked, loaded: true, procs: [%{pid: ^pid}]} =
+             Enum.find(modules, &(&1.module == "ToyMix.Waiter"))
 
     Beamarium.Build.kill_old_code(project, node, "ToyMix.Waiter", [pid])
     assert_receive {:build, %Reload{modules: after_kill}}, 30_000
@@ -173,6 +282,30 @@ defmodule Beamarium.BuildTest do
       60_000 -> flunk("no finished build of version #{version}")
     end
   end
+
+  defp flush_builds do
+    receive do
+      {:build, _} -> flush_builds()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp await_file(_file, 0), do: flunk("the build never started compiling")
+
+  defp await_file(file, tries) do
+    case File.read(file) do
+      {:ok, pid} when pid != "" ->
+        pid
+
+      _ ->
+        Process.sleep(100)
+        await_file(file, tries - 1)
+    end
+  end
+
+  defp alive?(os_pid),
+    do: match?({_, 0}, System.cmd("kill", ["-0", os_pid], stderr_to_stdout: true))
 
   defp count_running(n) do
     receive do

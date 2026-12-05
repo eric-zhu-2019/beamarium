@@ -27,8 +27,11 @@ procs(#{sort := Sort, limit := Limit}) ->
         end,
         {0, gb_sets:empty()},
         erlang:processes()),
-    Rows = [R || {_, Pid} <- lists:reverse(gb_sets:to_list(Top)), R <- [row(Pid)], R =/= gone],
-    #{total => Total, rows => Rows}.
+    %% A row reads its process again, so the rows sort by what they show.
+    Key = sort_key(Sort),
+    Rows = lists:keysort(1, [{maps:get(Key, R), R} || {_, Pid} <- gb_sets:to_list(Top),
+                                                      R <- [row(Pid)], R =/= gone]),
+    #{total => Total, rows => [R || {_, R} <- lists:reverse(Rows)]}.
 
 keep_top(_Entry, Set, 0) ->
     Set;
@@ -38,6 +41,10 @@ keep_top(Entry, Set, Limit) ->
         true -> gb_sets:delete(gb_sets:smallest(Added), Added);
         false -> Added
     end.
+
+sort_key(memory) -> memory;
+sort_key(mailbox) -> mailbox;
+sort_key(reductions) -> reductions.
 
 sort_item(memory) -> memory;
 sort_item(mailbox) -> message_queue_len;
@@ -472,7 +479,7 @@ sync_loaded(Module, File) ->
     case file:read_file(File) of
         {ok, Beam} ->
             case {beam_lib:md5(Beam), erlang:get_module_info(Module, md5)} of
-                {{ok, {Module, Md5}}, Md5} -> unchanged;
+                {{ok, {Module, Md5}}, Md5} -> still_blocked(Module);
                 {{ok, {Module, _}}, _} -> load(Module, File, Beam);
                 _ -> {error, <<"the beam file does not hold this module">>}
             end;
@@ -505,6 +512,17 @@ load(Module, File, Beam) ->
                 {error, Reason} ->
                     {error, iolist_to_binary(io_lib:format("cannot load: ~p", [Reason]))}
             end
+    end.
+
+%% New code loaded by an earlier sync stays blocked while processes still run the old code,
+%% and is reported until they end or the user kills them.
+still_blocked(Module) ->
+    case old_code_procs(Module) of
+        [] ->
+            _ = code:soft_purge(Module),
+            unchanged;
+        Procs ->
+            {blocked, Procs, true}
     end.
 
 old_code_procs(Module) ->

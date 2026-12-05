@@ -74,6 +74,27 @@ defmodule Beamarium.ToolchainTest do
              %{env: %{"PATH" => ctx.path}, otp_major: @path_erl}
   end
 
+  test "a mise MIX_HOME without Hex gives way to a MIX_HOME of the user that has it", ctx do
+    install = Path.join(ctx.root, "elixir/.mix")
+    user = Path.join(ctx.root, "home/.mix")
+    File.mkdir_p!(Path.join(user, "archives/hex-2.7.0"))
+    mise = Path.join(ctx.root, "mix-mise")
+
+    File.write!(mise, """
+    #!/bin/sh
+    printf '{"PATH":"/usr/bin:/bin","MIX_HOME":"#{install}","MIX_ARCHIVES":"#{install}/archives"}'
+    """)
+
+    File.chmod!(mise, 0o755)
+    resolve = fn -> Toolchain.resolve(ctx.root, mise: mise, mix_homes: [user]).env end
+
+    assert %{"MIX_HOME" => ^user, "MIX_ARCHIVES" => archives} = resolve.()
+    assert archives == Path.join(user, "archives")
+
+    File.mkdir_p!(Path.join(install, "archives/hex-2.6.0"))
+    assert %{"MIX_HOME" => ^install} = resolve.()
+  end
+
   test "no erl at all has no OTP major", ctx do
     assert %{otp_major: nil} = Toolchain.resolve(ctx.root, mise: false, path: ctx.root)
   end

@@ -3,9 +3,10 @@ defmodule Beamarium.Build do
   Compiles one project in a subprocess under the project's own toolchain, and loads what
   changed into its managed node.
 
-  A save asks for a build. A save during a build marks one more build owed, so a burst of
-  saves costs at most two builds. Each build reports its diagnostics, stamped with the latest
-  save it covers, whether or not a node is up. After a green build, the modules that changed
+  A save asks for a build, which starts at once when none runs. A save during a build marks
+  one more build owed, which starts once no save has come for 300 ms, so a burst of saves
+  costs at most two builds. Each build reports its diagnostics, stamped with the latest save
+  it covers, whether or not a node is up. After a green build, the modules that changed
   load into the project's node when it is a managed node that is up.
 
   `Beamarium.ProjectNode` asks for a build before it starts a node, and starts the node only
@@ -24,10 +25,11 @@ defmodule Beamarium.Build do
   alias Beamarium.{Agent, ProjectNode, Toolchain}
   alias Beamarium.Protocol.{Build, Reload}
 
-  @tail_bytes 4_096
   @message_chars 300
+  @ansi ~r/\e\[[0-9;]*m/
+  @quiet_ms 300
 
-  defstruct [:project, :kind, :notify, :env, :job, :owed, waiting: [], stamps: %{}]
+  defstruct [:project, :kind, :notify, :env, :job, :owed, :timer, :last_save]
 
   ## API
 
@@ -102,9 +104,7 @@ defmodule Beamarium.Build do
   @impl true
   def handle_info({:toolchain, env}, data), do: {:noreply, run_owed(%{data | env: env})}
 
-  def handle_info({:compiled, ref, result, stamps}, %{job: %{ref: ref} = job} = data) do
-    data = %{data | stamps: Map.merge(data.stamps, stamps)}
-
+  def handle_info({:compiled, ref, result}, %{job: %{ref: ref} = job} = data) do
     {state, diagnostics} =
       case result do
         {:ok, ms, diagnostics, _ebins} -> {%{state: :ok, ms: ms}, diagnostics}
@@ -128,8 +128,10 @@ defmodule Beamarium.Build do
       {node, ms, result} -> event(data, reload_event(data.project, node, job.saved, ms, result))
     end
 
-    {:noreply, run_owed(%{data | job: nil})}
+    {:noreply, quiet(%{data | job: nil})}
   end
+
+  def handle_info(:quiet, data), do: {:noreply, quiet(%{data | timer: nil})}
 
   # A job that ended without reporting, for example on a crash, still lets the next build run
   # and answers whoever waited for it.
@@ -138,16 +140,16 @@ defmodule Beamarium.Build do
     Logger.error("build of #{data.project} crashed: #{inspect(reason)}")
     failed = [problem(data.project, "The build crashed: #{inspect(reason, limit: 5)}")]
     for {pid, ref} <- job.waiters, do: send(pid, {:build, ref, {:failed, failed}})
-    {:noreply, run_owed(%{data | job: nil})}
+    {:noreply, quiet(%{data | job: nil})}
   end
 
   def handle_info(_stale, data), do: {:noreply, data}
 
   ## Owed builds
 
-  # What the next build covers: the latest save, who waits for a green build, and which old
-  # code to kill first. Saves that arrive during a build all land here, so they cost one
-  # more build together.
+  # What the next build covers: the saved files, the latest save, who waits for a green
+  # build, and which old code to kill first. Saves that arrive during a build, or while the
+  # build owed after it waits for quiet, all land here, so they cost one more build together.
   defp owe(data, [{key, value}]) do
     owed = data.owed || %{saved: nil, paths: MapSet.new(), waiters: [], kills: []}
 
@@ -158,22 +160,39 @@ defmodule Beamarium.Build do
         :kill -> %{owed | kills: owed.kills ++ [value]}
       end
 
-    run_owed(%{data | owed: owed})
+    data = %{data | owed: owed}
+    data = if key == :saved, do: %{data | last_save: now()}, else: data
+    run_owed(data)
   end
 
-  defp run_owed(%{job: nil, env: env, owed: owed} = data) when is_map(env) and is_map(owed) do
+  # After a build, the one owed waits until no save has come for a while, so a burst of saves
+  # typed faster than a build costs one more build, not one per build that ends inside it.
+  defp quiet(%{owed: nil} = data), do: data
+
+  defp quiet(data) do
+    case data.last_save && data.last_save + @quiet_ms - now() do
+      wait when is_integer(wait) and wait > 0 ->
+        %{data | timer: Process.send_after(self(), :quiet, wait)}
+
+      _ ->
+        run_owed(data)
+    end
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  defp run_owed(%{job: nil, timer: nil, env: env, owed: owed} = data)
+       when is_map(env) and is_map(owed) do
     ref = make_ref()
     owner = self()
     job = Map.merge(owed, %{ref: ref, waiters: Enum.reverse(owed.waiters)})
-    stamps = Map.take(data.stamps, MapSet.to_list(owed.paths))
 
     plan = %{
       project: data.project,
       kind: data.kind,
       env: env,
       kills: owed.kills,
-      paths: owed.paths,
-      stamps: stamps
+      paths: MapSet.to_list(owed.paths)
     }
 
     event(data, %Build{project: data.project, saved: owed.saved, build: %{state: :running}})
@@ -193,9 +212,8 @@ defmodule Beamarium.Build do
 
   defp run(plan, ref, owner) do
     Enum.each(plan.kills, &kill(plan.project, &1))
-    stamps = Map.new(plan.paths, &{&1, restamp(&1, plan.stamps[&1])})
     result = compile(plan)
-    send(owner, {:compiled, ref, result, stamps})
+    send(owner, {:compiled, ref, result})
 
     reload =
       with {:ok, _, _, ebins} <- result,
@@ -210,27 +228,6 @@ defmodule Beamarium.Build do
       end
 
     send(owner, {:loaded, ref, reload})
-  end
-
-  # Mix and rebar3 take a source whose size and mtime, in whole seconds, match the last
-  # compile's as unchanged. A same-size save within the second of the last compiled one would
-  # be lost, so its file gets a later mtime, once that second has passed. Returns the mtime
-  # this compile sees.
-  defp restamp(path, last) do
-    case File.stat(path, time: :posix) do
-      {:ok, %{mtime: ^last}} ->
-        wait = (last + 1) * 1000 - System.os_time(:millisecond)
-        if wait > 0, do: Process.sleep(wait)
-        now = System.os_time(:second)
-        File.touch(path, now)
-        now
-
-      {:ok, %{mtime: mtime}} ->
-        mtime
-
-      _ ->
-        nil
-    end
   end
 
   # Kills only on the node the user saw the prompt for, and only while it is still the
@@ -263,10 +260,12 @@ defmodule Beamarium.Build do
 
   @script "priv/build/beamarium_build.exs"
 
-  defp compile(%{project: project, kind: kind, env: env}) do
+  defp compile(%{project: project, kind: kind, env: env, paths: paths}) do
     out = Path.join(System.tmp_dir!(), "beamarium-build-#{System.unique_integer([:positive])}")
     started = System.monotonic_time(:millisecond)
-    {output, status} = shell(command(kind, out), project, env)
+    if kind == :rebar3, do: forget_beams(project, paths)
+    relative = Enum.map(paths, &Path.relative_to(&1, project))
+    {output, status} = shell(command(kind, out, relative), project, env)
     ms = System.monotonic_time(:millisecond) - started
 
     try do
@@ -276,19 +275,51 @@ defmodule Beamarium.Build do
     end
   end
 
-  defp command(kind, out) when kind in [:mix, :umbrella],
-    do: ["elixir", Application.app_dir(:beamarium_core, @script), out]
+  # The script tells Mix which files were saved, so it compiles them however close in time
+  # to the last compile they were written.
+  defp command(kind, out, paths) when kind in [:mix, :umbrella],
+    do: ["elixir", Application.app_dir(:beamarium_core, @script), out | paths]
 
-  defp command(:rebar3, _out), do: ["rebar3", "compile"]
+  defp command(:rebar3, _out, _paths), do: ["rebar3", "compile"]
 
-  # Under `sh`, so the toolchain's PATH finds the tool. Stdin is closed, so a tool that asks a
-  # question, such as Mix offering to install Hex, gets no answer instead of waiting forever.
+  # rebar3 takes a source that is not newer than its beam, in whole seconds, as compiled, so
+  # a save within the second of the last compile would be lost. Without its beam, a saved
+  # module must compile. A saved header may be in any module, so its app compiles whole.
+  defp forget_beams(project, paths) do
+    for path <- paths, ebin <- rebar3_ebins(project) do
+      case Path.extname(path) do
+        ".erl" -> [Path.join(ebin, Path.basename(path, ".erl") <> ".beam")]
+        ".hrl" -> Path.wildcard(Path.join(ebin, "*.beam"))
+        _ -> []
+      end
+      |> Enum.each(&File.rm/1)
+    end
+  end
+
+  # Under `sh`, so the toolchain's PATH finds the tool. The tool's stdin is closed, so a tool
+  # that asks a question, such as Mix offering to install Hex, gets no answer instead of
+  # waiting forever. The tool runs in its own process group, which `sh` kills when its own
+  # stdin, the pipe from this VM, closes, so a build never outlives the core or its project.
+  # A tool that crashes writes no crash dump into the project.
+  @run ~S"""
+  exec 3>&2 2>/dev/null
+  set -m
+  "$@" </dev/null 2>&3 3>&- &
+  tool=$!
+  (while read -r _; do :; done; kill -KILL -$tool) &
+  watch=$!
+  wait $tool
+  status=$?
+  kill $watch
+  exit $status
+  """
+
   defp shell(argv, project, env) do
     env =
-      Enum.to_list(Map.put(env, "MIX_ENV", "dev")) ++
-        [{"BEAMARIUM_SOCKET", nil}, {"ERL_CRASH_DUMP_SECONDS", nil}]
+      Enum.to_list(Map.merge(env, %{"MIX_ENV" => "dev", "ERL_CRASH_DUMP_SECONDS" => "0"})) ++
+        [{"BEAMARIUM_SOCKET", nil}]
 
-    System.cmd("/bin/sh", ["-c", ~S(exec "$@" </dev/null), "sh" | argv],
+    System.cmd("/bin/sh", ["-c", @run, "sh" | argv],
       cd: project,
       env: env,
       stderr_to_stdout: true
@@ -299,14 +330,21 @@ defmodule Beamarium.Build do
 
   defp parse(kind, project, out, output, status, ms) when kind in [:mix, :umbrella] do
     with {:ok, bytes} <- File.read(out),
-         %{status: status, diagnostics: diagnostics, ebins: ebins} when is_list(ebins) <-
+         %{status: status, diagnostics: diagnostics, ebins: ebins} = result when is_list(ebins) <-
            safe_term(bytes),
          {:ok, diagnostics} <- mix_diagnostics(diagnostics, project) do
-      if status == :ok,
-        do: {:ok, ms, diagnostics, ebins},
-        else: {:failed, ms, ensure_error(diagnostics, project, output)}
+      case result do
+        %{error: error} when is_binary(error) ->
+          {:failed, ms, diagnostics ++ [problem(project, first_line(error))]}
+
+        _ when status == :ok ->
+          {:ok, ms, diagnostics, ebins}
+
+        _ ->
+          {:failed, ms, ensure_error(diagnostics, project, output, status)}
+      end
     else
-      _ -> {:failed, ms, [problem(project, tail(output, status))]}
+      _ -> {:failed, ms, [problem(project, first_error(output, status))]}
     end
   end
 
@@ -316,7 +354,7 @@ defmodule Beamarium.Build do
     if status == 0 do
       {:ok, ms, diagnostics, rebar3_ebins(project)}
     else
-      {:failed, ms, ensure_error(diagnostics, project, output)}
+      {:failed, ms, ensure_error(diagnostics, project, output, status)}
     end
   end
 
@@ -359,10 +397,10 @@ defmodule Beamarium.Build do
   defp positive(_), do: nil
 
   # A failed build always shows why, even when the tool printed nothing it could place.
-  defp ensure_error(diagnostics, project, output) do
+  defp ensure_error(diagnostics, project, output, status) do
     if Enum.any?(diagnostics, &(&1.severity == :error)),
       do: diagnostics,
-      else: diagnostics ++ [problem(project, tail(output, 1))]
+      else: diagnostics ++ [problem(project, first_error(output, status))]
   end
 
   defp problem(project, message) do
@@ -378,17 +416,28 @@ defmodule Beamarium.Build do
     }
   end
 
-  defp tail(output, status) do
+  # The error a tool raised, as `** (Mix) Could not find an SCM for dependency :phoenix`,
+  # which may follow a question it asked on the same line, or else the last line it printed.
+  defp first_error(output, status) do
     lines =
       output
-      |> binary_slice(-min(byte_size(output), @tail_bytes), @tail_bytes)
       |> String.replace_invalid()
-      |> String.split("\n", trim: true)
-      |> Enum.take(-3)
+      |> String.replace(@ansi, "")
+      |> String.split("\n")
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
 
-    case lines do
-      [] -> "The build exited with status #{status} and printed nothing."
-      lines -> String.slice(Enum.join(lines, " "), 0, @message_chars)
+    raised =
+      Enum.find_value(lines, fn line ->
+        case :binary.match(line, "** (") do
+          {at, _} -> binary_part(line, at, byte_size(line) - at)
+          :nomatch -> nil
+        end
+      end)
+
+    case raised || List.last(lines) do
+      nil -> "The build exited with status #{status} and printed nothing."
+      line -> String.slice(line, 0, @message_chars)
     end
   end
 
@@ -396,7 +445,6 @@ defmodule Beamarium.Build do
   # and the message after `╰──`, under the column it points at. On an output that is not
   # set up for Unicode, Erlang writes those characters as `\\x{250C}` escapes. Older releases, or a project
   # set to the minimal format, print `file:line:column: message` instead.
-  @ansi ~r/\e\[[0-9;]*m/
   @escaped ~r/\\x\{([0-9A-Fa-f]{2,6})\}/
   @minimal ~r/^(\S+\.[eh]rl):(\d+):(?:(\d+):)?\s*(.+)$/u
   @source_line ~r/^\s*(\d+)\s*│/u

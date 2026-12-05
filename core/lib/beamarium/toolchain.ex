@@ -4,6 +4,11 @@ defmodule Beamarium.Toolchain do
 
   The environment comes from `mise env --json` in the project root, so a `mise.toml` or
   `.tool-versions` pin applies. Without mise, or when mise fails, it is the core's `PATH`.
+
+  mise points `MIX_HOME` and `MIX_ARCHIVES` into the Elixir install, where Hex is missing
+  unless it was installed again for that version, and without Hex no project with Hex
+  dependencies builds. When that install has no Hex, the environment uses the `MIX_HOME`
+  where the user's Mix keeps it: the core's own, or `~/.mix`.
   """
 
   require Logger
@@ -15,16 +20,39 @@ defmodule Beamarium.Toolchain do
   @type t :: %{env: %{String.t() => String.t()}, otp_major: pos_integer() | nil}
 
   @doc """
-  Options, for tests: `:mise` is the mise executable or `false` for none, and `:path` is the
-  `PATH` to fall back to.
+  Options, for tests: `:mise` is the mise executable or `false` for none, `:path` is the
+  `PATH` to fall back to, and `:mix_homes` are the `MIX_HOME`s to look for Hex in when the
+  install has none.
   """
   @spec resolve(Path.t(), keyword()) :: t()
   def resolve(root, opts \\ []) do
     mise = Keyword.get_lazy(opts, :mise, &find_mise/0)
     fallback = %{"PATH" => Keyword.get_lazy(opts, :path, fn -> System.get_env("PATH", "") end)}
     env = (mise && mise_env(mise, root)) || fallback
+    env = with_hex(env, Keyword.get_lazy(opts, :mix_homes, &user_mix_homes/0))
     %{env: env, otp_major: otp_major(env)}
   end
+
+  defp user_mix_homes do
+    Enum.reject([System.get_env("MIX_HOME"), Path.expand("~/.mix")], &is_nil/1)
+  end
+
+  defp with_hex(%{"MIX_HOME" => _} = env, homes), do: pick_hex(env, homes)
+  defp with_hex(%{"MIX_ARCHIVES" => _} = env, homes), do: pick_hex(env, homes)
+  defp with_hex(env, _homes), do: env
+
+  defp pick_hex(env, homes) do
+    archives = env["MIX_ARCHIVES"] || Path.join(env["MIX_HOME"] || "", "archives")
+
+    with false <- hex?(archives),
+         home when is_binary(home) <- Enum.find(homes, &hex?(Path.join(&1, "archives"))) do
+      Map.merge(env, %{"MIX_HOME" => home, "MIX_ARCHIVES" => Path.join(home, "archives")})
+    else
+      _ -> env
+    end
+  end
+
+  defp hex?(archives), do: Path.wildcard(Path.join(archives, "hex-*")) != []
 
   # A shell launched from the Dock has no login PATH, so look where mise installs itself too.
   defp find_mise do

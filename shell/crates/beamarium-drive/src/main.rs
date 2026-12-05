@@ -76,8 +76,8 @@ commands:
   replace {\"old\":\"<a>\",\"new\":\"<b>\"}
                                   replace the first match in the active file, as if typed
   hotload kill|keep               answer the prompt about processes on old code
-  wait-hotload <what> [secs]      wait until `toast=<prefix>`, `prompt`, `build=<prefix>`,
-                                  or `toasts>=N`
+  wait-hotload <what> [secs]      wait until `toast=<prefix>` (a toast shown after the wait
+                                  starts), `prompt`, `build=<prefix>`, or `toasts>=N`
   diagram open cluster|tree [<app>|- [page size]]|neighborhood <name|pid>
                                   open a diagram tab, or show the open one of that kind
   diagram show editor|<index>     show the editor or a diagram tab; also close <index>
@@ -252,6 +252,10 @@ fn wait_runtime(socket: &Path, what: &str, timeout: Duration) -> Result<(), Stri
 }
 
 fn wait_hotload(socket: &Path, what: &str, timeout: Duration) -> Result<(), String> {
+    let query = || -> Result<serde_json::Value, String> {
+        serde_json::from_str(&request(socket, "query hotload", REPLY_TIMEOUT)?)
+            .map_err(|e| e.to_string())
+    };
     let starts = |key: &'static str, prefix: &str| {
         let prefix = prefix.to_string();
         Box::new(move |s: &serde_json::Value| {
@@ -259,7 +263,12 @@ fn wait_hotload(socket: &Path, what: &str, timeout: Duration) -> Result<(), Stri
         }) as Box<dyn Fn(&serde_json::Value) -> bool>
     };
     let done = match what.split_once('=') {
-        Some(("toast", prefix)) => starts("last_toast", prefix),
+        Some(("toast", prefix)) => {
+            // Only a toast shown after the wait starts, not the one still showing.
+            let before = query()?["toasts"].as_u64().unwrap_or(0);
+            let text = starts("last_toast", prefix);
+            Box::new(move |s: &serde_json::Value| s["toasts"].as_u64() > Some(before) && text(s))
+        }
         Some(("build", prefix)) => starts("build", prefix),
         _ if what == "prompt" => Box::new(|s: &serde_json::Value| s["prompt"].is_object()),
         _ => match what.split_once(">=") {
@@ -272,9 +281,7 @@ fn wait_hotload(socket: &Path, what: &str, timeout: Duration) -> Result<(), Stri
     };
     let deadline = Instant::now() + timeout;
     loop {
-        let state: serde_json::Value =
-            serde_json::from_str(&request(socket, "query hotload", REPLY_TIMEOUT)?)
-                .map_err(|e| e.to_string())?;
+        let state = query()?;
         if done(&state) {
             return print(format!("hotload {what}: {state}"));
         }

@@ -151,7 +151,8 @@ impl HotLoad {
     }
 
     /// Shows what a reload did, and asks about the first module whose old code is still in
-    /// use.
+    /// use. The node reports old code in use on every reload until it is gone, so the prompt
+    /// stays until then, and a reload that failed leaves it as it was.
     pub fn reload(
         &mut self,
         project: PathBuf,
@@ -162,6 +163,10 @@ impl HotLoad {
         now: Instant,
     ) {
         keep(&mut self.perf.load_ms, ms as f64);
+        if let Some(error) = error {
+            self.show(error.to_string(), now);
+            return;
+        }
         self.prompt = modules.iter().find_map(|m| match m {
             ModuleReload::Blocked {
                 module,
@@ -176,9 +181,8 @@ impl HotLoad {
             }),
             _ => None,
         });
-        let mut text = toast_text(modules, error);
+        let mut text = toast_text(modules);
         if let Some((module, n)) = self.killed.take()
-            && error.is_none()
             && !modules
                 .iter()
                 .any(|m| matches!(m, ModuleReload::Blocked { module: b, .. } if *b == module))
@@ -189,7 +193,17 @@ impl HotLoad {
             } else {
                 format!("{killed} · {text}")
             };
+        } else if modules.is_empty()
+            && let Some(showing) = self.toast(now)
+        {
+            // The last build of a burst finds the code its first build already loaded, so the
+            // toast that said so stays.
+            text = showing.to_string();
         }
+        self.show(text, now);
+    }
+
+    fn show(&mut self, text: String, now: Instant) {
         self.toast = Some((text, now));
         self.toasts += 1;
         self.perf.unpainted = self.perf.save_pressed.take();
@@ -215,10 +229,7 @@ impl HotLoad {
 }
 
 /// `Reloaded ToyMix.Counter`, or why nothing was.
-pub fn toast_text(modules: &[ModuleReload], error: Option<&str>) -> String {
-    if let Some(error) = error {
-        return error.to_string();
-    }
+pub fn toast_text(modules: &[ModuleReload]) -> String {
     let mut loaded = vec![];
     let mut parts = vec![];
     for m in modules {
@@ -289,16 +300,47 @@ mod tests {
     #[test]
     fn a_reload_names_the_modules_it_loaded() {
         assert_eq!(
-            toast_text(&[loaded("ToyMix.Counter")], None),
+            toast_text(&[loaded("ToyMix.Counter")]),
             "Reloaded ToyMix.Counter"
         );
         let many: Vec<_> = ["A", "B", "C", "D", "E"].map(loaded).into();
-        assert_eq!(toast_text(&many, None), "Reloaded A, B, C and 2 more");
-        assert_eq!(toast_text(&[], None), "Saved. No loaded module changed");
-        assert_eq!(
-            toast_text(&[], Some("The node is attached")),
-            "The node is attached"
-        );
+        assert_eq!(toast_text(&many), "Reloaded A, B, C and 2 more");
+        assert_eq!(toast_text(&[]), "Saved. No loaded module changed");
+    }
+
+    #[test]
+    fn the_prompt_stays_while_old_code_is_in_use_and_goes_with_it() {
+        let mut hl = HotLoad::default();
+        let now = Instant::now();
+        let reload = |hl: &mut HotLoad, modules: &[ModuleReload], error| {
+            hl.reload("/p".into(), "n".into(), 1, modules, error, now)
+        };
+        reload(&mut hl, &[waiter(true)], None);
+        assert!(hl.prompt.is_some());
+
+        reload(&mut hl, &[loaded("ToyMix.Counter"), waiter(true)], None);
+        assert_eq!(hl.prompt.as_ref().unwrap().module, "ToyMix.Waiter");
+        reload(&mut hl, &[], Some("The node did not load the code"));
+        assert_eq!(hl.toast(now), Some("The node did not load the code"));
+        assert!(hl.prompt.is_some());
+
+        reload(&mut hl, &[loaded("ToyMix.Counter")], None);
+        assert!(hl.prompt.is_none());
+    }
+
+    #[test]
+    fn the_last_build_of_a_burst_keeps_the_reload_toast() {
+        let mut hl = HotLoad::default();
+        let t0 = Instant::now();
+        hl.reload("/p".into(), "n".into(), 1, &[loaded("M")], None, t0);
+        let t1 = t0 + Duration::from_millis(400);
+        hl.reload("/p".into(), "n".into(), 1, &[], None, t1);
+        assert_eq!(hl.toast(t1), Some("Reloaded M"));
+        assert_eq!(hl.toasts, 2);
+
+        let later = t1 + TOAST_FOR;
+        hl.reload("/p".into(), "n".into(), 1, &[], None, later);
+        assert_eq!(hl.toast(later), Some("Saved. No loaded module changed"));
     }
 
     #[test]

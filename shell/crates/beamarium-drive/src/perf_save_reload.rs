@@ -15,9 +15,7 @@ use crate::perf_runtime::wait;
 use crate::{REPLY_TIMEOUT, request};
 
 const CYCLES: usize = 20;
-/// The least time between two saves. Mix and rebar3 see file times in whole seconds, so the
-/// core holds a same-size save within the second of the last one until that second passes.
-/// A person editing between saves takes longer than this.
+/// The least time between two saves, about as long as a person takes to edit between them.
 const SAVE_GAP: Duration = Duration::from_millis(1_200);
 
 pub fn main(socket: &Path, path: &str, a: &str, b: &str, budget: &str) -> Result<(), String> {
