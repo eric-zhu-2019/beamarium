@@ -64,9 +64,7 @@ pub fn main(socket: &Path, path: &str, a: &str, b: &str, budget: &str) -> Result
         // A run that stopped halfway leaves `b` in the file, so the next one starts from it.
         let (a, b) = if flipped { (b, a) } else { (a, b) };
         let (from, to) = if cycle % 2 == 1 { (a, b) } else { (b, a) };
-        let before = hotload(socket)?;
-        let toasts = before["toasts"].as_u64().unwrap_or(0);
-        let samples = before["save_to_toast_ms"].as_array().map_or(0, Vec::len);
+        let before = hotload(socket)?["last_saved_version"].as_u64();
         if let Err(e) = ask(&format!("replace {}", json!({"old": from, "new": to}))) {
             if cycle > 1 || flipped {
                 return Err(e);
@@ -76,12 +74,21 @@ pub fn main(socket: &Path, path: &str, a: &str, b: &str, budget: &str) -> Result
         }
         ask("key cmd-s")?;
         last_save = Some(Instant::now());
+        // The sample is the one for the version this save wrote, so a toast for an earlier
+        // save is never charged to this one.
         let deadline = Instant::now() + Duration::from_secs(60);
-        let after = loop {
+        let (after, total) = loop {
             let state = hotload(socket)?;
-            let painted = state["save_to_toast_ms"].as_array().map_or(0, Vec::len);
-            if state["toasts"].as_u64() > Some(toasts) && painted > samples {
-                break state;
+            let saved = state["last_saved_version"]
+                .as_u64()
+                .filter(|v| Some(*v) != before);
+            let sample = saved.and_then(|v| {
+                let versions = state["save_to_toast_versions"].as_array()?;
+                let at = versions.iter().rposition(|s| s.as_u64() == Some(v))?;
+                state["save_to_toast_ms"][at].as_f64()
+            });
+            if let Some(total) = sample {
+                break (state, total);
             }
             if Instant::now() > deadline {
                 return Err(format!("no reload toast for save {cycle}; last: {state}"));
@@ -93,7 +100,6 @@ pub fn main(socket: &Path, path: &str, a: &str, b: &str, budget: &str) -> Result
             return Err(format!("save {cycle} showed {toast:?}, not a reload"));
         }
         let last = |key: &str| after[key].as_array().and_then(|v| v.last()?.as_f64());
-        let total = last("save_to_toast_ms").unwrap_or_default();
         let compile = last("compile_ms").unwrap_or_default();
         let load = last("load_ms").unwrap_or_default();
         println!(

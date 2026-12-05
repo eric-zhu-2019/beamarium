@@ -19,7 +19,7 @@ use beamarium_app::log_milestone;
 use beamarium_app::servers::{Button as ItemButton, ServerHost, Servers};
 use beamarium_app::workspace_lock::{self, Claim};
 use beamarium_lsp::{Binary, Config, Host, LspClient, Published, Status as LspStatus};
-use beamarium_protocol::{BuildState, Project, ProjectKind, ToCore, ToShell};
+use beamarium_protocol::{BuildState, Project, ProjectKind, SavedFile, ToCore, ToShell};
 use beamarium_servers::{ServerKind, Settings};
 use editor::EditorPane;
 use editor::watch::Watch;
@@ -254,20 +254,21 @@ impl Workspace {
                         pane.build_diagnostics(&project, saved.as_ref(), diagnostics, cx)
                     });
                 }
-                self.hotload.build(&build);
+                self.hotload.build(project, &build);
                 return;
             }
             CoreUpdate::Runtime(ToShell::Reload {
                 project,
                 node,
+                saved,
                 ms,
                 modules,
                 error,
-                ..
             }) => {
                 let now = Instant::now();
+                let (saved, error) = (saved.as_ref(), error.as_deref());
                 self.hotload
-                    .reload(project, node, ms, &modules, error.as_deref(), now);
+                    .reload(project, node, saved, ms, &modules, error, now);
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(hotload::TOAST_FOR).await;
                     let _ = this.update(cx, |_, cx| cx.notify());
@@ -366,15 +367,26 @@ impl Workspace {
             .collect()
     }
 
+    /// The status bar's build item, counted from the rows of the Problems tab.
+    pub fn build_status(&self, problems: &[editor::Problem]) -> Option<String> {
+        let (project, build) = self.hotload.last_build.as_ref()?;
+        let (errors, warnings) = problems::count(problems, project);
+        Some(build.text(errors, warnings))
+    }
+
     /// Saves the active file, the one the editor shows or shows again when a diagram covers it.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hotload.perf.save_pressed = Some(Instant::now());
+        self.hotload.perf.pressed(Instant::now());
         self.editor.update(cx, |pane, cx| pane.save(window, cx))
     }
 
     /// Tells the core about a save, so it builds the file's project. A file outside every
     /// project builds nothing.
     fn saved(&mut self, saved: &editor::Saved) {
+        self.hotload.perf.wrote(SavedFile {
+            path: saved.path.clone(),
+            version: saved.version,
+        });
         let project = self
             .projects
             .iter()
@@ -512,7 +524,6 @@ impl Render for Workspace {
                 .shadow_md()
                 .child(text.to_string())
         });
-        let last_build = self.hotload.last_build.as_ref().map(|b| b.text());
         let editor_content = if let Some(kind) = self.log_open {
             let lines = self
                 .client(kind)
@@ -536,6 +547,7 @@ impl Render for Workspace {
             None
         };
         let problems = self.editor.update(cx, |pane, _| pane.problems());
+        let last_build = self.build_status(&problems);
         let problems_heading = problems::heading(problems.len(), cx);
         let problems_list = problems::list(&self.root, problems, self.editor.clone(), cx);
         let server_items = servers_view::status_items(self.shown_items(), cx);

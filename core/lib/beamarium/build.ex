@@ -216,19 +216,21 @@ defmodule Beamarium.Build do
     send(owner, {:compiled, ref, result})
 
     reload =
-      with {:ok, _, _, ebins} <- result,
-           {:ok, node, ms, synced} <- ProjectNode.sync_code(plan.project, ebins) do
-        {node, ms, synced}
-      else
-        {:skipped, :attached, node} ->
-          {node, 0, {:error, "The node is attached, so Beamarium does not hot-load it."}}
-
-        _ ->
-          nil
+      case result do
+        {:ok, _, _, ebins} -> loaded(ProjectNode.sync_code(plan.project, ebins))
+        {:failed, _, _} -> nil
       end
 
     send(owner, {:loaded, ref, reload})
   end
+
+  # Every outcome but a node that does not run shows, so a reload is never lost unseen.
+  defp loaded({:ok, node, ms, synced}), do: {node, ms, synced}
+  defp loaded({:not_loaded, node, message}), do: {node, 0, {:error, message}}
+  defp loaded({:skipped, :not_running}), do: nil
+
+  defp loaded({:skipped, :attached, node}),
+    do: {node, 0, {:error, "The node is attached, so Beamarium does not hot-load it."}}
 
   # Kills only on the node the user saw the prompt for, and only while it is still the
   # project's node.

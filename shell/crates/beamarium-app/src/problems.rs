@@ -36,6 +36,16 @@ fn severity(severity: Option<DiagnosticSeverity>) -> &'static str {
     }
 }
 
+/// The errors and warnings listed for files under `project`, counted as the rows show them.
+pub fn count(problems: &[Problem], project: &Path) -> (usize, usize) {
+    let under = problems.iter().filter(|p| p.path.starts_with(project));
+    under.fold((0, 0), |(e, w), p| match severity(p.severity) {
+        "error" => (e + 1, w),
+        "warning" => (e, w + 1),
+        _ => (e, w),
+    })
+}
+
 pub fn list(
     root: &Path,
     problems: Vec<Problem>,
@@ -90,4 +100,34 @@ pub fn list(
                     editor.update(cx, |pane, cx| pane.reveal(path.clone(), at, window, cx))
                 })
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beamarium_lsp::lsp_types::Position;
+
+    fn row(path: &str, severity: Option<DiagnosticSeverity>) -> Problem {
+        Problem {
+            path: path.into(),
+            at: Position::default(),
+            line: 7,
+            column: 22,
+            severity,
+            message: "unexpected token: )".into(),
+        }
+    }
+
+    #[test]
+    fn the_build_item_counts_the_rows_the_tab_lists_for_its_project() {
+        let rows = [
+            row("/w/toy_mix/lib/c.ex", Some(DiagnosticSeverity::ERROR)),
+            row("/w/toy_mix/lib/c.ex", Some(DiagnosticSeverity::ERROR)),
+            row("/w/toy_mix/lib/c.ex", None),
+            row("/w/toy_mix/lib/c.ex", Some(DiagnosticSeverity::WARNING)),
+            row("/w/toy_mix/lib/c.ex", Some(DiagnosticSeverity::HINT)),
+            row("/w/other/lib/o.ex", Some(DiagnosticSeverity::ERROR)),
+        ];
+        assert_eq!(count(&rows, Path::new("/w/toy_mix")), (3, 1));
+    }
 }

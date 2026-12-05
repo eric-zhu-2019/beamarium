@@ -50,6 +50,36 @@ defmodule Beamarium.BuildTest do
     assert :erpc.call(node, ToyMix.Counter, :increment, []) == 3
   end
 
+  test "a node that is up but does not answer shows an error, and the next save loads the code",
+       %{project: project, counter: counter, source: source} do
+    %{node: node} = start_up(project)
+    node = String.to_atom(node)
+    [{statem, _}] = Registry.lookup(Beamarium.ProjectNodes, project)
+
+    File.write!(counter, String.replace(source, ~s("v1"), ~s("v2")))
+    :sys.suspend(statem)
+    Beamarium.Build.saved(project, counter, 2)
+    %{build: %{state: :ok}} = await_built(project, 2)
+
+    assert_receive {:build, %Reload{saved: %{version: 2}, modules: [], error: error}}, 30_000
+    assert error == "The node did not answer; the code was not loaded."
+    :sys.resume(statem)
+    assert :erpc.call(node, ToyMix.Counter, :greet, []) == "v1"
+
+    Beamarium.Build.saved(project, counter, 3)
+    assert_receive {:build, %Reload{saved: %{version: 3}, error: nil, modules: modules}}, 30_000
+    assert %{result: :loaded, module: "ToyMix.Counter"} in modules
+    assert :erpc.call(node, ToyMix.Counter, :greet, []) == "v2"
+  end
+
+  test "a save with no node running builds and loads nothing, quietly",
+       %{project: project, counter: counter, source: source} do
+    File.write!(counter, String.replace(source, ~s("v1"), ~s("v2")))
+    Beamarium.Build.saved(project, counter, 2)
+    %{build: %{state: :ok}} = await_built(project, 2)
+    refute_receive {:build, %Reload{}}, 1_000
+  end
+
   test "a same-size save within the second of the last one still reloads",
        %{project: project, counter: counter, source: source} do
     %{node: node} = start_up(project)

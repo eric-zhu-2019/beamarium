@@ -41,6 +41,7 @@ defmodule Beamarium.ProjectNode do
   @line_chars 300
   @log_max_bytes 4_194_304
   @log_keep_bytes 1_048_576
+  @not_answered "The node did not answer; the code was not loaded."
 
   defstruct [
     :root,
@@ -89,11 +90,14 @@ defmodule Beamarium.ProjectNode do
 
   @doc """
   Loads the changed beams in `ebins` into `project`'s node when it is a managed node that is
-  up. Runs in the caller's process, so the state machine never waits on the node.
+  up. Runs in the caller's process, so the state machine never waits on the node. Only a node
+  that does not run skips quietly: one that runs but cannot take the code now says why, and
+  the next sync loads whatever differs from what the node runs.
   """
   @spec sync_code(Path.t(), [String.t()]) ::
           {:ok, String.t(), non_neg_integer(), {:ok, list()} | {:error, term()}}
-          | {:skipped, :not_up}
+          | {:not_loaded, String.t(), String.t()}
+          | {:skipped, :not_running}
           | {:skipped, :attached, String.t()}
   def sync_code(project, ebins) do
     case :gen_statem.call(via(project), :hot_target, 2_000) do
@@ -104,11 +108,18 @@ defmodule Beamarium.ProjectNode do
       {:attached, node} ->
         {:skipped, :attached, Atom.to_string(node)}
 
-      :error ->
-        {:skipped, :not_up}
+      {:booting, node} ->
+        {:not_loaded, node, "The node is still starting; the code was not loaded."}
+
+      {:lost, node} ->
+        {:not_loaded, node, @not_answered}
+
+      :not_running ->
+        {:skipped, :not_running}
     end
   catch
-    :exit, _ -> {:skipped, :not_up}
+    :exit, {:noproc, _} -> {:skipped, :not_running}
+    :exit, _ -> {:not_loaded, "", @not_answered}
   end
 
   @doc "Sends the current state to `notify` again, and sends later ones there too."
@@ -196,10 +207,11 @@ defmodule Beamarium.ProjectNode do
 
   def handle_event({:call, from}, :hot_target, state, data) do
     reply =
-      cond do
-        state != :up -> :error
-        data.target.managed -> {:managed, node_atom(data.target)}
-        true -> {:attached, node_atom(data.target)}
+      case state do
+        :up when data.target.managed -> {:managed, node_atom(data.target)}
+        :up -> {:attached, node_atom(data.target)}
+        state when state in [:booting, :lost] -> {state, data.target.node}
+        _ -> :not_running
       end
 
     {:keep_state_and_data, [{:reply, from, reply}]}

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use beamarium_protocol::{BuildState, ModuleReload, OldCodeProc, Severity};
+use beamarium_protocol::{BuildState, ModuleReload, OldCodeProc, SavedFile};
 
 /// How long a toast shows.
 pub const TOAST_FOR: Duration = Duration::from_secs(5);
@@ -18,30 +18,24 @@ const NAMES: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LastBuild {
     Running,
-    Ok { ms: u64, warnings: usize },
-    Failed { ms: u64, errors: usize },
+    Ok { ms: u64 },
+    Failed { ms: u64 },
 }
 
 impl LastBuild {
-    pub fn text(&self) -> String {
+    /// The status bar's text, with the errors and warnings the Problems tab lists for the
+    /// project that built, so the two never disagree.
+    pub fn text(&self, errors: usize, warnings: usize) -> String {
         let secs = |ms: &u64| *ms as f64 / 1000.0;
-        match self {
-            LastBuild::Running => "Building".into(),
-            LastBuild::Ok { ms, warnings: 0 } => format!("Build ok · {:.2} s", secs(ms)),
-            LastBuild::Ok { ms, warnings } => {
-                format!(
-                    "Build ok · {} · {:.2} s",
-                    count(*warnings, "warning"),
-                    secs(ms)
-                )
-            }
-            LastBuild::Failed { ms, errors } => {
-                format!(
-                    "Build failed · {} · {:.2} s",
-                    count(*errors, "error"),
-                    secs(ms)
-                )
-            }
+        let (head, n, noun, ms) = match self {
+            LastBuild::Running => return "Building".into(),
+            LastBuild::Ok { ms } => ("Build ok", warnings, "warning", ms),
+            LastBuild::Failed { ms } => ("Build failed", errors, "error", ms),
+        };
+        if n == 0 {
+            format!("{head} · {:.2} s", secs(ms))
+        } else {
+            format!("{head} · {} · {:.2} s", count(n, noun), secs(ms))
         }
     }
 }
@@ -105,20 +99,61 @@ impl Prompt {
     }
 }
 
-/// Save pressed to toast painted, and the core's part of it.
+/// Save pressed to toast painted, and the core's part of it. A sample pairs a toast with the
+/// press of the save it reports, by file and version, so a toast for an earlier save, or no
+/// toast for a failed build, never times another press.
 #[derive(Debug, Default)]
 pub struct Perf {
-    pub save_pressed: Option<Instant>,
-    /// The press the latest toast answers, until the toast is painted. A toast that never
-    /// paints, as in a covered window, is replaced by the next one, so no sample pairs a
-    /// toast with another save's press.
-    unpainted: Option<Instant>,
-    pub save_to_toast_ms: VecDeque<f64>,
+    /// The latest press, until the editor says which version it wrote.
+    pressed: Option<Instant>,
+    /// Each written save's press, until the reload of it or of a later save of its file.
+    presses: VecDeque<(SavedFile, Instant)>,
+    /// The latest save written.
+    pub last_saved: Option<SavedFile>,
+    /// The latest toast's save and press, until the toast is painted. A toast that never
+    /// paints, as in a covered window, is replaced by the next one.
+    unpainted: Option<(SavedFile, Instant)>,
+    pub save_to_toast: VecDeque<Sample>,
     pub compile_ms: VecDeque<f64>,
     pub load_ms: VecDeque<f64>,
 }
 
-fn keep(samples: &mut VecDeque<f64>, value: f64) {
+/// One save's time from Cmd-S to its painted toast.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sample {
+    pub saved: SavedFile,
+    pub ms: f64,
+}
+
+impl Perf {
+    pub fn pressed(&mut self, now: Instant) {
+        self.pressed = Some(now);
+    }
+
+    /// The editor wrote `saved`, for the latest press if one waits.
+    pub fn wrote(&mut self, saved: SavedFile) {
+        if let Some(at) = self.pressed.take() {
+            keep(&mut self.presses, (saved.clone(), at));
+        }
+        self.last_saved = Some(saved);
+    }
+
+    /// The press of `saved`. A build covers every earlier save of its file too, so their
+    /// presses go.
+    fn answered(&mut self, saved: Option<&SavedFile>) -> Option<(SavedFile, Instant)> {
+        let saved = saved?;
+        let press = self
+            .presses
+            .iter()
+            .find(|(s, _)| s == saved)
+            .map(|(_, at)| (saved.clone(), *at));
+        self.presses
+            .retain(|(s, _)| s.path != saved.path || s.version > saved.version);
+        press
+    }
+}
+
+fn keep<T>(samples: &mut VecDeque<T>, value: T) {
     if samples.len() == KEEP {
         samples.pop_front();
     }
@@ -127,7 +162,8 @@ fn keep(samples: &mut VecDeque<f64>, value: f64) {
 
 #[derive(Debug, Default)]
 pub struct HotLoad {
-    pub last_build: Option<LastBuild>,
+    /// The project that built last, and how its build went.
+    pub last_build: Option<(PathBuf, LastBuild)>,
     pub toast: Option<(String, Instant)>,
     pub prompt: Option<Prompt>,
     pub toasts: u64,
@@ -139,24 +175,16 @@ pub struct HotLoad {
 }
 
 impl HotLoad {
-    pub fn build(&mut self, build: &BuildState) {
-        let severities = |ds: &[beamarium_protocol::BuildDiagnostic], s| {
-            ds.iter().filter(|d| d.severity == s).count()
-        };
-        self.last_build = Some(match build {
+    pub fn build(&mut self, project: PathBuf, build: &BuildState) {
+        let last = match build {
             BuildState::Running => LastBuild::Running,
-            BuildState::Ok { ms, diagnostics } => {
+            BuildState::Ok { ms, .. } => {
                 keep(&mut self.perf.compile_ms, *ms as f64);
-                LastBuild::Ok {
-                    ms: *ms,
-                    warnings: severities(diagnostics, Severity::Warning),
-                }
+                LastBuild::Ok { ms: *ms }
             }
-            BuildState::Failed { ms, diagnostics } => LastBuild::Failed {
-                ms: *ms,
-                errors: severities(diagnostics, Severity::Error).max(1),
-            },
-        });
+            BuildState::Failed { ms, .. } => LastBuild::Failed { ms: *ms },
+        };
+        self.last_build = Some((project, last));
     }
 
     /// Puts the prompt away and remembers the answer, so the same processes on the same old
@@ -179,18 +207,21 @@ impl HotLoad {
     /// use. The node reports old code in use on every reload until it is gone, so an
     /// unanswered prompt stays until then, and a reload that failed leaves it as it was. A
     /// kept block asks again only when new code meets it or more processes join it.
+    #[allow(clippy::too_many_arguments)]
     pub fn reload(
         &mut self,
         project: PathBuf,
         node: String,
+        saved: Option<&SavedFile>,
         ms: u64,
         modules: &[ModuleReload],
         error: Option<&str>,
         now: Instant,
     ) {
         keep(&mut self.perf.load_ms, ms as f64);
+        let press = self.perf.answered(saved);
         if let Some(error) = error {
-            self.show(error.to_string(), now);
+            self.show(error.to_string(), press, now);
             return;
         }
         let blocks: Vec<(Prompt, bool)> = modules
@@ -245,13 +276,13 @@ impl HotLoad {
             // toast that said so stays.
             text = showing.to_string();
         }
-        self.show(text, now);
+        self.show(text, press, now);
     }
 
-    fn show(&mut self, text: String, now: Instant) {
+    fn show(&mut self, text: String, press: Option<(SavedFile, Instant)>, now: Instant) {
         self.toast = Some((text, now));
         self.toasts += 1;
-        self.perf.unpainted = self.perf.save_pressed.take();
+        self.perf.unpainted = press;
     }
 
     /// The toast's text while it shows.
@@ -264,11 +295,9 @@ impl HotLoad {
 
     /// Called on each paint, so a sample ends when the user can see the toast.
     pub fn painted(&mut self, now: Instant) {
-        if let Some(pressed) = self.perf.unpainted.take() {
-            keep(
-                &mut self.perf.save_to_toast_ms,
-                now.duration_since(pressed).as_secs_f64() * 1000.0,
-            );
+        if let Some((saved, pressed)) = self.perf.unpainted.take() {
+            let ms = now.duration_since(pressed).as_secs_f64() * 1000.0;
+            keep(&mut self.perf.save_to_toast, Sample { saved, ms });
         }
     }
 }
@@ -373,7 +402,7 @@ mod tests {
         let mut hl = HotLoad::default();
         let now = Instant::now();
         let reload = |hl: &mut HotLoad, modules: &[ModuleReload]| {
-            hl.reload("/p".into(), "n".into(), 1, modules, None, now)
+            hl.reload("/p".into(), "n".into(), None, 1, modules, None, now)
         };
         let waiter_still = || still_blocked("ToyMix.Waiter", &["<0.230.0>"]);
         reload(&mut hl, &[waiter(true)]);
@@ -413,7 +442,7 @@ mod tests {
         let mut hl = HotLoad::default();
         let now = Instant::now();
         let reload = |hl: &mut HotLoad, modules: &[ModuleReload]| {
-            hl.reload("/p".into(), "n".into(), 1, modules, None, now)
+            hl.reload("/p".into(), "n".into(), None, 1, modules, None, now)
         };
         reload(&mut hl, &[waiter(false)]);
         hl.keep();
@@ -427,7 +456,7 @@ mod tests {
         let mut hl = HotLoad::default();
         let now = Instant::now();
         let reload = |hl: &mut HotLoad, modules: &[ModuleReload], error| {
-            hl.reload("/p".into(), "n".into(), 1, modules, error, now)
+            hl.reload("/p".into(), "n".into(), None, 1, modules, error, now)
         };
         reload(&mut hl, &[waiter(true)], None);
         assert!(hl.prompt.is_some());
@@ -457,17 +486,18 @@ mod tests {
     fn the_last_build_of_a_burst_keeps_the_reload_toast() {
         let mut hl = HotLoad::default();
         let t0 = Instant::now();
-        hl.reload("/p".into(), "n".into(), 1, &[loaded("M")], None, t0);
+        hl.reload("/p".into(), "n".into(), None, 1, &[loaded("M")], None, t0);
         let t1 = t0 + Duration::from_millis(400);
-        hl.reload("/p".into(), "n".into(), 1, &[], None, t1);
+        hl.reload("/p".into(), "n".into(), None, 1, &[], None, t1);
         assert_eq!(hl.toast(t1), Some("Reloaded M"));
         assert_eq!(hl.toasts, 2);
 
         let t2 = t1 + Duration::from_millis(400);
-        hl.reload("/p".into(), "n".into(), 1, &[loaded("M")], None, t2);
+        hl.reload("/p".into(), "n".into(), None, 1, &[loaded("M")], None, t2);
         hl.reload(
             "/p".into(),
             "n".into(),
+            None,
             1,
             &[still_blocked("W", &["<0.1.0>"])],
             None,
@@ -476,7 +506,7 @@ mod tests {
         assert_eq!(hl.toast(t2), Some("Reloaded M"));
 
         let later = t2 + TOAST_FOR;
-        hl.reload("/p".into(), "n".into(), 1, &[], None, later);
+        hl.reload("/p".into(), "n".into(), None, 1, &[], None, later);
         assert_eq!(hl.toast(later), Some("Saved. No loaded module changed"));
     }
 
@@ -487,6 +517,7 @@ mod tests {
         hl.reload(
             "/w/toy_mix".into(),
             "n@localhost".into(),
+            None,
             3,
             &[loaded("ToyMix.Counter"), waiter(true)],
             None,
@@ -507,6 +538,7 @@ mod tests {
         hl.reload(
             "/w/toy_mix".into(),
             "n@localhost".into(),
+            None,
             3,
             &[waiter(false)],
             None,
@@ -517,50 +549,151 @@ mod tests {
 
         assert_eq!(hl.kill().unwrap().procs.len(), 1);
         assert!(hl.prompt.is_none());
-        hl.reload("/w/toy_mix".into(), "n@localhost".into(), 3, &[], None, now);
+        hl.reload(
+            "/w/toy_mix".into(),
+            "n@localhost".into(),
+            None,
+            3,
+            &[],
+            None,
+            now,
+        );
         assert_eq!(
             hl.toast(now),
             Some("Killed 1 process. ToyMix.Waiter runs the new code")
         );
     }
 
+    fn saved(version: u64) -> SavedFile {
+        SavedFile {
+            path: "/p/lib/m.ex".into(),
+            version,
+        }
+    }
+
+    fn samples(hl: &HotLoad) -> Vec<(u64, f64)> {
+        let s = &hl.perf.save_to_toast;
+        s.iter().map(|s| (s.saved.version, s.ms)).collect()
+    }
+
     #[test]
     fn a_toast_goes_after_its_time_and_a_sample_ends_at_its_paint() {
         let mut hl = HotLoad::default();
         let t0 = Instant::now();
-        hl.perf.save_pressed = Some(t0);
-        hl.reload("/p".into(), "n".into(), 1, &[loaded("M")], None, t0);
+        hl.perf.pressed(t0);
+        hl.perf.wrote(saved(1));
+        hl.reload(
+            "/p".into(),
+            "n".into(),
+            Some(&saved(1)),
+            1,
+            &[loaded("M")],
+            None,
+            t0,
+        );
         hl.painted(t0 + Duration::from_millis(400));
         hl.painted(t0 + Duration::from_millis(900));
-        assert_eq!(hl.perf.save_to_toast_ms, [400.0]);
+        assert_eq!(samples(&hl), [(1, 400.0)]);
         assert_eq!(hl.toast(t0 + TOAST_FOR), None);
 
         // A toast that never paints leaves no sample behind for the next one.
         let t1 = t0 + Duration::from_secs(10);
-        hl.perf.save_pressed = Some(t1);
-        hl.reload("/p".into(), "n".into(), 1, &[loaded("M")], None, t1);
+        hl.perf.pressed(t1);
+        hl.perf.wrote(saved(2));
+        hl.reload(
+            "/p".into(),
+            "n".into(),
+            Some(&saved(2)),
+            1,
+            &[loaded("M")],
+            None,
+            t1,
+        );
         let t2 = t1 + Duration::from_secs(10);
-        hl.perf.save_pressed = Some(t2);
-        hl.reload("/p".into(), "n".into(), 1, &[loaded("M")], None, t2);
+        hl.perf.pressed(t2);
+        hl.perf.wrote(saved(3));
+        hl.reload(
+            "/p".into(),
+            "n".into(),
+            Some(&saved(3)),
+            1,
+            &[loaded("M")],
+            None,
+            t2,
+        );
         hl.painted(t2 + Duration::from_millis(300));
-        assert_eq!(hl.perf.save_to_toast_ms, [400.0, 300.0]);
+        assert_eq!(samples(&hl), [(1, 400.0), (3, 300.0)]);
     }
 
     #[test]
-    fn the_status_bar_counts_errors_and_warnings() {
+    fn each_toast_is_timed_from_the_press_of_the_save_it_reports() {
         let mut hl = HotLoad::default();
-        hl.build(&BuildState::Failed {
-            ms: 310,
-            diagnostics: vec![],
-        });
-        assert_eq!(
-            hl.last_build.as_ref().unwrap().text(),
-            "Build failed · 1 error · 0.31 s"
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        hl.perf.pressed(t0);
+        hl.perf.wrote(saved(1));
+        hl.perf.pressed(t0 + ms(100));
+        hl.perf.wrote(saved(2));
+        hl.reload(
+            "/p".into(),
+            "n".into(),
+            Some(&saved(1)),
+            1,
+            &[loaded("M")],
+            None,
+            t0 + ms(400),
         );
-        hl.build(&BuildState::Ok {
-            ms: 1250,
-            diagnostics: vec![],
-        });
-        assert_eq!(hl.last_build.unwrap().text(), "Build ok · 1.25 s");
+        hl.painted(t0 + ms(410));
+        hl.reload(
+            "/p".into(),
+            "n".into(),
+            Some(&saved(2)),
+            1,
+            &[loaded("M")],
+            None,
+            t0 + ms(800),
+        );
+        hl.painted(t0 + ms(810));
+        assert_eq!(samples(&hl), [(1, 410.0), (2, 710.0)]);
+
+        // A failed build shows no toast, so its press times nothing, and a toast with no save
+        // behind it, as after a kill, times nothing either.
+        let t1 = t0 + Duration::from_secs(30);
+        hl.perf.pressed(t1);
+        hl.perf.wrote(saved(3));
+        hl.perf.pressed(t1 + ms(2_000));
+        hl.perf.wrote(saved(4));
+        hl.reload(
+            "/p".into(),
+            "n".into(),
+            None,
+            1,
+            &[loaded("M")],
+            None,
+            t1 + ms(2_100),
+        );
+        hl.painted(t1 + ms(2_110));
+        hl.reload(
+            "/p".into(),
+            "n".into(),
+            Some(&saved(4)),
+            1,
+            &[loaded("M")],
+            None,
+            t1 + ms(2_400),
+        );
+        hl.painted(t1 + ms(2_410));
+        assert_eq!(samples(&hl)[2..], [(4, 410.0)]);
+        assert!(hl.perf.presses.is_empty(), "the build of 4 covered 3");
+    }
+
+    #[test]
+    fn the_status_bar_counts_what_it_is_given() {
+        let failed = LastBuild::Failed { ms: 310 };
+        assert_eq!(failed.text(3, 0), "Build failed · 3 errors · 0.31 s");
+        assert_eq!(failed.text(1, 2), "Build failed · 1 error · 0.31 s");
+        let ok = LastBuild::Ok { ms: 1250 };
+        assert_eq!(ok.text(0, 0), "Build ok · 1.25 s");
+        assert_eq!(ok.text(0, 1), "Build ok · 1 warning · 1.25 s");
     }
 }

@@ -164,7 +164,13 @@ fn execute(
             workspace.update(cx, |ws, cx| ws.answer_prompt(*answer == "kill", cx));
             Ok("ok".into())
         }
-        ["query", "hotload"] => Ok(hotload_state(workspace.read(cx)).to_string()),
+        ["query", "hotload"] => {
+            let build = workspace.update(cx, |ws, cx| {
+                let problems = ws.editor.update(cx, |pane, _| pane.problems());
+                ws.build_status(&problems)
+            });
+            Ok(hotload_state(workspace.read(cx), build).to_string())
+        }
         ["dispatch", name] => {
             let action = cx.build_action(name, None).map_err(|e| e.to_string())?;
             window.dispatch_action(action, cx);
@@ -423,11 +429,12 @@ fn execute(
     }
 }
 
-fn hotload_state(ws: &Workspace) -> serde_json::Value {
+fn hotload_state(ws: &Workspace, build: Option<String>) -> serde_json::Value {
     let hl = &ws.hotload;
     let samples = |v: &std::collections::VecDeque<f64>| v.iter().copied().collect::<Vec<_>>();
+    let saves = &hl.perf.save_to_toast;
     json!({
-        "build": hl.last_build.as_ref().map(|b| b.text()),
+        "build": build,
         "toast": hl.toast(std::time::Instant::now()),
         "last_toast": hl.toast.as_ref().map(|(t, _)| t),
         "toasts": hl.toasts,
@@ -438,7 +445,9 @@ fn hotload_state(ws: &Workspace) -> serde_json::Value {
             "pids": p.procs.iter().map(|p| &p.pid).collect::<Vec<_>>(),
             "text": p.text(),
         })),
-        "save_to_toast_ms": samples(&hl.perf.save_to_toast_ms),
+        "last_saved_version": hl.perf.last_saved.as_ref().map(|s| s.version),
+        "save_to_toast_ms": saves.iter().map(|s| s.ms).collect::<Vec<_>>(),
+        "save_to_toast_versions": saves.iter().map(|s| s.saved.version).collect::<Vec<_>>(),
         "compile_ms": samples(&hl.perf.compile_ms),
         "load_ms": samples(&hl.perf.load_ms),
     })
