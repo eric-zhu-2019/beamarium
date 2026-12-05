@@ -12,7 +12,7 @@ mod model;
 pub mod radial;
 pub mod tidy_tree;
 
-pub use canvas::{DiagramEvent, DiagramView, Mode, Requests};
+pub use canvas::{DiagramEvent, DiagramView, Mode, Palette, Requests};
 pub use model::{Accepted, Ask, Feed, Graph};
 
 /// A point in layout space, before the camera's pan and zoom.

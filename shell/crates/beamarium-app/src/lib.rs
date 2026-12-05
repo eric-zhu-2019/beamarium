@@ -6,6 +6,7 @@ pub mod format;
 pub mod hotload;
 #[path = "editor/outbox.rs"]
 pub mod outbox;
+pub mod preferences;
 #[path = "editor/read_only.rs"]
 pub mod read_only;
 pub mod servers;

@@ -75,6 +75,8 @@ commands:
                                   <b>, press Cmd-S, and time it to the painted reload toast
   replace {\"old\":\"<a>\",\"new\":\"<b>\"}
                                   replace the first match in the active file, as if typed
+  pref <section.key> <json>       change a preference as Settings does, e.g.
+                                  pref editor.font_size 15, pref theme.dark \"Nord\"
   hotload kill|keep               answer the prompt about processes on old code
   wait-hotload <what> [secs]      wait until `toast=<prefix>` (a toast shown after the wait
                                   starts), `prompt`, `build=<prefix>`, or `toasts>=N`
@@ -205,7 +207,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
             "dispatch" | "key" | "post-key" | "click" | "resize" | "query" | "window-id" | "press"
             | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate"
             | "click-tree" | "open" | "type" | "goto" | "keylat" | "move" | "point" | "lang"
-            | "runtime" | "diagram" | "wheel" | "drag" | "replace" | "hotload",
+            | "runtime" | "diagram" | "wheel" | "drag" | "replace" | "hotload" | "pref",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),

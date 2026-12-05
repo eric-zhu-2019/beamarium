@@ -138,10 +138,50 @@ impl Settings {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec_pretty(&self.file).expect("settings serialize");
-        bytes.push(b'\n');
-        write_atomically(&self.path, &bytes)
+        let servers = serde_json::to_value(&self.file.servers).expect("settings serialize");
+        write_section(&self.path, "servers", servers)
     }
+}
+
+/// Sets one top-level key of the settings file and keeps every other key as it is, so the
+/// server choices and the editor preferences can share the file. A file that is not a JSON
+/// object is left alone: overwriting it would throw away the user's hand edit.
+pub fn write_section(path: &Path, key: &str, value: serde_json::Value) -> io::Result<()> {
+    write_sections(path, [(key.to_owned(), value)])
+}
+
+/// [`write_section`] for several keys in one write.
+pub fn write_sections(
+    path: &Path,
+    sections: impl IntoIterator<Item = (String, serde_json::Value)>,
+) -> io::Result<()> {
+    let mut root = match std::fs::read(path) {
+        Ok(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
+            match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(serde_json::Value::Object(map)) => map,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} is not a JSON object", path.display()),
+                    ));
+                }
+                Err(e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: {e}", path.display()),
+                    ));
+                }
+            }
+        }
+        Ok(_) => serde_json::Map::new(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(e),
+    };
+    root.extend(sections);
+    let mut bytes =
+        serde_json::to_vec_pretty(&serde_json::Value::Object(root)).expect("settings serialize");
+    bytes.push(b'\n');
+    write_atomically(path, &bytes)
 }
 
 #[cfg(test)]
@@ -185,5 +225,30 @@ mod tests {
             "ELP has no nightly"
         );
         assert_eq!(s.choice(ServerKind::Elp), Choice::Ask);
+    }
+
+    #[test]
+    fn saving_keeps_the_other_sections_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"editor":{"font_size":15},"servers":{}}"#).unwrap();
+        let mut s = Settings::load(path.clone());
+        s.set_source(ServerKind::Elp, SourceSetting::Managed);
+        s.save().unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["editor"]["font_size"], 15);
+        assert_eq!(saved["servers"]["elp"]["source"], "managed");
+    }
+
+    #[test]
+    fn a_malformed_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{ \"editor\": ").unwrap();
+        let err = write_section(&path, "servers", serde_json::json!({})).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ \"editor\": ");
     }
 }

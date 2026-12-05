@@ -158,6 +158,15 @@ fn execute(
         editor.update(cx, |pane, cx| pane.replace(old, new, window, cx))?;
         return Ok("ok".into());
     }
+    // `pref <section.key> <json>` changes a preference the way Settings does.
+    if let Some(rest) = line.strip_prefix("pref ") {
+        let (name, value) = rest
+            .split_once(' ')
+            .ok_or("pref wants <section.key> <json value>")?;
+        let value: serde_json::Value = serde_json::from_str(value).map_err(|e| e.to_string())?;
+        crate::appearance::Prefs::set(name, value, cx)?;
+        return Ok("ok".into());
+    }
     let words: Vec<&str> = line.split_whitespace().collect();
     match words.as_slice() {
         ["hotload", answer @ ("kill" | "keep")] => {
@@ -533,6 +542,23 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
         "notice" => return Ok(ws.notice().unwrap_or("").into()),
         "prompt" => return Ok(prompt()),
         "servers" => servers(),
+        "preferences" => {
+            let prefs = cx.global::<crate::appearance::Prefs>();
+            let theme = gpui_component::theme::Theme::global(cx);
+            json!({
+                "file": prefs.current.sections().into_iter().collect::<serde_json::Map<_, _>>(),
+                "warnings": prefs.warnings,
+                "applied": {
+                    "mode": if theme.mode.is_dark() { "dark" } else { "light" },
+                    "theme": theme.theme_name().to_string(),
+                    "ui_font": theme.font_family.to_string(),
+                    "ui_size": f32::from(theme.font_size),
+                    "editor_font": theme.mono_font_family.to_string(),
+                    "editor_size": f32::from(theme.mono_font_size),
+                },
+                "fonts_listed": prefs.fonts.as_ref().map(|f| f.len()),
+            })
+        }
         "lsp" => lsp(),
         "settings" => settings(),
         "frames" => match ws.frames {

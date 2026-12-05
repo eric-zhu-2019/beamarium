@@ -4,7 +4,8 @@ use beamarium_app::servers::{Button as ItemButton, SettingsRow};
 use beamarium_servers::settings::SourceSetting;
 use beamarium_servers::{Channel, ServerKind};
 use gpui::{
-    Context, Div, ElementId, ParentElement as _, PathPromptOptions, SharedString, Styled as _, div,
+    Context, Div, ElementId, InteractiveElement as _, ParentElement as _, PathPromptOptions,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
@@ -153,8 +154,11 @@ pub fn settings_panel(ws: &Workspace, rows: Vec<SettingsRow>, cx: &mut Context<W
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let border = theme.border;
-    div()
+    let preferences = crate::settings_view::sections(ws, cx);
+    let panel = div()
+        .id("settings")
         .size_full()
+        .overflow_y_scroll()
         .p_4()
         .flex()
         .flex_col()
@@ -162,22 +166,35 @@ pub fn settings_panel(ws: &Workspace, rows: Vec<SettingsRow>, cx: &mut Context<W
         .text_sm()
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(div().text_lg().child("Settings"))
                 .child(
-                    Button::new("settings-close")
-                        .label("Close")
-                        .xsmall()
-                        .outline()
-                        .on_click(cx.listener(|ws, _, _, cx| {
-                            ws.settings_open = false;
-                            cx.notify();
-                        })),
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(crate::settings_view::open_file_button())
+                        .child(
+                            Button::new("settings-close")
+                                .label("Close")
+                                .xsmall()
+                                .outline()
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    ws.settings_open = false;
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
-        .child(div().text_color(muted).child("Servers"))
+        .children(preferences)
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(muted)
+                .child("Language servers"),
+        )
         .children(rows.into_iter().map(|row| {
             let (card, choose) = match row.kind {
                 ServerKind::Expert => ("settings_expert", "choose_expert"),
@@ -204,7 +221,8 @@ pub fn settings_panel(ws: &Workspace, rows: Vec<SettingsRow>, cx: &mut Context<W
                 .children(path_row(ws, choose, &row, cx))
                 .children(channel_buttons(&row, cx))
                 .child(div().child(press_button(row.kind, ItemButton::CheckNow, cx).outline()))
-        }))
+        }));
+    div().size_full().child(panel)
 }
 
 fn source_buttons(row: &SettingsRow, cx: &mut Context<Workspace>) -> Div {

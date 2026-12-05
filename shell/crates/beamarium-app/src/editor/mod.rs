@@ -15,7 +15,10 @@ pub mod hover;
 pub mod languages;
 pub mod watch;
 
+use beamarium_app::preferences::EditorPrefs;
 use beamarium_app::{format, read_only};
+
+use crate::appearance::Prefs;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -45,7 +48,9 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, canvas, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Editor, EditorState, GoToDefinition, InputEditsEvent, RopeExt as _};
+use gpui_component::input::{
+    Editor, EditorState, GoToDefinition, InputEditsEvent, RopeExt as _, TabSize,
+};
 use gpui_component::{ActiveTheme as _, Sizable as _};
 
 /// A language server and the files it serves: those under `root` in one of `languages`.
@@ -232,7 +237,36 @@ pub struct EditorPane {
     regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
 }
 
+/// Sets the options an editor takes from the preferences. Fonts come from the theme.
+fn apply_prefs(
+    state: &mut EditorState,
+    prefs: &EditorPrefs,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    state.set_tab_size(
+        TabSize {
+            tab_size: prefs.tab_size,
+            hard_tabs: false,
+        },
+        cx,
+    );
+    state.set_soft_wrap(prefs.soft_wrap, window, cx);
+    state.set_line_number(prefs.line_numbers, window, cx);
+    state.set_show_whitespaces(prefs.show_whitespace, window, cx);
+}
+
 impl EditorPane {
+    /// Carries changed preferences into every open editor.
+    pub fn prefs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefs = Prefs::get(cx).editor.clone();
+        for tab in &self.tabs {
+            tab.state
+                .update(cx, |state, cx| apply_prefs(state, &prefs, window, cx));
+        }
+        cx.notify();
+    }
+
     pub fn new(regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>) -> EditorPane {
         EditorPane {
             store: BufferStore::new(),
@@ -667,6 +701,7 @@ impl EditorPane {
                 .language(language)
                 .default_value(text);
             state.set_readonly(locked, cx);
+            apply_prefs(&mut state, &Prefs::get(cx).editor.clone(), window, cx);
             state
         });
         let pane = cx.entity().downgrade();
@@ -839,7 +874,7 @@ impl EditorPane {
         let params = DocumentFormattingParams {
             text_document: TextDocumentIdentifier { uri: uri.clone() },
             options: FormattingOptions {
-                tab_size: 2,
+                tab_size: Prefs::get(cx).editor.tab_size as u32,
                 insert_spaces: true,
                 ..Default::default()
             },

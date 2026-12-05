@@ -603,6 +603,39 @@ fn place(feed: &Feed, dir: Dir, mode: Mode) -> (Vec<String>, Placement) {
     (ids, placement)
 }
 
+/// The diagram's colors. The app sets this global from its theme; without it the diagram
+/// draws in its light colors.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub background: Hsla,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub edge: Hsla,
+    pub border: Hsla,
+    pub accent: Hsla,
+    pub card: Hsla,
+    pub group: Hsla,
+    pub flash: Hsla,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Palette {
+            background: hsla(0.6, 0.15, 0.97, 1.),
+            text: hsla(0., 0., 0.15, 1.),
+            muted: hsla(0., 0., 0.4, 1.),
+            edge: hsla(0.6, 0.12, 0.55, 1.),
+            border: hsla(0., 0., 0.7, 1.),
+            accent: hsla(0.6, 0.6, 0.5, 1.),
+            card: hsla(0., 0., 1., 1.),
+            group: hsla(0.6, 0.1, 0.93, 1.),
+            flash: hsla(0.33, 0.7, 0.75, 1.),
+        }
+    }
+}
+
+impl gpui::Global for Palette {}
+
 fn mailbox_color(n: u64) -> Option<Hsla> {
     match n {
         1000.. => Some(hsla(0.0, 0.75, 0.45, 1.0)),
@@ -690,6 +723,7 @@ fn card_lines(v: &Vertex, restarts: u32) -> Vec<(String, Option<Hsla>)> {
 
 impl Render for DiagramView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = cx.try_global::<Palette>().copied().unwrap_or_default();
         let render_start = Instant::now();
         self.perf.render_start = Some(render_start);
         self.ensure_layout();
@@ -740,7 +774,7 @@ impl Render for DiagramView {
                 let o = b.origin;
                 let tp = |p: Pt| point(o.x + px(pan.x + p.x * z), o.y + px(pan.y + p.y * z));
                 let width = px((1.5 * z).max(1.));
-                let color = hsla(0.6, 0.12, 0.55, 1.);
+                let color = pal.edge;
                 let mut solid = PathBuilder::stroke(width);
                 let mut dashed = PathBuilder::stroke(width).dash_array(&[px(6. * z), px(4. * z)]);
                 let mut heads = PathBuilder::fill();
@@ -800,8 +834,8 @@ impl Render for DiagramView {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(hsla(0.6, 0.15, 0.97, 1.))
-            .text_color(hsla(0., 0., 0.15, 1.))
+            .bg(pal.background)
+            .text_color(pal.text)
             .child(edges);
 
         root = match self.mode {
@@ -898,16 +932,16 @@ impl Render for DiagramView {
                 .line_height(px(15. * z))
                 .overflow_hidden()
                 .border_color(if supervisor || center {
-                    hsla(0.6, 0.6, 0.5, 1.)
+                    pal.accent
                 } else {
-                    hsla(0., 0., 0.7, 1.)
+                    pal.border
                 })
                 .bg(if flashing {
-                    hsla(0.33, 0.7, 0.75, 1.)
+                    pal.flash
                 } else if group {
-                    hsla(0.6, 0.1, 0.93, 1.)
+                    pal.group
                 } else {
-                    hsla(0., 0., 1., 1.)
+                    pal.card
                 });
             if group {
                 card = card
@@ -933,7 +967,7 @@ impl Render for DiagramView {
                             .map(|(line, color)| {
                                 div()
                                     .truncate()
-                                    .text_color(color.unwrap_or(hsla(0., 0., 0.4, 1.)))
+                                    .text_color(color.unwrap_or(pal.muted))
                                     .child(line)
                             }),
                     );
@@ -976,7 +1010,7 @@ impl Render for DiagramView {
                     .bottom_1()
                     .left_2()
                     .text_xs()
-                    .text_color(hsla(0., 0., 0.45, 1.))
+                    .text_color(pal.muted)
                     .child(footer),
             );
         }
@@ -987,7 +1021,7 @@ impl Render for DiagramView {
                     .top_2()
                     .left_2()
                     .text_sm()
-                    .text_color(hsla(0., 0., 0.4, 1.))
+                    .text_color(pal.muted)
                     .child(status),
             );
         }

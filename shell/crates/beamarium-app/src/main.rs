@@ -1,9 +1,11 @@
 #[cfg(debug_assertions)]
+mod appearance;
 mod automation;
 mod editor;
 mod problems;
 mod runtime;
 mod servers_view;
+mod settings_view;
 mod tree;
 
 use std::cell::RefCell;
@@ -31,7 +33,7 @@ use gpui::{
     WindowBounds, WindowOptions, actions, canvas, div, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::theme::{Theme, ThemeMode, ThemeRegistry};
+use gpui_component::theme::Theme;
 use gpui_component::{ActiveTheme as _, Root, Sizable as _};
 use runtime::RuntimePanel;
 use runtime::diagram_tabs::DiagramTabs;
@@ -738,7 +740,7 @@ fn main() {
         name_fonts_before_init(cx);
         gpui_component::init(cx);
         editor::languages::register();
-        adopt_default_themes(cx);
+        appearance::init(&data_dir, cx);
         cx.bind_keys([
             gpui::KeyBinding::new("cmd-q", Quit, None),
             gpui::KeyBinding::new("cmd-s", Save, None),
@@ -801,6 +803,9 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    window
+                        .observe_window_appearance(|_, cx| appearance::appearance_changed(cx))
+                        .detach();
                     let regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>> =
                         Default::default();
                     let editor = cx.new(|_| {
@@ -856,6 +861,15 @@ fn main() {
             )
             .expect("open the workspace window");
         let workspace = workspace.expect("the window builder ran");
+        let editor = workspace.read(cx).editor.clone();
+        let _ = window.update(cx, |_, window, cx| appearance::sync_window(window, cx));
+        cx.observe_global::<appearance::Prefs>(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                appearance::sync_window(window, cx);
+                editor.update(cx, |pane, cx| pane.prefs_changed(window, cx))
+            });
+        })
+        .detach();
         cx.activate(true);
 
         let (activate, mut activations) = futures::channel::mpsc::unbounded();
@@ -1050,13 +1064,3 @@ fn name_fonts_before_init(cx: &mut App) {
 
 #[cfg(not(target_os = "macos"))]
 fn name_fonts_before_init(_cx: &mut App) {}
-
-fn adopt_default_themes(cx: &mut App) {
-    let registry = ThemeRegistry::global(cx);
-    let light = registry.default_light_theme().clone();
-    let dark = registry.default_dark_theme().clone();
-    let theme = Theme::global_mut(cx);
-    theme.light_theme = light;
-    theme.dark_theme = dark;
-    Theme::change(ThemeMode::Light, None, cx);
-}
