@@ -1,0 +1,838 @@
+use ropey::Rope;
+
+use crate::motion::{Kind, Span, change_word_end};
+use crate::parse::{Act, Cmd, InsertAt, Motion, Op, Target};
+use crate::text::{Class, Text, class};
+use crate::{
+    Change, CommandLine, Ctx, Effect, Ex, Key, Mode, Register, Search, Session, Vim, search,
+};
+
+impl Vim {
+    pub(crate) fn run_normal(&mut self, cmd: Cmd, ctx: &mut Ctx) {
+        let n = cmd.count.unwrap_or(1);
+        let mut change = true;
+        match cmd.act {
+            Act::Move(m) => {
+                change = false;
+                match self.motion(ctx, m, cmd.count, false) {
+                    Some((p, _)) => ctx.cursor = p,
+                    None => ctx.bell(),
+                }
+            }
+            Act::Op(op, target) => {
+                change = op != Op::Yank;
+                match self.op_span(ctx, op, target, cmd.count) {
+                    Some(span) => self.apply(ctx, op, cmd.reg, span, 1),
+                    None => {
+                        ctx.bell();
+                        return;
+                    }
+                }
+            }
+            Act::Put { before } => self.put(ctx, cmd.reg, before, n),
+            Act::Insert(at) => self.start_insert(ctx, at),
+            Act::ReplaceMode => self.mode = Mode::Replace,
+            Act::ReplaceChar(c) => replace_chars(ctx, c, n),
+            Act::ToggleCase => {
+                let t = &ctx.text;
+                let end = t.line_end(t.line_of(ctx.cursor));
+                let mut e = ctx.cursor;
+                for _ in 0..n {
+                    if e < end {
+                        e = t.next(e);
+                    }
+                }
+                let s = case(&t.string(ctx.cursor..e), Op::Toggle);
+                ctx.edit(ctx.cursor..e, &s);
+                ctx.cursor = e;
+            }
+            Act::Join { spaces } => {
+                let l = ctx.text.line_of(ctx.cursor);
+                if l == ctx.text.last_line() {
+                    ctx.bell();
+                    return;
+                }
+                join(ctx, l, n.max(2) - 1, spaces);
+            }
+            Act::Undo | Act::Redo => {
+                change = false;
+                let e = if cmd.act == Act::Undo {
+                    Effect::Undo
+                } else {
+                    Effect::Redo
+                };
+                ctx.effects.extend(std::iter::repeat_n(e, n));
+            }
+            Act::Repeat => {
+                change = false;
+                self.repeat(ctx, cmd.count);
+            }
+            Act::Visual { line } => {
+                change = false;
+                self.mode = if line { Mode::VisualLine } else { Mode::Visual };
+                self.anchor = ctx.cursor;
+            }
+            Act::Reselect => {
+                change = false;
+                match self.last_visual {
+                    Some((mode, a, h)) => {
+                        self.mode = mode;
+                        self.anchor = a.min(ctx.text.len());
+                        ctx.cursor = h.min(ctx.text.len());
+                    }
+                    None => ctx.bell(),
+                }
+            }
+            Act::Scroll(at) => {
+                change = false;
+                let row = ctx.text.line_of(ctx.cursor);
+                ctx.effects.push(Effect::Reveal { row, at });
+            }
+            Act::CommandLine(prompt) => {
+                change = false;
+                self.command_line = Some(CommandLine {
+                    prompt,
+                    text: String::new(),
+                });
+            }
+            Act::Cancel => change = false,
+            Act::SelectObject { .. }
+            | Act::VisualOp { .. }
+            | Act::VisualPut
+            | Act::VisualJoin { .. }
+            | Act::SwapEnds => change = false,
+        }
+        if change {
+            self.record(cmd, n);
+        }
+    }
+
+    /// A change either is complete now, or opens an Insert/Replace session that `.` replays
+    /// together with what gets typed in it.
+    fn record(&mut self, cmd: Cmd, n: usize) {
+        if matches!(self.mode, Mode::Insert | Mode::Replace) {
+            let counted = matches!(cmd.act, Act::Insert(_) | Act::ReplaceMode);
+            self.session = Some(Session {
+                cmd,
+                keys: Vec::new(),
+                repeat: if counted { n } else { 1 },
+                open_line: matches!(cmd.act, Act::Insert(InsertAt::Below | InsertAt::Above)),
+                replaced: Vec::new(),
+                resumed: false,
+            });
+        } else {
+            self.last_change = Some(Change {
+                cmd,
+                keys: Vec::new(),
+            });
+        }
+    }
+
+    pub(crate) fn run_visual(&mut self, cmd: Cmd, ctx: &mut Ctx) {
+        let n = cmd.count.unwrap_or(1);
+        match cmd.act {
+            Act::Move(m) => match self.motion(ctx, m, cmd.count, false) {
+                Some((p, _)) => ctx.cursor = p,
+                None => ctx.bell(),
+            },
+            Act::SelectObject { obj, around } => {
+                match Vim::text_object(&ctx.text, ctx.cursor, obj, around, n) {
+                    Some(Span::Chars(r)) if !r.is_empty() => {
+                        self.anchor = r.start;
+                        ctx.cursor = ctx.text.prev(r.end);
+                    }
+                    Some(Span::Lines(a, b)) => {
+                        self.mode = Mode::VisualLine;
+                        self.anchor = ctx.text.line_start(a);
+                        ctx.cursor = ctx.text.line_start(b);
+                    }
+                    _ => ctx.bell(),
+                }
+            }
+            Act::VisualOp { op, lines } => {
+                let span = self.visual_span(&ctx.text, lines);
+                self.leave_visual();
+                let times = if matches!(op, Op::ShiftLeft | Op::ShiftRight) {
+                    n
+                } else {
+                    1
+                };
+                let again = repeat_cmd(&ctx.text, cmd.reg, op, &span);
+                self.apply(ctx, op, cmd.reg, span, times);
+                if op != Op::Yank {
+                    self.record(again, 1);
+                }
+            }
+            Act::VisualPut => {
+                let span = self.visual_span(&ctx.text, false);
+                self.leave_visual();
+                self.put_over(ctx, cmd.reg, span);
+            }
+            Act::VisualJoin { spaces } => {
+                let Span::Lines(a, b) = self.visual_span(&ctx.text, true) else {
+                    return;
+                };
+                self.leave_visual();
+                if a == ctx.text.last_line() {
+                    ctx.bell();
+                    return;
+                }
+                join(ctx, a, (b - a).max(1), spaces);
+            }
+            Act::SwapEnds => std::mem::swap(&mut self.anchor, &mut ctx.cursor),
+            Act::Visual { line } => {
+                let mode = if line { Mode::VisualLine } else { Mode::Visual };
+                if self.mode == mode {
+                    self.leave_visual();
+                } else {
+                    self.mode = mode;
+                }
+            }
+            Act::Cancel => self.leave_visual(),
+            Act::CommandLine(prompt) => {
+                if prompt == ':' {
+                    self.leave_visual();
+                }
+                self.command_line = Some(CommandLine {
+                    prompt,
+                    text: String::new(),
+                });
+            }
+            Act::Scroll(at) => {
+                let row = ctx.text.line_of(ctx.cursor);
+                ctx.effects.push(Effect::Reveal { row, at });
+            }
+            _ => ctx.bell(),
+        }
+    }
+
+    fn visual_span(&self, t: &Rope, lines: bool) -> Span {
+        let (lo, hi) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        if lines || self.mode == Mode::VisualLine {
+            Span::Lines(t.line_of(lo), t.line_of(hi))
+        } else {
+            Span::Chars(lo..t.next(hi))
+        }
+    }
+
+    fn op_span(
+        &mut self,
+        ctx: &mut Ctx,
+        op: Op,
+        target: Target,
+        count: Option<usize>,
+    ) -> Option<Span> {
+        let t = &ctx.text;
+        let cur = ctx.cursor;
+        let n = count.unwrap_or(1);
+        match target {
+            Target::Lines => {
+                let l = t.line_of(cur);
+                Some(Span::Lines(l, (l + n - 1).min(t.last_line())))
+            }
+            Target::Chars(k) => {
+                let mut e = cur;
+                for _ in 0..k {
+                    e = t.next(e);
+                }
+                Some(Span::Chars(cur..e))
+            }
+            Target::Object { obj, around } => Vim::text_object(t, cur, obj, around, n),
+            Target::Motion(Motion::WordFwd(big))
+                if op == Op::Change
+                    && class(t.at(cur), big) != Class::Blank
+                    && class(t.at(cur), big) != Class::Newline =>
+            {
+                let e = change_word_end(t, cur, big, n);
+                Some(Span::Chars(cur..t.next(e)))
+            }
+            Target::Motion(m) => {
+                let (pos, kind) = self.motion(ctx, m, count, true)?;
+                let t = &ctx.text;
+                let (s, mut e) = (cur.min(pos), cur.max(pos));
+                let (ls, le) = (t.line_of(s), t.line_of(e));
+                Some(match kind {
+                    Kind::Linewise => Span::Lines(ls, le),
+                    Kind::Inclusive => {
+                        Span::Chars(s..if e < t.line_end(le) { t.next(e) } else { e })
+                    }
+                    Kind::Exclusive if le > ls && matches!(m, Motion::WordFwd(_)) => {
+                        Span::Chars(s..t.line_end(le - 1).max(s))
+                    }
+                    Kind::Exclusive if le > ls && e == t.line_start(le) => {
+                        if s <= t.indent_end(ls) {
+                            Span::Lines(ls, le - 1)
+                        } else {
+                            e = t.line_end(le - 1);
+                            Span::Chars(s..e)
+                        }
+                    }
+                    Kind::Exclusive => Span::Chars(s..e),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        ctx: &mut Ctx,
+        op: Op,
+        reg: Option<char>,
+        span: Span,
+        times: usize,
+    ) {
+        let cur = ctx.cursor;
+        match span {
+            Span::Chars(r) => {
+                let t = &ctx.text;
+                match op {
+                    Op::Delete | Op::Change | Op::Yank => {
+                        if !r.is_empty() {
+                            let s = t.string(r.clone());
+                            self.store(ctx, reg, s, false, op == Op::Yank);
+                        }
+                        if op != Op::Yank {
+                            ctx.edit(r.clone(), "");
+                        }
+                        if op == Op::Change {
+                            self.mode = Mode::Insert;
+                        }
+                        ctx.cursor = r.start;
+                    }
+                    Op::ShiftRight | Op::ShiftLeft => {
+                        let last = t.line_of(t.prev(r.end).max(r.start));
+                        let first = t.line_of(r.start);
+                        shift(
+                            ctx,
+                            first,
+                            last,
+                            op == Op::ShiftRight,
+                            self.options.shift_width * times,
+                        );
+                    }
+                    Op::Lower | Op::Upper | Op::Toggle => {
+                        let s = case(&t.string(r.clone()), op);
+                        ctx.edit(r.clone(), &s);
+                        ctx.cursor = r.start;
+                    }
+                }
+            }
+            Span::Lines(a, b) => {
+                let t = &ctx.text;
+                let b = b.min(t.last_line());
+                let stay = if t.line_of(cur) > a {
+                    t.at_col(a, t.col(cur))
+                } else {
+                    cur
+                };
+                match op {
+                    Op::Delete | Op::Change | Op::Yank => {
+                        let mut s = t.string(t.line_start(a)..t.line_next(b));
+                        if !s.ends_with('\n') {
+                            s.push('\n');
+                        }
+                        self.store(ctx, reg, s, true, op == Op::Yank);
+                        let t = &ctx.text;
+                        match op {
+                            Op::Delete => {
+                                let r = if b == t.last_line() && a > 0 {
+                                    t.line_end(a - 1)..t.len()
+                                } else {
+                                    t.line_start(a)..t.line_next(b)
+                                };
+                                ctx.edit(r, "");
+                                let l = a.min(ctx.text.last_line());
+                                ctx.cursor = ctx.text.first_nonblank(l);
+                            }
+                            Op::Change => {
+                                let r = t.indent_end(a)..t.line_end(b);
+                                ctx.edit(r.clone(), "");
+                                ctx.cursor = r.start;
+                                self.mode = Mode::Insert;
+                            }
+                            _ => ctx.cursor = stay,
+                        }
+                    }
+                    Op::ShiftRight | Op::ShiftLeft => shift(
+                        ctx,
+                        a,
+                        b,
+                        op == Op::ShiftRight,
+                        self.options.shift_width * times,
+                    ),
+                    Op::Lower | Op::Upper | Op::Toggle => {
+                        let r = t.line_start(a)..t.line_end(b);
+                        let s = case(&t.string(r.clone()), op);
+                        ctx.edit(r, &s);
+                        ctx.cursor = stay;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes a yank or delete to its register. `"_` drops it; any other write also sets the
+    /// unnamed register, and a yank with no register named also sets `"0`.
+    fn store(
+        &mut self,
+        ctx: &mut Ctx,
+        reg: Option<char>,
+        text: String,
+        linewise: bool,
+        yank: bool,
+    ) {
+        let name = reg.unwrap_or('"');
+        if name == '_' {
+            return;
+        }
+        let key = match name {
+            '*' => '+',
+            c => c.to_ascii_lowercase(),
+        };
+        let value = match self.registers.get(&key) {
+            Some(old) if name.is_ascii_uppercase() => Register {
+                text: old.text.clone() + &text,
+                linewise: old.linewise || linewise,
+            },
+            _ => Register { text, linewise },
+        };
+        let system = key == '+' || (key == '"' && self.options.system_clipboard);
+        ctx.effects.push(Effect::Yank {
+            text: value.text.clone(),
+            linewise: value.linewise,
+            system,
+        });
+        if yank && reg.is_none() {
+            self.registers.insert('0', value.clone());
+        }
+        self.registers.insert('"', value.clone());
+        self.registers.insert(key, value);
+    }
+
+    /// The register a put reads. The system clipboard wins over our own copy when it holds
+    /// something else, so text copied in another app pastes.
+    fn register(&self, reg: Option<char>) -> Option<Register> {
+        let key = match reg.unwrap_or('"') {
+            '*' => '+',
+            c => c.to_ascii_lowercase(),
+        };
+        let own = self.registers.get(&key);
+        let system = key == '+' || (key == '"' && self.options.system_clipboard);
+        if let Some(clip) = self.clipboard.as_ref().filter(|_| system)
+            && own.is_none_or(|o| &o.text != clip)
+        {
+            return Some(Register {
+                text: clip.clone(),
+                linewise: clip.ends_with('\n'),
+            });
+        }
+        own.cloned()
+    }
+
+    fn put(&mut self, ctx: &mut Ctx, reg: Option<char>, before: bool, n: usize) {
+        let Some(r) = self.register(reg).filter(|r| !r.text.is_empty()) else {
+            ctx.bell();
+            return;
+        };
+        let t = &ctx.text;
+        let cur = ctx.cursor;
+        let l = t.line_of(cur);
+        let text = r.text.repeat(n);
+        if r.linewise {
+            if before {
+                let at = t.line_start(l);
+                ctx.edit(at..at, &text);
+                ctx.cursor = ctx.text.first_nonblank(l);
+            } else if l == t.last_line() {
+                let at = t.len();
+                ctx.edit(
+                    at..at,
+                    &format!("\n{}", text.strip_suffix('\n').unwrap_or(&text)),
+                );
+                ctx.cursor = ctx.text.first_nonblank(l + 1);
+            } else {
+                let at = t.line_next(l);
+                ctx.edit(at..at, &text);
+                ctx.cursor = ctx.text.first_nonblank(l + 1);
+            }
+        } else {
+            let at = if before || cur >= t.line_end(l) {
+                cur
+            } else {
+                t.next(cur)
+            };
+            ctx.edit(at..at, &text);
+            ctx.cursor = if text.contains('\n') {
+                at
+            } else {
+                ctx.text.prev(at + text.len())
+            };
+        }
+    }
+
+    /// Visual `p`: the selection is replaced by the register and goes to the unnamed register.
+    fn put_over(&mut self, ctx: &mut Ctx, reg: Option<char>, span: Span) {
+        let Some(r) = self.register(reg) else {
+            ctx.bell();
+            return;
+        };
+        let t = &ctx.text;
+        let (range, old, linewise) = match span {
+            Span::Chars(r) => (r.clone(), t.string(r), false),
+            Span::Lines(a, b) => {
+                let mut old = t.string(t.line_start(a)..t.line_next(b));
+                if !old.ends_with('\n') {
+                    old.push('\n');
+                }
+                (t.line_start(a)..t.line_end(b), old, true)
+            }
+        };
+        let new = match (linewise, r.linewise) {
+            (false, true) => format!("\n{}", r.text),
+            (true, true) => r.text.strip_suffix('\n').unwrap_or(&r.text).to_string(),
+            _ => r.text.clone(),
+        };
+        self.store(ctx, None, old, linewise, false);
+        ctx.edit(range.clone(), &new);
+        ctx.cursor = if r.linewise {
+            let l = ctx.text.line_of(range.start) + usize::from(!linewise);
+            ctx.text.first_nonblank(l.min(ctx.text.last_line()))
+        } else {
+            ctx.text.prev(range.start + new.len())
+        };
+    }
+
+    fn start_insert(&mut self, ctx: &mut Ctx, at: InsertAt) {
+        let t = &ctx.text;
+        let l = t.line_of(ctx.cursor);
+        match at {
+            InsertAt::Before => {}
+            InsertAt::After => ctx.cursor = t.next(ctx.cursor).min(t.line_end(l)),
+            InsertAt::LineStart => ctx.cursor = t.indent_end(l),
+            InsertAt::LineEnd => ctx.cursor = t.line_end(l),
+            InsertAt::Below => open_line(ctx, true),
+            InsertAt::Above => open_line(ctx, false),
+        }
+        self.mode = Mode::Insert;
+    }
+
+    /// Esc in Insert or Replace mode: repeat what was typed for a count, step back onto the
+    /// last char typed, and remember the change for `.`.
+    pub(crate) fn end_session(&mut self, ctx: &mut Ctx) {
+        let replacing = self.mode == Mode::Replace;
+        self.mode = Mode::Normal;
+        let Some(s) = self.session.take() else { return };
+        for _ in 1..s.repeat {
+            if replacing {
+                let mut replaced = Vec::new();
+                for &k in &s.keys {
+                    overtype(ctx, &mut replaced, k);
+                }
+            } else {
+                if s.open_line {
+                    open_line(ctx, true);
+                }
+                for &k in &s.keys {
+                    type_key(ctx, k);
+                }
+            }
+        }
+        if ctx.cursor > ctx.text.line_start(ctx.text.line_of(ctx.cursor)) {
+            ctx.cursor = ctx.text.prev(ctx.cursor);
+        }
+        if !(s.resumed && s.keys.is_empty()) {
+            self.last_change = Some(Change {
+                cmd: s.cmd,
+                keys: s.keys,
+            });
+        }
+    }
+
+    /// An arrow key in Insert mode: what was typed so far becomes the change for `.`, and
+    /// typing after the arrow starts a fresh one.
+    pub(crate) fn break_session(&mut self) {
+        let Some(s) = self.session.take() else { return };
+        let mut cmd = s.cmd;
+        if matches!(cmd.act, Act::Insert(_) | Act::ReplaceMode) {
+            cmd.count = None;
+        }
+        if !(s.resumed && s.keys.is_empty()) {
+            self.last_change = Some(Change { cmd, keys: s.keys });
+        }
+        let act = if self.mode == Mode::Replace {
+            Act::ReplaceMode
+        } else {
+            Act::Insert(InsertAt::Before)
+        };
+        self.session = Some(Session {
+            cmd: Cmd {
+                reg: None,
+                count: None,
+                act,
+            },
+            keys: Vec::new(),
+            repeat: 1,
+            open_line: false,
+            replaced: Vec::new(),
+            resumed: true,
+        });
+    }
+
+    fn repeat(&mut self, ctx: &mut Ctx, count: Option<usize>) {
+        let Some(change) = self.last_change.clone() else {
+            ctx.bell();
+            return;
+        };
+        let mut cmd = change.cmd;
+        if count.is_some() {
+            cmd.count = count;
+        }
+        self.run_normal(cmd, ctx);
+        if let Some(s) = &mut self.session {
+            s.keys = change.keys.clone();
+            for &k in &change.keys {
+                if self.mode == Mode::Replace {
+                    overtype(ctx, &mut s.replaced, k);
+                } else {
+                    type_key(ctx, k);
+                }
+            }
+            self.end_session(ctx);
+        }
+    }
+
+    pub(crate) fn run_command_line(&mut self, line: CommandLine, ctx: &mut Ctx) {
+        if line.prompt == ':' {
+            return self.ex(line.text.trim(), ctx);
+        }
+        let forward = line.prompt == '/';
+        let search = if line.text.is_empty() {
+            match &self.search {
+                Some(s) => Search {
+                    forward,
+                    ..s.clone()
+                },
+                None => return ctx.bell(),
+            }
+        } else {
+            Search::typed(line.text, forward)
+        };
+        self.highlight = true;
+        match search::find(&ctx.text, &search, ctx.cursor, forward, 1) {
+            Some(p) => ctx.cursor = p,
+            None => ctx.bell(),
+        }
+        self.search = Some(search);
+    }
+
+    fn ex(&mut self, cmd: &str, ctx: &mut Ctx) {
+        let ex = match cmd {
+            "" => return,
+            "w" | "w!" | "write" => Ex::Write,
+            "q" | "quit" => Ex::Quit,
+            "q!" | "quit!" => Ex::ForceQuit,
+            "wq" | "wq!" | "x" | "x!" | "xit" => Ex::WriteQuit,
+            "noh" | "nohl" | "nohlsearch" => {
+                self.highlight = false;
+                Ex::NoHighlight
+            }
+            "$" => {
+                ctx.cursor = ctx.text.first_nonblank(ctx.text.last_line());
+                return;
+            }
+            _ => match cmd.parse::<usize>() {
+                Ok(n) => {
+                    let l = n.saturating_sub(1).min(ctx.text.last_line());
+                    ctx.cursor = ctx.text.first_nonblank(l);
+                    return;
+                }
+                Err(_) => Ex::Unknown(cmd.to_string()),
+            },
+        };
+        ctx.effects.push(Effect::Ex(ex));
+    }
+}
+
+/// The normal-mode command that `.` uses to repeat a Visual change on the same amount of
+/// text at the cursor.
+fn repeat_cmd(t: &Rope, reg: Option<char>, op: Op, span: &Span) -> Cmd {
+    let (count, target) = match span {
+        Span::Lines(a, b) => (Some(b - a + 1), Target::Lines),
+        Span::Chars(r) => (None, Target::Chars(t.slice(r.clone()).chars().count())),
+    };
+    Cmd {
+        reg,
+        count,
+        act: Act::Op(op, target),
+    }
+}
+
+fn case(s: &str, op: Op) -> String {
+    match op {
+        Op::Lower => s.to_lowercase(),
+        Op::Upper => s.to_uppercase(),
+        _ => s
+            .chars()
+            .map(|c| {
+                if c.is_uppercase() {
+                    c.to_lowercase().collect::<String>()
+                } else {
+                    c.to_uppercase().collect()
+                }
+            })
+            .collect(),
+    }
+}
+
+fn shift(ctx: &mut Ctx, a: usize, b: usize, right: bool, width: usize) {
+    for l in (a..=b).rev() {
+        let t = &ctx.text;
+        let s = t.line_start(l);
+        if right {
+            if !t.is_empty_line(l) {
+                ctx.edit(s..s, &" ".repeat(width));
+            }
+        } else {
+            let (mut e, mut cols) = (s, 0);
+            while cols < width {
+                match t.at(e) {
+                    ' ' => cols += 1,
+                    '\t' => cols += width,
+                    _ => break,
+                }
+                e = t.next(e);
+            }
+            ctx.edit(s..e, "");
+        }
+    }
+    ctx.cursor = ctx.text.first_nonblank(a);
+}
+
+fn join(ctx: &mut Ctx, l: usize, joins: usize, spaces: bool) {
+    for _ in 0..joins {
+        let t = &ctx.text;
+        if l >= t.last_line() {
+            break;
+        }
+        let e = t.line_end(l);
+        let mut k = t.line_next(l);
+        if spaces {
+            while matches!(t.at(k), ' ' | '\t') {
+                k = t.next(k);
+            }
+        }
+        let next_empty = k == t.line_end(l + 1);
+        let ends_blank = e == t.line_start(l) || t.at(t.prev(e)).is_whitespace();
+        let sep = if !spaces || next_empty || ends_blank || t.at(k) == ')' {
+            ""
+        } else {
+            " "
+        };
+        ctx.edit(e..k, sep);
+        ctx.cursor = e;
+    }
+}
+
+fn replace_chars(ctx: &mut Ctx, c: char, n: usize) {
+    let t = &ctx.text;
+    let end = t.line_end(t.line_of(ctx.cursor));
+    let mut e = ctx.cursor;
+    for _ in 0..n {
+        if e >= end {
+            return ctx.bell();
+        }
+        e = t.next(e);
+    }
+    let start = ctx.cursor;
+    if c == '\n' {
+        ctx.edit(start..e, "\n");
+        ctx.cursor = start + 1;
+    } else {
+        ctx.edit(start..e, &c.to_string().repeat(n));
+        ctx.cursor = start + (n - 1) * c.len_utf8();
+    }
+}
+
+fn open_line(ctx: &mut Ctx, below: bool) {
+    let t = &ctx.text;
+    let l = t.line_of(ctx.cursor);
+    let indent = t.string(t.line_start(l)..t.indent_end(l));
+    if below {
+        let at = t.line_end(l);
+        ctx.edit(at..at, &format!("\n{indent}"));
+        ctx.cursor = at + 1 + indent.len();
+    } else {
+        let at = t.line_start(l);
+        ctx.edit(at..at, &format!("{indent}\n"));
+        ctx.cursor = at + indent.len();
+    }
+}
+
+/// Types one Insert-mode key into the scratch text, as the editor would have, for `.` and
+/// counted inserts.
+fn type_key(ctx: &mut Ctx, k: Key) {
+    let cur = ctx.cursor;
+    let t = &ctx.text;
+    let (range, text) = match k {
+        Key::Char(c) => (cur..cur, c.to_string()),
+        Key::Enter => (cur..cur, "\n".into()),
+        Key::Tab => (cur..cur, "\t".into()),
+        Key::Backspace => (t.prev(cur)..cur, String::new()),
+        Key::Ctrl('u') => (t.line_start(t.line_of(cur))..cur, String::new()),
+        Key::Ctrl('w') => {
+            let s = t.line_start(t.line_of(cur));
+            let mut i = cur;
+            while i > s && matches!(t.at(t.prev(i)), ' ' | '\t') {
+                i = t.prev(i);
+            }
+            if i > s {
+                let c0 = class(t.at(t.prev(i)), false);
+                while i > s && class(t.at(t.prev(i)), false) == c0 {
+                    i = t.prev(i);
+                }
+            }
+            (i..cur, String::new())
+        }
+        _ => return,
+    };
+    ctx.cursor = range.start + text.len();
+    ctx.edit(range, &text);
+}
+
+/// One Replace-mode key: overwrite the char under the cursor, or restore it on Backspace.
+pub(crate) fn overtype(ctx: &mut Ctx, replaced: &mut Vec<Option<char>>, k: Key) {
+    let cur = ctx.cursor;
+    let t = &ctx.text;
+    let c = match k {
+        Key::Char(c) => c,
+        Key::Tab => '\t',
+        Key::Enter => {
+            ctx.edit(cur..cur, "\n");
+            replaced.push(None);
+            ctx.cursor = cur + 1;
+            return;
+        }
+        Key::Backspace => {
+            match replaced.pop() {
+                Some(old) => {
+                    let p = t.prev(cur);
+                    ctx.edit(p..cur, &old.map(String::from).unwrap_or_default());
+                    ctx.cursor = p;
+                }
+                None if cur > t.line_start(t.line_of(cur)) => ctx.cursor = t.prev(cur),
+                None => {}
+            }
+            return;
+        }
+        _ => return,
+    };
+    let end = t.line_end(t.line_of(cur));
+    if cur < end {
+        replaced.push(Some(t.at(cur)));
+        ctx.edit(cur..t.next(cur), &c.to_string());
+    } else {
+        replaced.push(None);
+        ctx.edit(cur..cur, &c.to_string());
+    }
+    ctx.cursor = cur + c.len_utf8();
+}

@@ -1,0 +1,562 @@
+//! A vim keymap engine. The app feeds it every key before the editor sees it, together with
+//! a [`View`] of the editor, and applies the returned [`Effect`]s. The engine never edits
+//! text itself and knows nothing about the UI toolkit.
+
+mod exec;
+mod motion;
+mod parse;
+mod search;
+mod text;
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use ropey::Rope;
+
+use parse::{Cmd, Parsed};
+use text::Text;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    Esc,
+    Enter,
+    Backspace,
+    Tab,
+    Up,
+    Down,
+    Left,
+    Right,
+    Ctrl(char),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Insert,
+    Replace,
+    Visual,
+    VisualLine,
+}
+
+/// What the editor shows right now. Offsets are byte offsets into `text`.
+pub struct View<'a> {
+    pub text: &'a Rope,
+    pub cursor: usize,
+    /// The editor's selection; empty means none.
+    pub selection: Range<usize>,
+    /// The rows on screen, for `H M L` and the paging keys.
+    pub visible_rows: Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevealAt {
+    Top,
+    Center,
+    Bottom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Replace `range` with `text`. Effects apply in order; each range is in the text as it
+    /// stands after the effects before it. A command produces at most one `Edit`, so it is
+    /// one undo step in the editor.
+    Edit {
+        range: Range<usize>,
+        text: String,
+    },
+    /// Collapse the selection to this byte offset.
+    Cursor(usize),
+    /// Show a selection (visual modes). `head` is where the editor cursor goes.
+    Select {
+        anchor: usize,
+        head: usize,
+    },
+    Undo,
+    Redo,
+    /// Text yanked or deleted into a register. `system` says the app should also copy it to
+    /// the system clipboard (registers `+` and `*`, or the unnamed register when
+    /// [`Options::system_clipboard`] is on).
+    Yank {
+        text: String,
+        linewise: bool,
+        system: bool,
+    },
+    Ex(Ex),
+    /// Scroll so `row` sits at the top, center, or bottom of the viewport.
+    Reveal {
+        row: usize,
+        at: RevealAt,
+    },
+    Bell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ex {
+    Write,
+    Quit,
+    /// `:q!`: quit and drop unsaved changes.
+    ForceQuit,
+    WriteQuit,
+    NoHighlight,
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// false: the app must let the key reach the editor (typing in Insert mode, arrows in
+    /// Insert mode, Ctrl chords the engine does not know). true: the app swallows the key.
+    pub consumed: bool,
+    pub effects: Vec<Effect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The unnamed register is the system clipboard.
+    pub system_clipboard: bool,
+    /// Columns that `>` and `<` shift by.
+    pub shift_width: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            system_clipboard: false,
+            shift_width: 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Register {
+    text: String,
+    linewise: bool,
+}
+
+/// The last change, for `.`: the command plus the keys typed in the Insert or Replace
+/// session it started.
+#[derive(Clone)]
+struct Change {
+    cmd: Cmd,
+    keys: Vec<Key>,
+}
+
+struct Session {
+    cmd: Cmd,
+    keys: Vec<Key>,
+    /// `3ifoo<Esc>` types "foo" three times.
+    repeat: usize,
+    open_line: bool,
+    /// Replace mode: the chars overwritten so far, so Backspace can restore them. `None`
+    /// marks a char that was appended rather than overwritten.
+    replaced: Vec<Option<char>>,
+    /// Started by an arrow key in the middle of an insert; an empty one is not a change.
+    resumed: bool,
+}
+
+#[derive(Clone)]
+struct Search {
+    pattern: String,
+    forward: bool,
+    whole_word: bool,
+    case_sensitive: bool,
+}
+
+struct CommandLine {
+    prompt: char,
+    text: String,
+}
+
+pub struct Vim {
+    options: Options,
+    mode: Mode,
+    pending: Vec<Key>,
+    registers: HashMap<char, Register>,
+    clipboard: Option<String>,
+    last_find: Option<(parse::Find, char)>,
+    search: Option<Search>,
+    highlight: bool,
+    command_line: Option<CommandLine>,
+    /// The column `j` and `k` aim for; `usize::MAX` after `$`.
+    want_col: Option<usize>,
+    last_change: Option<Change>,
+    session: Option<Session>,
+    anchor: usize,
+    head: usize,
+    last_visual: Option<(Mode, usize, usize)>,
+    /// The selection last sent with `Effect::Select`, to tell our own selection apart from
+    /// one the editor made.
+    shown: Option<Range<usize>>,
+}
+
+/// One command's work: a scratch copy of the text that edits apply to, and the effects to
+/// report. Every edit widens one dirty span, which becomes the single `Effect::Edit`.
+pub(crate) struct Ctx {
+    text: Rope,
+    cursor: usize,
+    rows: Range<usize>,
+    dirty: Option<Dirty>,
+    effects: Vec<Effect>,
+    vertical: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Dirty {
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+}
+
+impl Ctx {
+    fn new(view: &View, cursor: usize) -> Ctx {
+        let text = view.text.clone();
+        let cursor = cursor.min(text.len());
+        let rows = if view.visible_rows.is_empty() {
+            0..text.line_count()
+        } else {
+            view.visible_rows.start..view.visible_rows.end.min(text.line_count())
+        };
+        Ctx {
+            text,
+            cursor,
+            rows,
+            dirty: None,
+            effects: Vec::new(),
+            vertical: false,
+        }
+    }
+
+    fn edit(&mut self, r: Range<usize>, s: &str) {
+        if r.is_empty() && s.is_empty() {
+            return;
+        }
+        self.text.remove(r.clone());
+        self.text.insert(r.start, s);
+        let new_end_of_edit = r.start + s.len();
+        self.dirty = Some(match self.dirty {
+            None => Dirty {
+                start: r.start,
+                old_end: r.end,
+                new_end: new_end_of_edit,
+            },
+            Some(d) => Dirty {
+                start: d.start.min(r.start),
+                old_end: d.old_end + r.end.saturating_sub(d.new_end),
+                new_end: (d.new_end.max(r.end) + new_end_of_edit) - r.end,
+            },
+        });
+    }
+
+    fn bell(&mut self) {
+        self.effects.push(Effect::Bell);
+    }
+}
+
+impl Vim {
+    pub fn new(options: Options) -> Self {
+        Vim {
+            options,
+            mode: Mode::Normal,
+            pending: Vec::new(),
+            registers: HashMap::new(),
+            clipboard: None,
+            last_find: None,
+            search: None,
+            highlight: false,
+            command_line: None,
+            want_col: None,
+            last_change: None,
+            session: None,
+            anchor: 0,
+            head: 0,
+            last_visual: None,
+            shown: None,
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The app calls this whenever the system clipboard may have changed (before each key
+    /// is simplest). Puts from `+`, `*`, or the unnamed register under
+    /// [`Options::system_clipboard`] read it.
+    pub fn set_clipboard(&mut self, text: Option<String>) {
+        self.clipboard = text;
+    }
+
+    pub fn handle(&mut self, key: Key, view: &View) -> Outcome {
+        if self.command_line.is_some() {
+            return self.command_line_key(key, view);
+        }
+        match self.mode {
+            Mode::Insert => self.insert_key(key, view),
+            Mode::Replace => self.replace_key(key, view),
+            Mode::Normal | Mode::Visual | Mode::VisualLine => self.command_key(key, view),
+        }
+    }
+
+    /// Status line text: the mode, the keys of an unfinished command, or the command line.
+    pub fn status(&self) -> String {
+        if let Some(c) = &self.command_line {
+            return format!("{}{}", c.prompt, c.text);
+        }
+        if !self.pending.is_empty() {
+            return self.pending.iter().map(key_label).collect();
+        }
+        match self.mode {
+            Mode::Normal => String::new(),
+            Mode::Insert => "-- INSERT --".into(),
+            Mode::Replace => "-- REPLACE --".into(),
+            Mode::Visual => "-- VISUAL --".into(),
+            Mode::VisualLine => "-- VISUAL LINE --".into(),
+        }
+    }
+
+    /// The editor moved the cursor by itself (mouse click, go to definition). The app calls
+    /// this only for those moves, not after applying the engine's own effects.
+    pub fn cursor_moved(&mut self, view: &View) -> Option<Effect> {
+        self.want_col = None;
+        let clamped = view.text.on_char(view.cursor.min(view.text.len()));
+        match self.mode {
+            Mode::Insert | Mode::Replace => None,
+            Mode::Normal => (clamped != view.cursor).then_some(Effect::Cursor(clamped)),
+            Mode::Visual | Mode::VisualLine => {
+                if self.shown.as_ref() == Some(&view.selection) {
+                    return None;
+                }
+                self.leave_visual();
+                Some(Effect::Cursor(clamped))
+            }
+        }
+    }
+
+    /// Matches of the current search in the visible rows, while highlighting is on.
+    pub fn search_highlights(&self, view: &View) -> Vec<Range<usize>> {
+        let Some(search) = self.search.as_ref().filter(|_| self.highlight) else {
+            return Vec::new();
+        };
+        let t = view.text;
+        let last = t.last_line();
+        let rows = view.visible_rows.start.min(last)..view.visible_rows.end.min(last + 1);
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let start = t.line_start(rows.start);
+        let hay = t.string(start..t.line_next(rows.end - 1));
+        search::matches(&hay, search)
+            .into_iter()
+            .map(|r| r.start + start..r.end + start)
+            .collect()
+    }
+
+    fn command_key(&mut self, key: Key, view: &View) -> Outcome {
+        let visual = self.mode != Mode::Normal;
+        if let Key::Ctrl(c) = key {
+            let known = if visual { "dufb[c" } else { "dufbr[c" };
+            if !known.contains(c) {
+                self.pending.clear();
+                return Outcome {
+                    consumed: false,
+                    effects: Vec::new(),
+                };
+            }
+        }
+        if matches!(key, Key::Esc | Key::Ctrl('[') | Key::Ctrl('c')) && !self.pending.is_empty() {
+            self.pending.clear();
+            return Outcome {
+                consumed: true,
+                effects: Vec::new(),
+            };
+        }
+        self.pending.push(key);
+        let cmd = match parse::parse(&self.pending, visual) {
+            Parsed::Pending => {
+                return Outcome {
+                    consumed: true,
+                    effects: Vec::new(),
+                };
+            }
+            Parsed::Invalid => {
+                self.pending.clear();
+                return Outcome {
+                    consumed: true,
+                    effects: vec![Effect::Bell],
+                };
+            }
+            Parsed::Done(cmd) => cmd,
+        };
+        self.pending.clear();
+        let mut ctx = Ctx::new(view, if visual { self.head } else { view.cursor });
+        if visual {
+            self.run_visual(cmd, &mut ctx);
+        } else {
+            self.run_normal(cmd, &mut ctx);
+        }
+        self.finish(ctx, view, visual)
+    }
+
+    fn insert_key(&mut self, key: Key, view: &View) -> Outcome {
+        let pass = Outcome {
+            consumed: false,
+            effects: Vec::new(),
+        };
+        match key {
+            Key::Esc | Key::Ctrl('[') | Key::Ctrl('c') => {
+                let mut ctx = Ctx::new(view, view.cursor);
+                self.end_session(&mut ctx);
+                self.finish(ctx, view, false)
+            }
+            Key::Char(_) | Key::Enter | Key::Backspace | Key::Tab | Key::Ctrl('w' | 'u') => {
+                if let Some(s) = &mut self.session {
+                    s.keys.push(key);
+                }
+                pass
+            }
+            Key::Up | Key::Down | Key::Left | Key::Right => {
+                self.break_session();
+                pass
+            }
+            Key::Ctrl(_) => pass,
+        }
+    }
+
+    fn replace_key(&mut self, key: Key, view: &View) -> Outcome {
+        let mut ctx = Ctx::new(view, view.cursor);
+        match key {
+            Key::Esc | Key::Ctrl('[') | Key::Ctrl('c') => self.end_session(&mut ctx),
+            Key::Char(_) | Key::Enter | Key::Backspace | Key::Tab => {
+                if let Some(s) = &mut self.session {
+                    s.keys.push(key);
+                    exec::overtype(&mut ctx, &mut s.replaced, key);
+                }
+            }
+            Key::Up | Key::Down | Key::Left | Key::Right => {
+                self.break_session();
+                return Outcome {
+                    consumed: false,
+                    effects: Vec::new(),
+                };
+            }
+            Key::Ctrl(_) => {
+                return Outcome {
+                    consumed: false,
+                    effects: Vec::new(),
+                };
+            }
+        }
+        self.finish(ctx, view, false)
+    }
+
+    fn command_line_key(&mut self, key: Key, view: &View) -> Outcome {
+        let Some(mut line) = self.command_line.take() else {
+            return Outcome::default();
+        };
+        match key {
+            Key::Esc | Key::Ctrl('[') | Key::Ctrl('c') => {}
+            Key::Backspace => {
+                if line.text.pop().is_some() {
+                    self.command_line = Some(line);
+                }
+            }
+            Key::Ctrl('u') => {
+                line.text.clear();
+                self.command_line = Some(line);
+            }
+            Key::Char(c) => {
+                line.text.push(c);
+                self.command_line = Some(line);
+            }
+            Key::Enter => {
+                let visual = self.mode != Mode::Normal;
+                let mut ctx = Ctx::new(view, if visual { self.head } else { view.cursor });
+                self.run_command_line(line, &mut ctx);
+                return self.finish(ctx, view, visual);
+            }
+            _ => self.command_line = Some(line),
+        }
+        Outcome {
+            consumed: true,
+            effects: Vec::new(),
+        }
+    }
+
+    /// Ends a command: the dirty span becomes one `Edit`, then the cursor or selection.
+    fn finish(&mut self, mut ctx: Ctx, view: &View, was_visual: bool) -> Outcome {
+        if self.mode == Mode::Normal {
+            ctx.cursor = ctx.text.on_char(ctx.cursor);
+        }
+        if !ctx.vertical {
+            self.want_col = None;
+        }
+        let mut effects = Vec::new();
+        if let Some(d) = ctx.dirty {
+            let text = ctx.text.string(d.start..d.new_end);
+            effects.push(Effect::Edit {
+                range: d.start..d.old_end,
+                text,
+            });
+        }
+        match self.mode {
+            Mode::Visual | Mode::VisualLine => {
+                self.head = ctx.text.on_char(ctx.cursor);
+                self.anchor = self.anchor.min(ctx.text.len());
+                let (anchor, head) = self.selection(&ctx.text);
+                self.shown = Some(anchor.min(head)..anchor.max(head));
+                effects.push(Effect::Select { anchor, head });
+            }
+            _ => {
+                self.shown = None;
+                if ctx.dirty.is_some() || ctx.cursor != view.cursor || was_visual {
+                    effects.push(Effect::Cursor(ctx.cursor));
+                }
+            }
+        }
+        effects.append(&mut ctx.effects);
+        Outcome {
+            consumed: true,
+            effects,
+        }
+    }
+
+    /// The editor selection for the visual selection: vim's is inclusive of the char under
+    /// the head, the editor's is not.
+    fn selection(&self, t: &Rope) -> (usize, usize) {
+        let (a, h) = (self.anchor, self.head);
+        if self.mode == Mode::VisualLine {
+            let (la, lh) = (t.line_of(a), t.line_of(h));
+            if lh >= la {
+                (t.line_start(la), t.line_end(lh))
+            } else {
+                (t.line_end(la), t.line_start(lh))
+            }
+        } else if h >= a {
+            (a, t.next(h))
+        } else {
+            (t.next(a), h)
+        }
+    }
+
+    fn leave_visual(&mut self) {
+        if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+            self.last_visual = Some((self.mode, self.anchor, self.head));
+            self.mode = Mode::Normal;
+            self.shown = None;
+        }
+    }
+}
+
+fn key_label(k: &Key) -> String {
+    match k {
+        Key::Char(c) => c.to_string(),
+        Key::Esc => "<Esc>".into(),
+        Key::Enter => "<CR>".into(),
+        Key::Backspace => "<BS>".into(),
+        Key::Tab => "<Tab>".into(),
+        Key::Up => "<Up>".into(),
+        Key::Down => "<Down>".into(),
+        Key::Left => "<Left>".into(),
+        Key::Right => "<Right>".into(),
+        Key::Ctrl(c) => format!("^{}", c.to_ascii_uppercase()),
+    }
+}
