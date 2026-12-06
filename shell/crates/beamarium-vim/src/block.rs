@@ -21,8 +21,11 @@ pub(crate) struct Block {
 /// Where the text an Insert typed on the block's first line is typed again on the others.
 #[derive(Clone, Debug)]
 pub(crate) struct BlockInsert {
+    /// The text when the block command began, so the whole of it can be one undo step.
+    pub before: Rope,
     /// Where the insert began on the block's first line; the cursor goes back there.
     pub start: usize,
+    pub top: usize,
     /// The lines below the first that get the text: those the block reached into for `I`
     /// and `c`, all of them for `A`.
     pub lines: Vec<usize>,

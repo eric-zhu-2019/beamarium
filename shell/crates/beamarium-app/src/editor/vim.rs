@@ -341,7 +341,8 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for effect in effects {
+        let mut effects = effects.into_iter();
+        while let Some(effect) = effects.next() {
             match effect {
                 Effect::Edit { range, text } => {
                     if let Err(e) = self.vim_edit(range, text, window, cx) {
@@ -376,6 +377,27 @@ impl EditorPane {
                         let rows = layer.rows(state.read(cx));
                         layer.scrolled = state.update(cx, |s, cx| reveal(s, rows, row, at, cx));
                     }
+                }
+                Effect::Squash {
+                    at,
+                    len_before,
+                    before,
+                    after,
+                } => {
+                    let range = squash_range(state, at, len_before, &before, window, cx);
+                    // The store hears of the undos only once this update ends, so the edit
+                    // and what follows it wait until then.
+                    let rest: Vec<Effect> = effects.collect();
+                    let state = state.clone();
+                    cx.defer_in(window, move |pane, window, cx| {
+                        if let Err(e) = pane.vim_edit(range, after, window, cx) {
+                            pane.set_notice(format!("Vim: {e}"));
+                            return;
+                        }
+                        pane.vim_effects(rest, &state, window, cx);
+                        cx.notify();
+                    });
+                    return;
                 }
                 Effect::Goto { buf, line, off } => {
                     let Some(path) = self.vim.as_ref().and_then(|l| l.files.get(buf.0 as usize))
@@ -477,6 +499,41 @@ impl EditorPane {
     fn set_notice(&mut self, text: String) {
         self.notice = Some((SharedString::from(text), std::time::Instant::now()));
     }
+}
+
+/// For [`Effect::Squash`]: undoes the editor's own steps until its text is the one the
+/// command began with, and returns the region to replace there. When that text never
+/// comes back, redoes what it undid and returns the region in the text as it is.
+fn squash_range(
+    state: &Entity<EditorState>,
+    at: usize,
+    len_before: usize,
+    before: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Range<usize> {
+    let held = |cx: &App| {
+        let t = state.read(cx).text();
+        t.len() == len_before && t.slice(at..at + before.len()) == before
+    };
+    let focus = state.read(cx).focus_handle(cx);
+    let mut undone = 0;
+    while !held(cx) && undone < 64 {
+        let was = state.read(cx).text().clone();
+        focus.dispatch_action(&Undo, window, cx);
+        if state.read(cx).text().slice(..) == was {
+            break;
+        }
+        undone += 1;
+    }
+    if held(cx) {
+        return at..at + before.len();
+    }
+    for _ in 0..undone {
+        focus.dispatch_action(&Redo, window, cx);
+    }
+    let len = state.read(cx).text().len();
+    at..len - (len_before - at - before.len())
 }
 
 /// The byte offset of `off` into `line`, or of its first non-blank, clamped to the text.

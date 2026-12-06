@@ -178,6 +178,38 @@ impl Ed {
                 }
                 self.log.push(e);
             }
+            Effect::Squash {
+                at,
+                len_before,
+                ref before,
+                ref after,
+            } => {
+                // As the app does: undo back to the text the command began with, then one
+                // edit; if that text is not there, replace the region as it is.
+                let held = |t: &Rope| {
+                    t.len() == len_before && t.slice(at..at + before.len()) == before.as_str()
+                };
+                let mut undone = Vec::new();
+                while !held(&self.text)
+                    && let Some(step) = self.undo.pop()
+                {
+                    undone.push((self.text.to_string(), self.cursor));
+                    self.text = Rope::from_str(&step.0);
+                }
+                let end = if held(&self.text) {
+                    at + before.len()
+                } else {
+                    while let Some((text, _)) = undone.pop() {
+                        self.text = Rope::from_str(&text);
+                    }
+                    self.text.len() - (len_before - at - before.len())
+                };
+                self.apply(Effect::Edit {
+                    range: at..end,
+                    text: after.clone(),
+                });
+                self.log.push(e);
+            }
             Effect::Yank {
                 ref text,
                 system: true,

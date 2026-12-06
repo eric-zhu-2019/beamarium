@@ -103,14 +103,10 @@ fn block_change_replaces_every_line() {
     let mut e = ed("a|bcd\nefgh\nijkl");
     e.keys("<C-v>jjlcX<Esc>");
     assert_eq!(e.show(), "a|Xd\neXh\niXl");
-    // The editor has no way to group undo steps: the copies on the other lines come off
-    // first, then the typing, then the delete.
     e.keys("u");
-    assert_eq!(e.text.to_string(), "aXd\neh\nil");
-    e.keys("u");
-    assert_eq!(e.text.to_string(), "ad\neh\nil");
-    e.keys("u");
-    assert_eq!(e.text.to_string(), "abcd\nefgh\nijkl");
+    assert_eq!(e.text.to_string(), "abcd\nefgh\nijkl", "one undo step");
+    e.keys("<C-r>");
+    assert_eq!(e.text.to_string(), "aXd\neXh\niXl", "one redo step");
 }
 
 #[test]
@@ -145,4 +141,46 @@ fn gv_reselects_the_block() {
     e.keys("<C-v>jl<Esc>gv");
     assert_eq!(e.mode(), Mode::VisualBlock);
     assert_eq!(block(&e), ["bc", "fg"]);
+}
+
+#[test]
+fn block_insert_and_append_undo_in_one_step() {
+    for (start, keys, done) in [
+        (
+            "a|bcd\nefgh\nijkl",
+            "<C-v>jjI--<Esc>",
+            "a--bcd\ne--fgh\ni--jkl",
+        ),
+        ("a|bcd\ne\nijkl", "<C-v>jjA-<Esc>", "ab-cd\ne -\nij-kl"),
+        (
+            "a|bcd\ne\nijkl",
+            "<C-v>jj$A;x<BS>y<Esc>",
+            "abcd;y\ne;y\nijkl;y",
+        ),
+        (
+            "x\na|bcd\nefgh\nz",
+            "<C-v>jI<CR><Esc>",
+            "x\na\nbcd\nefgh\nz",
+        ),
+    ] {
+        let mut e = ed(start);
+        e.keys(keys);
+        assert_eq!(e.text.to_string(), done, "{keys}");
+        e.keys("u");
+        assert_eq!(e.text.to_string(), start.replace('|', ""), "{keys} undone");
+        e.keys("<C-r>");
+        assert_eq!(e.text.to_string(), done, "{keys} redone");
+    }
+}
+
+#[test]
+fn undo_before_a_block_insert_still_works() {
+    let mut e = ed("|ab\ncd");
+    e.keys("xu");
+    e.keys("<C-v>jIZ<Esc>");
+    assert_eq!(e.text.to_string(), "Zab\nZcd");
+    e.keys("u");
+    assert_eq!(e.text.to_string(), "ab\ncd");
+    e.keys("u");
+    assert_eq!(e.text.to_string(), "ab\ncd", "nothing left to undo");
 }

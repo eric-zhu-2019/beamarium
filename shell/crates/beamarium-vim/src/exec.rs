@@ -737,6 +737,17 @@ impl Vim {
                     }
                 }
             }
+            let t = &ctx.text;
+            let last = b.lines.last().copied().unwrap_or(b.top).max(b.top);
+            let at = b.before.line_start(b.top);
+            let tail = b.before.len() - b.before.line_end(last.min(b.before.last_line()));
+            ctx.effects.push(Effect::Squash {
+                at,
+                len_before: b.before.len(),
+                before: b.before.string(at..b.before.len() - tail),
+                after: t.string(at..t.len() - tail),
+            });
+            ctx.dirty = None;
             // Past the block's first char, so the step back below lands on it.
             ctx.cursor = ctx.text.next(b.start);
         }
@@ -1244,6 +1255,7 @@ impl Vim {
         let top_left = |ctx: &Ctx| col_offset(&ctx.text, b.top, b.left);
         match op {
             Op::Delete | Op::Change | Op::Yank => {
+                let before = ctx.text.clone();
                 let text = b.text(&ctx.text);
                 self.store(ctx, reg, text, RegKind::Block, op == Op::Yank);
                 let reached: Vec<usize> = (b.top + 1..)
@@ -1262,7 +1274,9 @@ impl Vim {
                     self.record(again, 1);
                     if let Some(s) = self.session.as_mut() {
                         s.block = Some(BlockInsert {
+                            before,
                             start: ctx.cursor,
+                            top: b.top,
                             lines: reached,
                             col: b.left,
                             eol: false,
@@ -1291,6 +1305,7 @@ impl Vim {
 
     /// Block `I` and `A`: type on the first line, and Esc types the same on the others.
     fn block_insert(&mut self, ctx: &mut Ctx, cmd: Cmd, b: Block, append: bool) {
+        let before = ctx.text.clone();
         let eol = append && b.to_eol;
         let col = if append { b.right + 1 } else { b.left };
         let l = b.top;
@@ -1316,7 +1331,9 @@ impl Vim {
         self.record(cmd, 1);
         if let Some(s) = self.session.as_mut() {
             s.block = Some(BlockInsert {
+                before,
                 start: ctx.cursor,
+                top: b.top,
                 lines,
                 col,
                 eol,

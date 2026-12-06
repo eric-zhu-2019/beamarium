@@ -104,6 +104,17 @@ pub enum Effect {
         row: usize,
         at: RevealAt,
     },
+    /// Make a block insert or change one undo step. When the command began, the text was
+    /// `len_before` bytes long and held `before` at `at`; the same region holds `after`
+    /// now, and the text after it is unchanged. The app undoes its own steps back to
+    /// that text and applies the whole change as one edit, or, when it cannot get back
+    /// there, replaces the region in the text as it is.
+    Squash {
+        at: usize,
+        len_before: usize,
+        before: String,
+        after: String,
+    },
     /// Show file `buf` with the cursor on `line` at byte `off`, clamped to the text there,
     /// or at the line's first non-blank when `off` is `None`. Ctrl-o, Ctrl-i, and
     /// uppercase marks ask for it when the spot is in another file.
@@ -704,7 +715,13 @@ impl Vim {
         if !ctx.vertical {
             self.want_col = None;
         }
-        let mut effects = Vec::new();
+        // A squash rewrites the text, so it goes first and the cursor after it.
+        let (mut effects, others): (Vec<_>, Vec<_>) = ctx
+            .effects
+            .drain(..)
+            .partition(|e| matches!(e, Effect::Squash { .. }));
+        ctx.effects = others;
+        let squashed = !effects.is_empty();
         if let Some(d) = ctx.dirty {
             let pos = self.pos(&ctx.text, d.start);
             self.set_mark('.', pos);
@@ -731,7 +748,7 @@ impl Vim {
             }
             _ => {
                 self.shown = None;
-                if ctx.dirty.is_some() || ctx.cursor != view.cursor || was_visual {
+                if ctx.dirty.is_some() || squashed || ctx.cursor != view.cursor || was_visual {
                     effects.push(Effect::Cursor(ctx.cursor));
                 }
             }
