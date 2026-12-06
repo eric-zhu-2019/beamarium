@@ -70,18 +70,20 @@ impl VimLayer {
         self.engine.recording()
     }
 
-    /// Paints the engine's search matches over `state`, or clears them.
+    /// Paints the engine's search matches and visual block over `state`, or clears them.
     fn paint_highlights(&mut self, state: &Entity<EditorState>, cx: &mut App) {
-        let ranges = {
+        let (ranges, block) = {
             let s = state.read(cx);
             let text = s.text().clone();
-            self.engine.search_highlights(&View {
+            let block = self.engine.visual_block(&text).unwrap_or_default();
+            let ranges = self.engine.search_highlights(&View {
                 buffer: Buf::default(),
                 text: &text,
                 cursor: s.cursor(),
                 selection: s.selected_range(),
                 visible_rows: 0..usize::MAX,
-            })
+            });
+            (ranges, block)
         };
         if let Some((id, old)) = &self.highlights
             && *id != state.entity_id()
@@ -89,14 +91,22 @@ impl VimLayer {
             old.clear(cx);
             self.highlights = None;
         }
-        let color = cx.theme().warning.opacity(0.3);
+        let found = cx.theme().warning.opacity(0.3);
+        let selected = cx.theme().selection;
+        let fill = |r: Range<usize>, color: Hsla| {
+            RangeDecoration::new(r)
+                .with_style(RangeDecorationStyle::Fill)
+                .with_color(color)
+        };
         let decorations: Vec<RangeDecoration> = ranges
             .into_iter()
-            .map(|r| {
-                RangeDecoration::new(r)
-                    .with_style(RangeDecorationStyle::Fill)
-                    .with_color(color)
-            })
+            .map(|r| fill(r, found))
+            .chain(
+                block
+                    .into_iter()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| fill(r, selected)),
+            )
             .collect();
         match &self.highlights {
             Some((_, c)) => c.set(decorations, cx),
@@ -126,7 +136,7 @@ impl VimLayer {
 
     /// Normal and visual modes show a block over the character under the cursor.
     pub fn block_cursor(&self) -> bool {
-        matches!(self.mode(), Mode::Normal | Mode::Visual | Mode::VisualLine)
+        self.mode() == Mode::Normal || self.mode().is_visual()
     }
 }
 
@@ -438,7 +448,7 @@ impl EditorPane {
         };
         let state = state.read(cx);
         let text = state.text();
-        let at = if layer.mode() == Mode::Normal {
+        let at = if matches!(layer.mode(), Mode::Normal | Mode::VisualBlock) {
             state.cursor()
         } else {
             // In visual modes the editor's head sits one past vim's cursor character.

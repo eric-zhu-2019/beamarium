@@ -1,11 +1,12 @@
 use ropey::Rope;
 
+use crate::block::{Block, BlockInsert, col_offset, line_width};
 use crate::motion::{Kind, Span, change_word_end};
 use crate::parse::{Act, Cmd, InsertAt, Motion, Op, Target};
 use crate::text::{Class, Text, class};
 use crate::{
-    Buf, Change, CommandLine, Ctx, Effect, Ex, Key, Mode, Pos, Register, RevealAt, Search, Session,
-    Subst, View, Vim, search,
+    Buf, Change, CommandLine, Ctx, Effect, Ex, Key, Mode, Pos, RegKind, Register, RevealAt, Search,
+    Session, Subst, View, Vim, search,
 };
 
 impl Vim {
@@ -32,6 +33,18 @@ impl Vim {
                     }
                     None => ctx.bell(),
                 }
+            }
+            Act::Op(
+                op,
+                Target::Block {
+                    height,
+                    width,
+                    to_eol,
+                },
+            ) => {
+                let b = Block::at(&ctx.text, ctx.cursor, height, width, to_eol);
+                self.block_op(ctx, cmd.reg, op, b);
+                return;
             }
             Act::Op(op, target) => {
                 change = op != Op::Yank;
@@ -81,9 +94,9 @@ impl Vim {
                 change = false;
                 self.repeat(ctx, cmd.count);
             }
-            Act::Visual { line } => {
+            Act::Visual(mode) => {
                 change = false;
-                self.mode = if line { Mode::VisualLine } else { Mode::Visual };
+                self.mode = mode;
                 self.anchor = ctx.cursor;
             }
             Act::Reselect => {
@@ -162,7 +175,8 @@ impl Vim {
             | Act::VisualPut
             | Act::VisualJoin { .. }
             | Act::VisualReplace(_)
-            | Act::SwapEnds => change = false,
+            | Act::SwapEnds { .. }
+            | Act::VisualInsert { .. } => change = false,
         }
         if change {
             self.record(cmd, n);
@@ -181,6 +195,7 @@ impl Vim {
                 open_line: matches!(cmd.act, Act::Insert(InsertAt::Below | InsertAt::Above)),
                 replaced: Vec::new(),
                 resumed: false,
+                block: None,
             });
         } else {
             self.last_change = Some(Change {
@@ -197,6 +212,7 @@ impl Vim {
                 Some((p, _)) => ctx.cursor = p,
                 None => ctx.bell(),
             },
+            Act::SelectObject { .. } if self.mode == Mode::VisualBlock => ctx.bell(),
             Act::SelectObject { obj, around } => {
                 match Vim::text_object(&ctx.text, ctx.cursor, obj, around, n) {
                     Some(Span::Chars(r)) if !r.is_empty() => {
@@ -211,6 +227,15 @@ impl Vim {
                     _ => ctx.bell(),
                 }
             }
+            Act::VisualOp { op, lines }
+                if self.mode == Mode::VisualBlock
+                    && !(lines && matches!(op, Op::Yank | Op::ShiftLeft | Op::ShiftRight)) =>
+            {
+                let mut b = self.block_at(ctx);
+                b.to_eol |= lines;
+                self.leave_visual();
+                self.block_op(ctx, cmd.reg, op, b);
+            }
             Act::VisualOp { op, lines } => {
                 let span = self.visual_span(&ctx.text, lines);
                 self.leave_visual();
@@ -224,6 +249,21 @@ impl Vim {
                 if op != Op::Yank {
                     self.record(again, 1);
                 }
+            }
+            Act::VisualPut if self.mode == Mode::VisualBlock => {
+                let b = self.block_at(ctx);
+                self.leave_visual();
+                let Some(r) = self.register(cmd.reg) else {
+                    ctx.bell();
+                    return;
+                };
+                let old = b.text(&ctx.text);
+                for range in b.ranges(&ctx.text).into_iter().rev() {
+                    ctx.edit(range, "");
+                }
+                self.store(ctx, None, old, RegKind::Block, false);
+                ctx.cursor = col_offset(&ctx.text, b.top, b.left);
+                self.put_text(ctx, &r, true, false, 1);
             }
             Act::VisualPut => {
                 let span = self.visual_span(&ctx.text, false);
@@ -241,7 +281,36 @@ impl Vim {
                 }
                 join(ctx, a, (b - a).max(1), spaces);
             }
-            Act::SwapEnds => std::mem::swap(&mut self.anchor, &mut ctx.cursor),
+            Act::SwapEnds { horizontal } if horizontal && self.mode == Mode::VisualBlock => {
+                let t = &ctx.text;
+                let (a, h) = (self.anchor, ctx.cursor);
+                self.anchor = col_offset(t, t.line_of(a), t.col(h));
+                ctx.cursor = col_offset(t, t.line_of(h), t.col(a));
+            }
+            Act::SwapEnds { .. } => std::mem::swap(&mut self.anchor, &mut ctx.cursor),
+            Act::VisualInsert { append } => {
+                let b = self.block_at(ctx);
+                let mode = self.mode;
+                self.leave_visual();
+                if mode != Mode::VisualBlock {
+                    let (lo, hi) = (self.anchor.min(self.head), self.anchor.max(self.head));
+                    ctx.cursor = if append { ctx.text.next(hi) } else { lo };
+                    ctx.cursor = ctx.cursor.min(ctx.text.len());
+                    self.mode = Mode::Insert;
+                    self.record(cmd, 1);
+                    return;
+                }
+                self.block_insert(ctx, cmd, b, append);
+            }
+            Act::VisualReplace(c) if self.mode == Mode::VisualBlock => {
+                let b = self.block_at(ctx);
+                self.leave_visual();
+                for range in b.ranges(&ctx.text).into_iter().rev() {
+                    let new: String = ctx.text.string(range.clone()).chars().map(|_| c).collect();
+                    ctx.edit(range, &new);
+                }
+                ctx.cursor = col_offset(&ctx.text, b.top, b.left);
+            }
             Act::VisualReplace(c) => {
                 let span = self.visual_span(&ctx.text, false);
                 self.leave_visual();
@@ -259,8 +328,7 @@ impl Vim {
                 ctx.cursor = r.start;
             }
             Act::ScrollLines { down } => scroll_lines(ctx, down, n, self.options.scroll_off),
-            Act::Visual { line } => {
-                let mode = if line { Mode::VisualLine } else { Mode::Visual };
+            Act::Visual(mode) => {
                 if self.mode == mode {
                     self.leave_visual();
                 } else {
@@ -308,6 +376,7 @@ impl Vim {
                 let l = t.line_of(cur);
                 Some(Span::Lines(l, (l + n - 1).min(t.last_line())))
             }
+            Target::Block { .. } => None,
             Target::Chars(k) => {
                 let mut e = cur;
                 for _ in 0..k {
@@ -367,7 +436,7 @@ impl Vim {
                     Op::Delete | Op::Change | Op::Yank => {
                         if !r.is_empty() {
                             let s = t.string(r.clone());
-                            self.store(ctx, reg, s, false, op == Op::Yank);
+                            self.store(ctx, reg, s, RegKind::Chars, op == Op::Yank);
                         }
                         if op != Op::Yank {
                             ctx.edit(r.clone(), "");
@@ -409,7 +478,7 @@ impl Vim {
                         if !s.ends_with('\n') {
                             s.push('\n');
                         }
-                        self.store(ctx, reg, s, true, op == Op::Yank);
+                        self.store(ctx, reg, s, RegKind::Lines, op == Op::Yank);
                         let t = &ctx.text;
                         match op {
                             Op::Delete => {
@@ -451,14 +520,7 @@ impl Vim {
 
     /// Writes a yank or delete to its register. `"_` drops it; any other write also sets the
     /// unnamed register, and a yank with no register named also sets `"0`.
-    fn store(
-        &mut self,
-        ctx: &mut Ctx,
-        reg: Option<char>,
-        text: String,
-        linewise: bool,
-        yank: bool,
-    ) {
+    fn store(&mut self, ctx: &mut Ctx, reg: Option<char>, text: String, kind: RegKind, yank: bool) {
         let name = reg.unwrap_or('"');
         if name == '_' {
             return;
@@ -470,14 +532,18 @@ impl Vim {
         let value = match self.registers.get(&key) {
             Some(old) if name.is_ascii_uppercase() => Register {
                 text: old.text.clone() + &text,
-                linewise: old.linewise || linewise,
+                kind: if old.kind == RegKind::Lines {
+                    RegKind::Lines
+                } else {
+                    kind
+                },
             },
-            _ => Register { text, linewise },
+            _ => Register { text, kind },
         };
         let system = key == '+' || (key == '"' && self.options.system_clipboard);
         ctx.effects.push(Effect::Yank {
             text: value.text.clone(),
-            linewise: value.linewise,
+            linewise: value.kind == RegKind::Lines,
             system,
         });
         if yank && reg.is_none() {
@@ -501,7 +567,11 @@ impl Vim {
         {
             return Some(Register {
                 text: clip.clone(),
-                linewise: clip.ends_with('\n'),
+                kind: if clip.ends_with('\n') {
+                    RegKind::Lines
+                } else {
+                    RegKind::Chars
+                },
             });
         }
         own.cloned()
@@ -512,11 +582,25 @@ impl Vim {
             ctx.bell();
             return;
         };
+        self.put_text(ctx, &r, before, after, n);
+    }
+
+    fn put_text(&mut self, ctx: &mut Ctx, r: &Register, before: bool, after: bool, n: usize) {
         let t = &ctx.text;
         let cur = ctx.cursor;
         let l = t.line_of(cur);
+        if r.kind == RegKind::Block {
+            let col = if before || cur >= t.line_end(l) {
+                t.col(cur)
+            } else {
+                t.col(cur) + 1
+            };
+            put_block(ctx, &r.text, l, col, n);
+            ctx.cursor = col_offset(&ctx.text, l, col);
+            return;
+        }
         let text = r.text.repeat(n);
-        if r.linewise {
+        if r.kind == RegKind::Lines {
             let lines = text.matches('\n').count();
             if before {
                 let at = t.line_start(l);
@@ -576,14 +660,20 @@ impl Vim {
                 (t.line_start(a)..t.line_end(b), old, true)
             }
         };
-        let new = match (linewise, r.linewise) {
+        let reg_lines = r.kind == RegKind::Lines;
+        let new = match (linewise, reg_lines) {
             (false, true) => format!("\n{}", r.text),
             (true, true) => r.text.strip_suffix('\n').unwrap_or(&r.text).to_string(),
             _ => r.text.clone(),
         };
-        self.store(ctx, None, old, linewise, false);
+        let kind = if linewise {
+            RegKind::Lines
+        } else {
+            RegKind::Chars
+        };
+        self.store(ctx, None, old, kind, false);
         ctx.edit(range.clone(), &new);
-        ctx.cursor = if r.linewise {
+        ctx.cursor = if reg_lines {
             let l = ctx.text.line_of(range.start) + usize::from(!linewise);
             ctx.text.first_nonblank(l.min(ctx.text.last_line()))
         } else {
@@ -630,6 +720,25 @@ impl Vim {
                     type_key(ctx, k, self.options.shift_width);
                 }
             }
+        }
+        if let Some(b) = &s.block {
+            if !s.keys.contains(&Key::Enter) {
+                for &l in &b.lines {
+                    let w = line_width(&ctx.text, l);
+                    ctx.cursor = if b.eol {
+                        ctx.text.line_end(l)
+                    } else {
+                        let end = ctx.text.line_end(l);
+                        ctx.edit(end..end, &" ".repeat(b.col.saturating_sub(w)));
+                        col_offset(&ctx.text, l, b.col)
+                    };
+                    for &k in &s.keys {
+                        type_key(ctx, k, self.options.shift_width);
+                    }
+                }
+            }
+            // Past the block's first char, so the step back below lands on it.
+            ctx.cursor = ctx.text.next(b.start);
         }
         let here = self.pos(&ctx.text, ctx.cursor);
         self.set_mark('^', here);
@@ -686,6 +795,7 @@ impl Vim {
             open_line: false,
             replaced: Vec::new(),
             resumed: true,
+            block: None,
         });
     }
 
@@ -1111,6 +1221,109 @@ impl Vim {
         }
     }
 
+    /// The visual block, with the cursor as its moving corner.
+    fn block_at(&mut self, ctx: &Ctx) -> Block {
+        self.head = ctx.cursor;
+        self.block(&ctx.text)
+    }
+
+    /// An operator on a visual block, or `.` repeating one.
+    fn block_op(&mut self, ctx: &mut Ctx, reg: Option<char>, op: Op, b: Block) {
+        let again = Cmd {
+            reg,
+            count: None,
+            act: Act::Op(
+                op,
+                Target::Block {
+                    height: b.height(),
+                    width: b.width(),
+                    to_eol: b.to_eol,
+                },
+            ),
+        };
+        let top_left = |ctx: &Ctx| col_offset(&ctx.text, b.top, b.left);
+        match op {
+            Op::Delete | Op::Change | Op::Yank => {
+                let text = b.text(&ctx.text);
+                self.store(ctx, reg, text, RegKind::Block, op == Op::Yank);
+                let reached: Vec<usize> = (b.top + 1..)
+                    .zip(b.ranges(&ctx.text).into_iter().skip(1))
+                    .filter(|(_, r)| !r.is_empty())
+                    .map(|(l, _)| l)
+                    .collect();
+                if op != Op::Yank {
+                    for r in b.ranges(&ctx.text).into_iter().rev() {
+                        ctx.edit(r, "");
+                    }
+                }
+                ctx.cursor = top_left(ctx);
+                if op == Op::Change {
+                    self.mode = Mode::Insert;
+                    self.record(again, 1);
+                    if let Some(s) = self.session.as_mut() {
+                        s.block = Some(BlockInsert {
+                            start: ctx.cursor,
+                            lines: reached,
+                            col: b.left,
+                            eol: false,
+                        });
+                    }
+                    return;
+                }
+            }
+            Op::ShiftLeft | Op::ShiftRight => {
+                let right = op == Op::ShiftRight;
+                shift(ctx, b.top, b.bottom, right, self.options.shift_width);
+                ctx.cursor = ctx.text.first_nonblank(b.top);
+            }
+            Op::Lower | Op::Upper | Op::Toggle => {
+                for r in b.ranges(&ctx.text).into_iter().rev() {
+                    let s = case(&ctx.text.string(r.clone()), op);
+                    ctx.edit(r, &s);
+                }
+                ctx.cursor = top_left(ctx);
+            }
+        }
+        if op != Op::Yank {
+            self.record(again, 1);
+        }
+    }
+
+    /// Block `I` and `A`: type on the first line, and Esc types the same on the others.
+    fn block_insert(&mut self, ctx: &mut Ctx, cmd: Cmd, b: Block, append: bool) {
+        let eol = append && b.to_eol;
+        let col = if append { b.right + 1 } else { b.left };
+        let l = b.top;
+        ctx.cursor = if eol {
+            ctx.text.line_end(l)
+        } else {
+            let w = line_width(&ctx.text, l);
+            if append && w < col {
+                let end = ctx.text.line_end(l);
+                ctx.edit(end..end, &" ".repeat(col - w));
+            }
+            col_offset(&ctx.text, l, col)
+        };
+        self.mode = Mode::Insert;
+        let cmd = Cmd {
+            act: Act::Insert(InsertAt::Before),
+            ..cmd
+        };
+        let last = ctx.text.last_line();
+        let lines = (b.top + 1..=b.bottom.min(last))
+            .filter(|&l| append || line_width(&ctx.text, l) > col)
+            .collect();
+        self.record(cmd, 1);
+        if let Some(s) = self.session.as_mut() {
+            s.block = Some(BlockInsert {
+                start: ctx.cursor,
+                lines,
+                col,
+                eol,
+            });
+        }
+    }
+
     fn walk_jumps(&mut self, ctx: &mut Ctx, back: bool, n: usize) {
         if back && self.jump_at >= self.jumps.len() {
             let here = self.pos(&ctx.text, ctx.cursor);
@@ -1462,4 +1675,35 @@ pub(crate) fn overtype(ctx: &mut Ctx, replaced: &mut Vec<Option<char>>, k: Key) 
         ctx.edit(cur..cur, &c.to_string());
     }
     ctx.cursor = cur + c.len_utf8();
+}
+
+/// Puts a block register at char column `col` of line `l` and the lines below, adding
+/// lines at the end of the text when it runs out.
+fn put_block(ctx: &mut Ctx, text: &str, l: usize, col: usize, n: usize) {
+    let pieces: Vec<&str> = text.split('\n').collect();
+    let width = pieces.iter().map(|p| p.chars().count()).max().unwrap_or(0);
+    for (i, piece) in pieces.iter().enumerate() {
+        let line = l + i;
+        let mut piece = piece.to_string();
+        let pad = width - piece.chars().count();
+        if line > ctx.text.last_line() {
+            let end = ctx.text.len();
+            let new = format!("{}{}", " ".repeat(col), piece.repeat(n));
+            if ctx.text.ends_with_newline() {
+                ctx.edit(end..end, &format!("{new}\n"));
+            } else {
+                ctx.edit(end..end, &format!("\n{new}"));
+            }
+            continue;
+        }
+        let w = line_width(&ctx.text, line);
+        let end = ctx.text.line_end(line);
+        if w < col {
+            ctx.edit(end..end, &" ".repeat(col - w));
+        } else if w > col {
+            piece.push_str(&" ".repeat(pad));
+        }
+        let at = col_offset(&ctx.text, line, col);
+        ctx.edit(at..at, &piece.repeat(n));
+    }
 }

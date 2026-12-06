@@ -1210,6 +1210,7 @@ impl Render for EditorPane {
                     beamarium_vim::Mode::Replace => "REPLACE",
                     beamarium_vim::Mode::Visual => "VISUAL",
                     beamarium_vim::Mode::VisualLine => "V-LINE",
+                    beamarium_vim::Mode::VisualBlock => "V-BLOCK",
                 };
                 div()
                     .flex_shrink_0()

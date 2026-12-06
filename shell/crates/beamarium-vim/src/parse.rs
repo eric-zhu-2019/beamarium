@@ -1,7 +1,7 @@
 //! Turns the keys typed so far in Normal or Visual mode into a command, or says more keys
 //! are needed.
 
-use crate::{Ide, Key, RevealAt};
+use crate::{Ide, Key, Mode, RevealAt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Find {
@@ -119,6 +119,12 @@ pub(crate) enum Target {
     Lines,
     /// Repeating a charwise Visual change: this many chars from the cursor.
     Chars(usize),
+    /// Repeating a block Visual change: a block this size from the cursor.
+    Block {
+        height: usize,
+        width: usize,
+        to_eol: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,9 +158,8 @@ pub(crate) enum Act {
     Undo,
     Redo,
     Repeat,
-    Visual {
-        line: bool,
-    },
+    /// `v`, `V`, Ctrl-v: start that Visual mode, or switch to it.
+    Visual(Mode),
     Reselect,
     Scroll(RevealAt),
     CommandLine(char),
@@ -172,7 +177,14 @@ pub(crate) enum Act {
     VisualJoin {
         spaces: bool,
     },
-    SwapEnds,
+    /// `o`; `O` in block mode swaps only the columns.
+    SwapEnds {
+        horizontal: bool,
+    },
+    /// `I` and `A` in Visual mode.
+    VisualInsert {
+        append: bool,
+    },
     VisualReplace(char),
     SetMark(char),
     /// `q{reg}`: start recording a macro.
@@ -313,6 +325,7 @@ fn normal_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
             Key::Ctrl('a') => Ok(Act::Increment { up: true }),
             Key::Ctrl('x') => Ok(Act::Increment { up: false }),
             Key::Ctrl('o') => Ok(Act::Jump { back: true }),
+            Key::Ctrl('v') => Ok(Act::Visual(Mode::VisualBlock)),
             Key::Ctrl('i') | Key::Tab => Ok(Act::Jump { back: false }),
             Key::Ctrl('e') => Ok(Act::ScrollLines { down: true }),
             Key::Ctrl('y') => Ok(Act::ScrollLines { down: false }),
@@ -371,8 +384,8 @@ fn normal_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
         'R' => Ok(Act::ReplaceMode),
         'u' => Ok(Act::Undo),
         '.' => Ok(Act::Repeat),
-        'v' => Ok(Act::Visual { line: false }),
-        'V' => Ok(Act::Visual { line: true }),
+        'v' => Ok(Act::Visual(Mode::Visual)),
+        'V' => Ok(Act::Visual(Mode::VisualLine)),
         ':' | '/' | '?' => Ok(Act::CommandLine(c)),
         'z' => scroll(r),
         'g' => match r.take()? {
@@ -406,6 +419,7 @@ fn visual_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
     let Key::Char(c) = k else {
         return match k {
             Key::Esc | Key::Ctrl('[') | Key::Ctrl('c') => Ok(Act::Cancel),
+            Key::Ctrl('v') => Ok(Act::Visual(Mode::VisualBlock)),
             Key::Ctrl('e') => Ok(Act::ScrollLines { down: true }),
             Key::Ctrl('y') => Ok(Act::ScrollLines { down: false }),
             _ => motion(r, k)?.map(Act::Move).ok_or(Fail::Invalid),
@@ -426,9 +440,12 @@ fn visual_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
         'U' => vop(Op::Upper, false),
         'J' => Ok(Act::VisualJoin { spaces: true }),
         'p' | 'P' => Ok(Act::VisualPut),
-        'o' | 'O' => Ok(Act::SwapEnds),
-        'v' => Ok(Act::Visual { line: false }),
-        'V' => Ok(Act::Visual { line: true }),
+        'o' => Ok(Act::SwapEnds { horizontal: false }),
+        'O' => Ok(Act::SwapEnds { horizontal: true }),
+        'I' => Ok(Act::VisualInsert { append: false }),
+        'A' => Ok(Act::VisualInsert { append: true }),
+        'v' => Ok(Act::Visual(Mode::Visual)),
+        'V' => Ok(Act::Visual(Mode::VisualLine)),
         ':' | '/' | '?' => Ok(Act::CommandLine(c)),
         'i' | 'a' => {
             let obj = object(r.take()?)?;

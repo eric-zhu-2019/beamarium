@@ -2,6 +2,7 @@
 //! a [`View`] of the editor, and applies the returned [`Effect`]s. The engine never edits
 //! text itself and knows nothing about the UI toolkit.
 
+mod block;
 mod exec;
 mod motion;
 mod parse;
@@ -37,6 +38,13 @@ pub enum Mode {
     Replace,
     Visual,
     VisualLine,
+    VisualBlock,
+}
+
+impl Mode {
+    pub fn is_visual(self) -> bool {
+        matches!(self, Mode::Visual | Mode::VisualLine | Mode::VisualBlock)
+    }
 }
 
 /// Which file a view shows. The app picks the numbers; the engine only compares them, so
@@ -158,7 +166,15 @@ impl Default for Options {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Register {
     text: String,
-    linewise: bool,
+    kind: RegKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegKind {
+    Chars,
+    Lines,
+    /// One line of text per line of a visual block.
+    Block,
 }
 
 /// The last change, for `.`: the command plus the keys typed in the Insert or Replace
@@ -180,6 +196,8 @@ struct Session {
     replaced: Vec<Option<char>>,
     /// Started by an arrow key in the middle of an insert; an empty one is not a change.
     resumed: bool,
+    /// Started on a visual block: Esc types the same text on its other lines.
+    block: Option<block::BlockInsert>,
 }
 
 #[derive(Clone)]
@@ -383,7 +401,7 @@ impl Vim {
         self.buf = view.buffer;
         let commanding = self.command_line.is_none()
             && self.pending.is_empty()
-            && matches!(self.mode, Mode::Normal | Mode::Visual | Mode::VisualLine);
+            && (self.mode == Mode::Normal || self.mode.is_visual());
         if commanding
             && key == Key::Char('q')
             && self.playing == 0
@@ -411,7 +429,9 @@ impl Vim {
         match self.mode {
             Mode::Insert => self.insert_key(key, view),
             Mode::Replace => self.replace_key(key, view),
-            Mode::Normal | Mode::Visual | Mode::VisualLine => self.command_key(key, view),
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                self.command_key(key, view)
+            }
         }
     }
 
@@ -435,6 +455,7 @@ impl Vim {
             Mode::Replace => "-- REPLACE --".into(),
             Mode::Visual => "-- VISUAL --".into(),
             Mode::VisualLine => "-- VISUAL LINE --".into(),
+            Mode::VisualBlock => "-- VISUAL BLOCK --".into(),
         }
     }
 
@@ -447,7 +468,7 @@ impl Vim {
         match self.mode {
             Mode::Insert | Mode::Replace => None,
             Mode::Normal => (clamped != view.cursor).then_some(Effect::Cursor(clamped)),
-            Mode::Visual | Mode::VisualLine => {
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 if self.shown.as_ref() == Some(&view.selection) {
                     return None;
                 }
@@ -455,6 +476,17 @@ impl Vim {
                 Some(Effect::Cursor(clamped))
             }
         }
+    }
+
+    /// In visual block mode, the block's byte range in each of its lines, for the app to
+    /// paint; the editor's own selection is only the cursor then.
+    pub fn visual_block(&self, text: &Rope) -> Option<Vec<Range<usize>>> {
+        (self.mode == Mode::VisualBlock).then(|| self.block(text).ranges(text))
+    }
+
+    pub(crate) fn block(&self, t: &Rope) -> block::Block {
+        let to_eol = self.want_col == Some(usize::MAX);
+        block::Block::new(t, self.anchor.min(t.len()), self.head.min(t.len()), to_eol)
     }
 
     /// Matches of the current search in the visible rows, while highlighting is on.
@@ -479,7 +511,11 @@ impl Vim {
     fn command_key(&mut self, key: Key, view: &View) -> Outcome {
         let visual = self.mode != Mode::Normal;
         if let Key::Ctrl(c) = key {
-            let known = if visual { "dufb[cey" } else { "dufbr[caxoiey" };
+            let known = if visual {
+                "dufb[ceyv"
+            } else {
+                "dufbr[caxoieyv"
+            };
             if !known.contains(c) {
                 self.pending.clear();
                 return Outcome {
@@ -679,6 +715,13 @@ impl Vim {
             });
         }
         match self.mode {
+            Mode::VisualBlock => {
+                self.head = ctx.text.on_char(ctx.cursor);
+                self.anchor = self.anchor.min(ctx.text.len());
+                let head = self.head;
+                self.shown = Some(head..head);
+                effects.push(Effect::Select { anchor: head, head });
+            }
             Mode::Visual | Mode::VisualLine => {
                 self.head = ctx.text.on_char(ctx.cursor);
                 self.anchor = self.anchor.min(ctx.text.len());
@@ -719,7 +762,7 @@ impl Vim {
     }
 
     fn leave_visual(&mut self) {
-        if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+        if self.mode.is_visual() {
             self.last_visual = Some((self.buf, self.mode, self.anchor, self.head));
             self.mode = Mode::Normal;
             self.shown = None;
