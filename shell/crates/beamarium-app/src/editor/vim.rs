@@ -451,12 +451,29 @@ impl EditorPane {
 
     fn vim_ex(&mut self, ex: Ex, window: &mut Window, cx: &mut Context<Self>) {
         match ex {
-            Ex::Write | Ex::WriteQuit => self.save(window, cx),
-            Ex::Quit | Ex::ForceQuit => {
-                self.set_notice("Vim: closing a tab is not available yet".into())
-            }
+            Ex::Write => self.save(window, cx),
+            Ex::Quit | Ex::ForceQuit | Ex::WriteQuit => self.vim_quit(ex, window, cx),
             Ex::NoHighlight => {}
             Ex::Unknown(cmd) => self.set_notice(format!("Vim: not an editor command: {cmd}")),
+        }
+    }
+
+    /// `:q` closes the tab unless it has unsaved edits, `:q!` closes it anyway, and `:wq`
+    /// saves first and closes once the save lands.
+    fn vim_quit(&mut self, ex: Ex, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let dirty = self.store.get(&path).is_some_and(|b| b.is_dirty());
+        match ex {
+            Ex::Quit if dirty => {
+                self.set_notice("E37: No write since last change (add ! to override)".into())
+            }
+            Ex::WriteQuit if dirty => {
+                self.closing.insert(path);
+                self.save(window, cx);
+            }
+            _ => self.close(&path, window, cx),
         }
     }
 

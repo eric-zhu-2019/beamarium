@@ -250,6 +250,8 @@ pub struct EditorPane {
     regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
     /// Vim mode, while the preferences turn it on.
     pub vim: Option<vim::VimLayer>,
+    /// Tabs to close once their save lands, for `:wq`.
+    closing: BTreeSet<PathBuf>,
 }
 
 /// Sets the options an editor takes from the preferences. Fonts come from the theme.
@@ -304,6 +306,7 @@ impl EditorPane {
             perf: Perf::default(),
             regions,
             vim: None,
+            closing: BTreeSet::new(),
         }
     }
 
@@ -795,6 +798,35 @@ impl EditorPane {
         cx.notify();
     }
 
+    /// Closes the tab showing `path`, dropping its buffer and any unsaved edits, and shows
+    /// the tab that took its place.
+    pub fn close(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.tabs.iter().position(|t| t.path == path) else {
+            return;
+        };
+        let was_active = self.active == Some(ix);
+        self.tabs.remove(ix);
+        if let Some(route) = self.route(path) {
+            route.handle.close(file_uri(path));
+        }
+        self.store.close(path);
+        self.locked.remove(path);
+        self.closing.remove(path);
+        self.active = match self.active {
+            Some(a) if a > ix => Some(a - 1),
+            Some(a) if a == ix => None,
+            a => a,
+        };
+        if was_active {
+            self.completion = None;
+            self.open_error = None;
+            if !self.tabs.is_empty() {
+                self.activate(ix.min(self.tabs.len() - 1), window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Applies edits the store accepted to the editor showing `path`.
     fn apply(
         &mut self,
@@ -954,6 +986,13 @@ impl EditorPane {
                 }
                 if pane.store.finish_save(&path, result) {
                     pane.save_path(path.clone(), window, cx);
+                } else if !saved {
+                    pane.closing.remove(&path);
+                } else if pane.closing.contains(&path)
+                    && pane.store.get(&path).is_some_and(|b| !b.is_dirty())
+                {
+                    pane.close(&path, window, cx);
+                    return;
                 }
                 pane.check_disk(path, window, cx);
                 cx.notify();
