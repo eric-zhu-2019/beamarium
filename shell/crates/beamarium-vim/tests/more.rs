@@ -238,3 +238,27 @@ fn scroll_off_keeps_the_cursor_clear_of_the_edges() {
 fn ciw_on_leading_space_replaces_the_whole_run() {
     assert_eq!(run("|  def x # hi", "0ciwxy<Esc>"), "x|ydef x # hi");
 }
+
+#[test]
+fn inserts_vim_edited_in_undo_in_one_step() {
+    for (start, keys, done) in [
+        ("x |ab", "A foo bar<C-w>baz<Esc>", "x ab foo baz"),
+        ("x |ab", "A foo<C-u>bar<Esc>", "bar"),
+        ("x |ab", "A foo<C-h>x<Esc>", "x ab fox"),
+        ("x |ab", "A <C-r>\"!<Esc>", "x ab ab!"),
+        ("x |ab", "A!<C-t><Esc>", "  x ab!"),
+        ("x |ab cd", "cwnew<Esc>", "x new cd"),
+        ("x |ab", "o1<C-w>2<Esc>", "x ab\n2"),
+        ("x |ab", "3ia<Esc>", "x aaaab"),
+        ("x |ab", "RZY<Esc>", "x ZY"),
+    ] {
+        let mut e = ed(start);
+        e.keys("yiw");
+        e.keys(keys);
+        assert_eq!(e.text.to_string(), done, "{keys}");
+        e.keys("u");
+        assert_eq!(e.text.to_string(), start.replace('|', ""), "{keys}: one u");
+        e.keys("<C-r>");
+        assert_eq!(e.text.to_string(), done, "{keys}: one redo");
+    }
+}

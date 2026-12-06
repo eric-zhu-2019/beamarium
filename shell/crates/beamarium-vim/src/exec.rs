@@ -179,13 +179,13 @@ impl Vim {
             | Act::VisualInsert { .. } => change = false,
         }
         if change {
-            self.record(cmd, n);
+            self.record(ctx, cmd, n);
         }
     }
 
     /// A change either is complete now, or opens an Insert/Replace session that `.` replays
     /// together with what gets typed in it.
-    fn record(&mut self, cmd: Cmd, n: usize) {
+    fn record(&mut self, ctx: &Ctx, cmd: Cmd, n: usize) {
         if matches!(self.mode, Mode::Insert | Mode::Replace) {
             let counted = matches!(cmd.act, Act::Insert(_) | Act::ReplaceMode);
             self.session = Some(Session {
@@ -196,6 +196,8 @@ impl Vim {
                 replaced: Vec::new(),
                 resumed: false,
                 block: None,
+                start: ctx.orig.clone(),
+                squash: ctx.dirty.is_some(),
             });
         } else {
             self.last_change = Some(Change {
@@ -247,7 +249,7 @@ impl Vim {
                 let again = repeat_cmd(&ctx.text, cmd.reg, op, &span);
                 self.apply(ctx, op, cmd.reg, span, times);
                 if op != Op::Yank {
-                    self.record(again, 1);
+                    self.record(ctx, again, 1);
                 }
             }
             Act::VisualPut if self.mode == Mode::VisualBlock => {
@@ -297,7 +299,7 @@ impl Vim {
                     ctx.cursor = if append { ctx.text.next(hi) } else { lo };
                     ctx.cursor = ctx.cursor.min(ctx.text.len());
                     self.mode = Mode::Insert;
-                    self.record(cmd, 1);
+                    self.record(ctx, cmd, 1);
                     return;
                 }
                 self.block_insert(ctx, cmd, b, append);
@@ -737,19 +739,14 @@ impl Vim {
                     }
                 }
             }
-            let t = &ctx.text;
-            let last = b.lines.last().copied().unwrap_or(b.top).max(b.top);
-            let at = b.before.line_start(b.top);
-            let tail = b.before.len() - b.before.line_end(last.min(b.before.last_line()));
-            ctx.effects.push(Effect::Squash {
-                at,
-                len_before: b.before.len(),
-                before: b.before.string(at..b.before.len() - tail),
-                after: t.string(at..t.len() - tail),
-            });
-            ctx.dirty = None;
             // Past the block's first char, so the step back below lands on it.
             ctx.cursor = ctx.text.next(b.start);
+        }
+        if s.squash || s.block.is_some() || s.repeat > 1 {
+            if let Some(e) = squash(&s.start, &ctx.text) {
+                ctx.effects.push(e);
+            }
+            ctx.dirty = None;
         }
         let here = self.pos(&ctx.text, ctx.cursor);
         self.set_mark('^', here);
@@ -769,10 +766,17 @@ impl Vim {
 
     /// An arrow key in Insert mode: what was typed so far becomes the change for `.`, and
     /// typing after the arrow starts a fresh one.
-    pub(crate) fn break_session(&mut self) {
+    pub(crate) fn break_session(&mut self, text: &Rope) {
         if self.session.is_some() {
             self.suspend_session();
-            self.resume_session();
+            self.resume_session(text);
+        }
+    }
+
+    /// Vim is about to edit in the middle of an insert itself.
+    pub(crate) fn squash_session(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.squash = true;
         }
     }
 
@@ -789,7 +793,7 @@ impl Vim {
     }
 
     /// Typing after an arrow key or Insert-mode Ctrl-o is a change of its own.
-    pub(crate) fn resume_session(&mut self) {
+    pub(crate) fn resume_session(&mut self, text: &Rope) {
         let act = if self.mode == Mode::Replace {
             Act::ReplaceMode
         } else {
@@ -807,6 +811,8 @@ impl Vim {
             replaced: Vec::new(),
             resumed: true,
             block: None,
+            start: text.clone(),
+            squash: false,
         });
     }
 
@@ -1255,7 +1261,6 @@ impl Vim {
         let top_left = |ctx: &Ctx| col_offset(&ctx.text, b.top, b.left);
         match op {
             Op::Delete | Op::Change | Op::Yank => {
-                let before = ctx.text.clone();
                 let text = b.text(&ctx.text);
                 self.store(ctx, reg, text, RegKind::Block, op == Op::Yank);
                 let reached: Vec<usize> = (b.top + 1..)
@@ -1271,12 +1276,10 @@ impl Vim {
                 ctx.cursor = top_left(ctx);
                 if op == Op::Change {
                     self.mode = Mode::Insert;
-                    self.record(again, 1);
+                    self.record(ctx, again, 1);
                     if let Some(s) = self.session.as_mut() {
                         s.block = Some(BlockInsert {
-                            before,
                             start: ctx.cursor,
-                            top: b.top,
                             lines: reached,
                             col: b.left,
                             eol: false,
@@ -1299,13 +1302,12 @@ impl Vim {
             }
         }
         if op != Op::Yank {
-            self.record(again, 1);
+            self.record(ctx, again, 1);
         }
     }
 
     /// Block `I` and `A`: type on the first line, and Esc types the same on the others.
     fn block_insert(&mut self, ctx: &mut Ctx, cmd: Cmd, b: Block, append: bool) {
-        let before = ctx.text.clone();
         let eol = append && b.to_eol;
         let col = if append { b.right + 1 } else { b.left };
         let l = b.top;
@@ -1328,12 +1330,10 @@ impl Vim {
         let lines = (b.top + 1..=b.bottom.min(last))
             .filter(|&l| append || line_width(&ctx.text, l) > col)
             .collect();
-        self.record(cmd, 1);
+        self.record(ctx, cmd, 1);
         if let Some(s) = self.session.as_mut() {
             s.block = Some(BlockInsert {
-                before,
                 start: ctx.cursor,
-                top: b.top,
                 lines,
                 col,
                 eol,
@@ -1723,4 +1723,34 @@ fn put_block(ctx: &mut Ctx, text: &str, l: usize, col: usize, n: usize) {
         let at = col_offset(&ctx.text, line, col);
         ctx.edit(at..at, &piece.repeat(n));
     }
+}
+
+/// The change from `before` to `after` as one [`Effect::Squash`] over the span between
+/// their common start and common end; `None` when they are the same.
+fn squash(before: &Rope, after: &Rope) -> Option<Effect> {
+    let (b, a) = (before.to_string(), after.to_string());
+    if a == b {
+        return None;
+    }
+    let mut at = b.bytes().zip(a.bytes()).take_while(|(x, y)| x == y).count();
+    while !b.is_char_boundary(at) || !a.is_char_boundary(at) {
+        at -= 1;
+    }
+    let room = b.len().min(a.len()) - at;
+    let mut tail = b
+        .bytes()
+        .rev()
+        .zip(a.bytes().rev())
+        .take(room)
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !b.is_char_boundary(b.len() - tail) || !a.is_char_boundary(a.len() - tail) {
+        tail -= 1;
+    }
+    Some(Effect::Squash {
+        at,
+        len_before: b.len(),
+        before: b[at..b.len() - tail].to_string(),
+        after: a[at..a.len() - tail].to_string(),
+    })
 }

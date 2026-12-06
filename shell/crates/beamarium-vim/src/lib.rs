@@ -209,6 +209,11 @@ struct Session {
     resumed: bool,
     /// Started on a visual block: Esc types the same text on its other lines.
     block: Option<block::BlockInsert>,
+    /// The text before the command that started this session.
+    start: Rope,
+    /// Vim made edits of its own during the session or its command, so the editor holds
+    /// it as more than one undo step and Esc squashes them into one.
+    squash: bool,
 }
 
 #[derive(Clone)]
@@ -286,6 +291,8 @@ pub struct Vim {
 /// One command's work: a scratch copy of the text that edits apply to, and the effects to
 /// report. Every edit widens one dirty span, which becomes the single `Effect::Edit`.
 pub(crate) struct Ctx {
+    /// The text the command began with.
+    orig: Rope,
     text: Rope,
     cursor: usize,
     rows: Range<usize>,
@@ -311,6 +318,7 @@ impl Ctx {
             view.visible_rows.start..view.visible_rows.end.min(text.line_count())
         };
         Ctx {
+            orig: text.clone(),
             text,
             cursor,
             rows,
@@ -566,19 +574,19 @@ impl Vim {
         } else {
             self.run_normal(cmd, &mut ctx);
         }
-        self.end_one_shot();
+        self.end_one_shot(&ctx.text);
         self.finish(ctx, view, visual)
     }
 
     /// After the one command Insert-mode Ctrl-o allows, typing goes on where it stopped.
-    fn end_one_shot(&mut self) {
+    fn end_one_shot(&mut self, text: &Rope) {
         if !self.one_shot || self.command_line.is_some() {
             return;
         }
         self.one_shot = false;
         if self.mode == Mode::Normal {
             self.mode = Mode::Insert;
-            self.resume_session();
+            self.resume_session(text);
         }
     }
 
@@ -590,6 +598,7 @@ impl Vim {
         if self.insert_register {
             self.insert_register = false;
             let mut ctx = Ctx::new(view, view.cursor);
+            self.squash_session();
             match key {
                 Key::Char(c) => self.insert_register_text(&mut ctx, c),
                 _ => {
@@ -628,6 +637,7 @@ impl Vim {
                 if let Some(s) = &mut self.session {
                     s.keys.push(key);
                 }
+                self.squash_session();
                 let mut ctx = Ctx::new(view, view.cursor);
                 exec::type_key(&mut ctx, key, self.options.shift_width);
                 self.finish(ctx, view, false)
@@ -639,7 +649,7 @@ impl Vim {
                 pass
             }
             Key::Up | Key::Down | Key::Left | Key::Right => {
-                self.break_session();
+                self.break_session(view.text);
                 pass
             }
             Key::Ctrl(_) => pass,
@@ -653,11 +663,12 @@ impl Vim {
             Key::Char(_) | Key::Enter | Key::Backspace | Key::Tab => {
                 if let Some(s) = &mut self.session {
                     s.keys.push(key);
+                    s.squash = true;
                     exec::overtype(&mut ctx, &mut s.replaced, key);
                 }
             }
             Key::Up | Key::Down | Key::Left | Key::Right => {
-                self.break_session();
+                self.break_session(view.text);
                 return Outcome {
                     consumed: false,
                     effects: Vec::new(),
@@ -696,7 +707,7 @@ impl Vim {
                 let visual = self.mode != Mode::Normal;
                 let mut ctx = Ctx::new(view, if visual { self.head } else { view.cursor });
                 self.run_command_line(line, &mut ctx);
-                self.end_one_shot();
+                self.end_one_shot(&ctx.text);
                 return self.finish(ctx, view, visual);
             }
             _ => self.command_line = Some(line),
