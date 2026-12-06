@@ -341,7 +341,7 @@ fn normal_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
             after: false,
         }),
         'm' => match r.take_char()? {
-            c if c.is_ascii_lowercase() || "'`".contains(c) => Ok(Act::SetMark(c)),
+            c if c.is_ascii_alphabetic() || "'`".contains(c) => Ok(Act::SetMark(c)),
             _ => Err(Fail::Invalid),
         },
         'q' => match r.take_char()? {
@@ -549,7 +549,7 @@ fn motion(r: &mut Reader, k: Key) -> Result<Option<Motion>, Fail> {
         Key::Char('*') => Star { forward: true },
         Key::Char('#') => Star { forward: false },
         Key::Char(c @ ('\'' | '`')) => match r.take_char()? {
-            name if name.is_ascii_lowercase() || "'`.^<>".contains(name) => Mark {
+            name if name.is_ascii_alphabetic() || "'`.^<>".contains(name) => Mark {
                 name,
                 exact: c == '`',
             },

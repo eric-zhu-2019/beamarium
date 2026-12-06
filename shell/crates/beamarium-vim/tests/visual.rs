@@ -148,6 +148,7 @@ fn our_own_selection_is_not_mistaken_for_a_mouse_move() {
     let mut e = ed("a|bcd");
     e.keys("vl");
     let view = beamarium_vim::View {
+        buffer: beamarium_vim::Buf::default(),
         text: &e.text,
         cursor: e.cursor,
         selection: e.selection.clone(),

@@ -112,6 +112,7 @@ fn highlights_cover_matches_in_the_visible_rows_until_noh() {
     e.rows = 1..3;
     e.keys("/ab<CR>");
     let view = beamarium_vim::View {
+        buffer: beamarium_vim::Buf::default(),
         text: &e.text,
         cursor: e.cursor,
         selection: e.selection.clone(),
@@ -120,6 +121,7 @@ fn highlights_cover_matches_in_the_visible_rows_until_noh() {
     assert_eq!(e.vim.search_highlights(&view), vec![4..6, 7..9]);
     e.keys(":noh<CR>");
     let view = beamarium_vim::View {
+        buffer: beamarium_vim::Buf::default(),
         text: &e.text,
         cursor: 0,
         selection: 0..0,
@@ -128,6 +130,7 @@ fn highlights_cover_matches_in_the_visible_rows_until_noh() {
     assert!(e.vim.search_highlights(&view).is_empty());
     e.keys("n");
     let view = beamarium_vim::View {
+        buffer: beamarium_vim::Buf::default(),
         text: &e.text,
         cursor: 0,
         selection: 0..0,

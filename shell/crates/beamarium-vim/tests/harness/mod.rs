@@ -95,6 +95,7 @@ impl Ed {
     pub fn key(&mut self, k: Key) -> beamarium_vim::Outcome {
         self.vim.set_clipboard(self.clipboard.clone());
         let view = View {
+            buffer: beamarium_vim::Buf::default(),
             text: &self.text,
             cursor: self.cursor,
             selection: self.selection.clone(),
@@ -130,6 +131,7 @@ impl Ed {
 
     fn editor_moved(&mut self) {
         let view = View {
+            buffer: beamarium_vim::Buf::default(),
             text: &self.text,
             cursor: self.cursor,
             selection: self.selection.clone(),

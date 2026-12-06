@@ -39,8 +39,14 @@ pub enum Mode {
     VisualLine,
 }
 
+/// Which file a view shows. The app picks the numbers; the engine only compares them, so
+/// marks and jumps know which file they belong to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Buf(pub u64);
+
 /// What the editor shows right now. Offsets are byte offsets into `text`.
 pub struct View<'a> {
+    pub buffer: Buf,
     pub text: &'a Rope,
     pub cursor: usize,
     /// The editor's selection; empty means none.
@@ -89,6 +95,14 @@ pub enum Effect {
     Reveal {
         row: usize,
         at: RevealAt,
+    },
+    /// Show file `buf` with the cursor on `line` at byte `off`, clamped to the text there,
+    /// or at the line's first non-blank when `off` is `None`. Ctrl-o, Ctrl-i, and
+    /// uppercase marks ask for it when the spot is in another file.
+    Goto {
+        buf: Buf,
+        line: usize,
+        off: Option<usize>,
     },
     Bell,
 }
@@ -187,6 +201,7 @@ struct Subst {
 /// A spot that survives edits elsewhere well enough: a line and a byte offset into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pos {
+    buf: Buf,
     line: usize,
     off: usize,
 }
@@ -212,12 +227,18 @@ pub struct Vim {
     session: Option<Session>,
     anchor: usize,
     head: usize,
-    last_visual: Option<(Mode, usize, usize)>,
+    last_visual: Option<(Buf, Mode, usize, usize)>,
     /// The selection last sent with `Effect::Select`, to tell our own selection apart from
     /// one the editor made.
     shown: Option<Range<usize>>,
-    marks: HashMap<char, Pos>,
+    /// The file the last view showed.
+    buf: Buf,
+    /// Uppercase marks are global and keyed by `None`; the rest belong to one file.
+    marks: HashMap<(Option<Buf>, char), Pos>,
     jumps: Vec<Pos>,
+    /// The file a `Goto` the engine asked for will show, so the switch is not noted as a
+    /// new jump.
+    going_to: Option<Buf>,
     /// Where Ctrl-o and Ctrl-i are in `jumps`; `jumps.len()` when not walking it.
     jump_at: usize,
     recording: Option<(char, Vec<Key>)>,
@@ -315,7 +336,9 @@ impl Vim {
             head: 0,
             last_visual: None,
             shown: None,
+            buf: Buf::default(),
             marks: HashMap::new(),
+            going_to: None,
             jumps: Vec::new(),
             jump_at: 0,
             recording: None,
@@ -345,7 +368,19 @@ impl Vim {
         self.clipboard = text;
     }
 
+    /// The app calls this when another file is about to be shown, with the view being left
+    /// and the file coming, so Ctrl-o can come back. A switch the engine asked for with
+    /// [`Effect::Goto`] is not a new jump.
+    pub fn switching_file(&mut self, from: &View, to: Buf) {
+        if self.going_to.take() == Some(to) || from.buffer == to {
+            return;
+        }
+        self.buf = from.buffer;
+        self.push_jump(from.text, from.cursor.min(from.text.len()));
+    }
+
     pub fn handle(&mut self, key: Key, view: &View) -> Outcome {
+        self.buf = view.buffer;
         let commanding = self.command_line.is_none()
             && self.pending.is_empty()
             && matches!(self.mode, Mode::Normal | Mode::Visual | Mode::VisualLine);
@@ -406,6 +441,7 @@ impl Vim {
     /// The editor moved the cursor by itself (mouse click, go to definition). The app calls
     /// this only for those moves, not after applying the engine's own effects.
     pub fn cursor_moved(&mut self, view: &View) -> Option<Effect> {
+        self.buf = view.buffer;
         self.want_col = None;
         let clamped = view.text.on_char(view.cursor.min(view.text.len()));
         match self.mode {
@@ -635,7 +671,7 @@ impl Vim {
         let mut effects = Vec::new();
         if let Some(d) = ctx.dirty {
             let pos = self.pos(&ctx.text, d.start);
-            self.marks.insert('.', pos);
+            self.set_mark('.', pos);
             let text = ctx.text.string(d.start..d.new_end);
             effects.push(Effect::Edit {
                 range: d.start..d.old_end,
@@ -684,7 +720,7 @@ impl Vim {
 
     fn leave_visual(&mut self) {
         if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
-            self.last_visual = Some((self.mode, self.anchor, self.head));
+            self.last_visual = Some((self.buf, self.mode, self.anchor, self.head));
             self.mode = Mode::Normal;
             self.shown = None;
         }

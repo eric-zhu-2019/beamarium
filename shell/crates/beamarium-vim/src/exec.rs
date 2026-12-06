@@ -4,7 +4,7 @@ use crate::motion::{Kind, Span, change_word_end};
 use crate::parse::{Act, Cmd, InsertAt, Motion, Op, Target};
 use crate::text::{Class, Text, class};
 use crate::{
-    Change, CommandLine, Ctx, Effect, Ex, Key, Mode, Pos, Register, RevealAt, Search, Session,
+    Buf, Change, CommandLine, Ctx, Effect, Ex, Key, Mode, Pos, Register, RevealAt, Search, Session,
     Subst, View, Vim, search,
 };
 
@@ -15,6 +15,14 @@ impl Vim {
         match cmd.act {
             Act::Move(m) => {
                 change = false;
+                if let Motion::Mark { name, exact } = m
+                    && let Some(p) = self.get_mark(name)
+                    && p.buf != self.buf
+                {
+                    self.push_jump(&ctx.text, ctx.cursor);
+                    self.goto(ctx, p, exact);
+                    return;
+                }
                 match self.motion(ctx, m, cmd.count, false) {
                     Some((p, _)) => {
                         if m.is_jump() {
@@ -80,8 +88,8 @@ impl Vim {
             }
             Act::Reselect => {
                 change = false;
-                match self.last_visual {
-                    Some((mode, a, h)) => {
+                match self.last_visual.filter(|v| v.0 == self.buf) {
+                    Some((_, mode, a, h)) => {
                         self.mode = mode;
                         self.anchor = a.min(ctx.text.len());
                         ctx.cursor = h.min(ctx.text.len());
@@ -119,8 +127,7 @@ impl Vim {
             Act::SetMark(c) => {
                 change = false;
                 let pos = self.pos(&ctx.text, ctx.cursor);
-                let name = if c == '`' { '\'' } else { c };
-                self.marks.insert(name, pos);
+                self.set_mark(c, pos);
             }
             Act::Record(c) => {
                 change = false;
@@ -145,6 +152,9 @@ impl Vim {
             }
             Act::Ide(ide) => {
                 change = false;
+                if ide == crate::Ide::Definition {
+                    self.push_jump(&ctx.text, ctx.cursor);
+                }
                 ctx.effects.push(Effect::Ide(ide));
             }
             Act::SelectObject { .. }
@@ -592,7 +602,7 @@ impl Vim {
             InsertAt::Below => open_line(ctx, true),
             InsertAt::Above => open_line(ctx, false),
             InsertAt::LastInsert => {
-                if let Some(p) = self.marks.get(&'^').copied() {
+                if let Some(p) = self.get_mark('^') {
                     ctx.cursor = self.resolve(t, p);
                 }
             }
@@ -622,9 +632,9 @@ impl Vim {
             }
         }
         let here = self.pos(&ctx.text, ctx.cursor);
-        self.marks.insert('^', here);
+        self.set_mark('^', here);
         if !s.keys.is_empty() {
-            self.marks.insert('.', here);
+            self.set_mark('.', here);
         }
         if ctx.cursor > ctx.text.line_start(ctx.text.line_of(ctx.cursor)) {
             ctx.cursor = ctx.text.prev(ctx.cursor);
@@ -964,6 +974,7 @@ impl Vim {
     fn play_key(&mut self, ctx: &mut Ctx, k: Key) -> bool {
         let text = ctx.text.clone();
         let view = View {
+            buffer: self.buf,
             text: &text,
             cursor: ctx.cursor,
             selection: self.shown.clone().unwrap_or(ctx.cursor..ctx.cursor),
@@ -1024,35 +1035,56 @@ impl Vim {
     pub(crate) fn pos(&self, t: &Rope, at: usize) -> Pos {
         let line = t.line_of(at);
         Pos {
+            buf: self.buf,
             line,
             off: at - t.line_start(line),
         }
     }
 
+    /// Where `p` is in `t`, the text of the file it belongs to.
     pub(crate) fn resolve(&self, t: &Rope, p: Pos) -> usize {
         let l = p.line.min(t.last_line());
         let at = (t.line_start(l) + p.off).min(t.line_end(l));
         t.floor_char_boundary(at)
     }
 
-    /// Where mark `name` is now, if it is set.
-    pub(crate) fn mark(&self, t: &Rope, name: char) -> Option<usize> {
+    fn mark_key(&self, name: char) -> (Option<Buf>, char) {
         let name = if name == '`' { '\'' } else { name };
+        let buf = (!name.is_ascii_uppercase()).then_some(self.buf);
+        (buf, name)
+    }
+
+    pub(crate) fn set_mark(&mut self, name: char, p: Pos) {
+        self.marks.insert(self.mark_key(name), p);
+    }
+
+    pub(crate) fn get_mark(&self, name: char) -> Option<Pos> {
+        self.marks.get(&self.mark_key(name)).copied()
+    }
+
+    /// Where mark `name` is now in this file, if it is set here.
+    pub(crate) fn mark(&self, t: &Rope, name: char) -> Option<usize> {
         match name {
             '<' | '>' => {
-                let (_, a, h) = self.last_visual?;
+                let (buf, _, a, h) = self.last_visual?;
+                if buf != self.buf {
+                    return None;
+                }
                 let p = if name == '<' { a.min(h) } else { a.max(h) };
                 Some(p.min(t.len()))
             }
-            _ => Some(self.resolve(t, *self.marks.get(&name)?)),
+            _ => {
+                let p = self.get_mark(name).filter(|p| p.buf == self.buf)?;
+                Some(self.resolve(t, p))
+            }
         }
     }
 
     /// Before a jump: remember where it started, for `''` and Ctrl-o.
     pub(crate) fn push_jump(&mut self, t: &Rope, from: usize) {
         let p = self.pos(t, from);
-        self.marks.insert('\'', p);
-        self.jumps.retain(|j| j.line != p.line);
+        self.set_mark('\'', p);
+        self.jumps.retain(|j| (j.buf, j.line) != (p.buf, p.line));
         self.jumps.push(p);
         if self.jumps.len() > 100 {
             self.jumps.remove(0);
@@ -1060,10 +1092,30 @@ impl Vim {
         self.jump_at = self.jumps.len();
     }
 
+    /// Moves to `p`, asking the app to show its file when it is another one.
+    fn goto(&mut self, ctx: &mut Ctx, p: Pos, exact: bool) {
+        if p.buf == self.buf {
+            let at = self.resolve(&ctx.text, p);
+            ctx.cursor = if exact {
+                at
+            } else {
+                ctx.text.first_nonblank(ctx.text.line_of(at))
+            };
+        } else {
+            self.going_to = Some(p.buf);
+            ctx.effects.push(Effect::Goto {
+                buf: p.buf,
+                line: p.line,
+                off: exact.then_some(p.off),
+            });
+        }
+    }
+
     fn walk_jumps(&mut self, ctx: &mut Ctx, back: bool, n: usize) {
         if back && self.jump_at >= self.jumps.len() {
             let here = self.pos(&ctx.text, ctx.cursor);
-            self.jumps.retain(|j| j.line != here.line);
+            self.jumps
+                .retain(|j| (j.buf, j.line) != (here.buf, here.line));
             self.jumps.push(here);
             self.jump_at = self.jumps.len() - 1;
         }
@@ -1075,7 +1127,7 @@ impl Vim {
         match to {
             Some(i) => {
                 self.jump_at = i;
-                ctx.cursor = self.resolve(&ctx.text, self.jumps[i]);
+                self.goto(ctx, self.jumps[i], true);
             }
             None => ctx.bell(),
         }

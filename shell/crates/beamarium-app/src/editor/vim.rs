@@ -2,9 +2,10 @@
 //! through the buffer store like any other, so servers and saves see them.
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use beamarium_buffers::{Edit, Origin};
-use beamarium_vim::{Effect, Ex, Ide, Key, Mode, Options, RevealAt, View, Vim};
+use beamarium_vim::{Buf, Effect, Ex, Ide, Key, Mode, Options, RevealAt, View, Vim};
 use gpui::Focusable as _;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, EntityId, Hsla, Keystroke, SharedString, Window,
@@ -16,7 +17,7 @@ use gpui_component::input::{
     Redo, ShowHover, ToggleCodeActions, Undo,
 };
 
-use super::EditorPane;
+use super::{EditorPane, Spot};
 use crate::appearance::Prefs;
 
 /// The engine and what the pane last showed of it.
@@ -28,6 +29,9 @@ pub struct VimLayer {
     /// for. Keys that come before the editor lays out again start from that row, not from
     /// the old frame, unless something else has scrolled since.
     scrolled: Option<(usize, f64, f64)>,
+    /// The files vim has seen; a file's [`Buf`] is its index here, so marks and jumps
+    /// outlive its tab.
+    files: Vec<PathBuf>,
 }
 
 impl VimLayer {
@@ -36,7 +40,19 @@ impl VimLayer {
             engine: Vim::new(options(cx)),
             highlights: None,
             scrolled: None,
+            files: Vec::new(),
         }
+    }
+
+    fn buf(&mut self, path: &Path) -> Buf {
+        let ix = match self.files.iter().position(|p| p == path) {
+            Some(ix) => ix,
+            None => {
+                self.files.push(path.to_path_buf());
+                self.files.len() - 1
+            }
+        };
+        Buf(ix as u64)
     }
 
     /// The rows on screen, counting a scroll vim made that no frame has shown yet.
@@ -60,6 +76,7 @@ impl VimLayer {
             let s = state.read(cx);
             let text = s.text().clone();
             self.engine.search_highlights(&View {
+                buffer: Buf::default(),
                 text: &text,
                 cursor: s.cursor(),
                 selection: s.selected_range(),
@@ -200,7 +217,10 @@ impl EditorPane {
         let Some(key) = key(keystroke) else {
             return false;
         };
-        let Some(state) = self.active_state().cloned() else {
+        let (Some(state), Some(path)) = (
+            self.active_state().cloned(),
+            self.active_path().map(Path::to_path_buf),
+        ) else {
             return false;
         };
         if !state.read(cx).focus_handle(cx).is_focused(window) {
@@ -209,6 +229,7 @@ impl EditorPane {
         let Some(layer) = self.vim.as_mut() else {
             return false;
         };
+        let buffer = layer.buf(&path);
         // An open completion menu keeps its own keys; Esc closes it and a second Esc
         // leaves insert mode.
         let menu_open = state.read(cx).completion_menu_state().open;
@@ -226,6 +247,7 @@ impl EditorPane {
         let outcome = layer.engine.handle(
             key,
             &View {
+                buffer,
                 text: &text,
                 cursor,
                 selection,
@@ -252,14 +274,19 @@ impl EditorPane {
 
     /// After a click moved the cursor, keeps it on a character in normal mode.
     pub fn vim_cursor_moved(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self.active_state().cloned() else {
+        let (Some(state), Some(path)) = (
+            self.active_state().cloned(),
+            self.active_path().map(Path::to_path_buf),
+        ) else {
             return;
         };
         let Some(layer) = self.vim.as_mut() else {
             return;
         };
+        let buffer = layer.buf(&path);
         let (text, cursor, selection, visible_rows) = view(state.read(cx), layer);
         let effect = layer.engine.cursor_moved(&View {
+            buffer,
             text: &text,
             cursor,
             selection,
@@ -269,6 +296,32 @@ impl EditorPane {
             state.update(cx, |s, cx| s.set_selected_range(at..at, cx));
         }
         cx.notify();
+    }
+
+    /// Before the tab showing `to` takes over, so Ctrl-o can come back to where the
+    /// current one was left.
+    pub(super) fn vim_switching_file(&mut self, to: &Path, cx: &App) {
+        let (Some(state), Some(path)) = (
+            self.active_state().cloned(),
+            self.active_path().map(Path::to_path_buf),
+        ) else {
+            return;
+        };
+        let Some(layer) = self.vim.as_mut() else {
+            return;
+        };
+        let (from, to) = (layer.buf(&path), layer.buf(to));
+        let (text, cursor, selection, visible_rows) = view(state.read(cx), layer);
+        layer.engine.switching_file(
+            &View {
+                buffer: from,
+                text: &text,
+                cursor,
+                selection,
+                visible_rows,
+            },
+            to,
+        );
     }
 
     fn vim_effects(
@@ -313,6 +366,26 @@ impl EditorPane {
                         let rows = layer.rows(state.read(cx));
                         layer.scrolled = state.update(cx, |s, cx| reveal(s, rows, row, at, cx));
                     }
+                }
+                Effect::Goto { buf, line, off } => {
+                    let Some(path) = self.vim.as_ref().and_then(|l| l.files.get(buf.0 as usize))
+                    else {
+                        continue;
+                    };
+                    let path = path.clone();
+                    let spot = Spot::Line { line, off };
+                    match self.tabs.iter().position(|t| t.path == path) {
+                        Some(ix) => {
+                            self.activate(ix, window, cx);
+                            self.place_cursor(ix, spot, window, cx);
+                        }
+                        None => {
+                            self.reveal = Some((path.clone(), spot));
+                            self.open(path, window, cx);
+                        }
+                    }
+                    // The rest of the effects were for the file left.
+                    break;
                 }
                 Effect::Bell => {}
             }
@@ -394,6 +467,25 @@ impl EditorPane {
     fn set_notice(&mut self, text: String) {
         self.notice = Some((SharedString::from(text), std::time::Instant::now()));
     }
+}
+
+/// The byte offset of `off` into `line`, or of its first non-blank, clamped to the text.
+pub(super) fn line_offset(
+    text: &beamarium_buffers::Rope,
+    line: usize,
+    off: Option<usize>,
+) -> usize {
+    use gpui_component::input::RopeExt as _;
+    let line = line.min(text.lines_len().saturating_sub(1));
+    let start = text.line_start_offset(line);
+    let content = text.slice_line(line).to_string();
+    let content = content.trim_end_matches(['\n', '\r']);
+    let off = off.unwrap_or(content.len() - content.trim_start().len());
+    let mut at = off.min(content.len());
+    while !content.is_char_boundary(at) {
+        at -= 1;
+    }
+    start + at
 }
 
 /// Scrolls so buffer line `row` sits at the top, middle, or bottom of the view, moving by

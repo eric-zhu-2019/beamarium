@@ -202,6 +202,17 @@ pub struct Saved {
 
 impl gpui::EventEmitter<Saved> for EditorPane {}
 
+/// A place in a file that may not be open yet.
+#[derive(Clone, Copy)]
+enum Spot {
+    Lsp(lsp_types::Position),
+    /// A byte offset into a line, or its first non-blank when `None`.
+    Line {
+        line: usize,
+        off: Option<usize>,
+    },
+}
+
 pub struct EditorPane {
     pub store: BufferStore,
     tabs: Vec<Tab>,
@@ -217,8 +228,9 @@ pub struct EditorPane {
     pub diagnostics: DiagnosticStore,
     /// Files each project's last build reported problems in, so its next build clears them.
     build_files: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-    /// Where to put the cursor once a file being opened for a definition shows.
-    reveal: Option<(PathBuf, lsp_types::Position)>,
+    /// Where to put the cursor once a file being opened for a definition or a vim jump
+    /// shows.
+    reveal: Option<(PathBuf, Spot)>,
     /// Why the last open failed. It has no buffer to belong to, so it shows until the next
     /// tab change. Save and reload errors belong to their buffer.
     open_error: Option<SharedString>,
@@ -607,24 +619,21 @@ impl EditorPane {
         match self.tabs.iter().position(|t| t.path == path) {
             Some(ix) => {
                 self.activate(ix, window, cx);
-                self.place_cursor(ix, at, window, cx);
+                self.place_cursor(ix, Spot::Lsp(at), window, cx);
             }
             None => {
-                self.reveal = Some((path.clone(), at));
+                self.reveal = Some((path.clone(), Spot::Lsp(at)));
                 self.open(path, window, cx);
             }
         }
     }
 
-    fn place_cursor(
-        &self,
-        ix: usize,
-        at: lsp_types::Position,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn place_cursor(&self, ix: usize, at: Spot, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs[ix].state.update(cx, |state, cx| {
-            let offset = position::from_lsp(state.text(), at);
+            let offset = match at {
+                Spot::Lsp(at) => position::from_lsp(state.text(), at),
+                Spot::Line { line, off } => vim::line_offset(state.text(), line, off),
+            };
             let shown = state.text().offset_to_position(offset);
             state.set_cursor_position(shown, window, cx);
         });
@@ -777,6 +786,7 @@ impl EditorPane {
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.active != Some(ix) {
             self.open_error = None;
+            self.vim_switching_file(&self.tabs[ix].path.clone(), cx);
         }
         self.active = Some(ix);
         self.tabs[ix]
