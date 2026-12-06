@@ -862,7 +862,20 @@ fn main() {
             .expect("open the workspace window");
         let workspace = workspace.expect("the window builder ran");
         let editor = workspace.read(cx).editor.clone();
-        let _ = window.update(cx, |_, window, cx| appearance::sync_window(window, cx));
+        let _ = window.update(cx, |_, window, cx| {
+            appearance::sync_window(window, cx);
+            editor.update(cx, |pane, cx| pane.prefs_changed(window, cx));
+        });
+        let vim_editor = editor.clone();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let took = vim_editor.update(cx, |pane, cx| {
+                pane.vim_keystroke(&event.keystroke, window, cx)
+            });
+            if took {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         cx.observe_global::<appearance::Prefs>(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
                 appearance::sync_window(window, cx);

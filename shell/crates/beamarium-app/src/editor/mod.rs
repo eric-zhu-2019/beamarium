@@ -13,6 +13,7 @@ pub mod completion;
 pub mod goto;
 pub mod hover;
 pub mod languages;
+pub mod vim;
 pub mod watch;
 
 use beamarium_app::preferences::EditorPrefs;
@@ -235,6 +236,8 @@ pub struct EditorPane {
     pub perf: Perf,
     /// Painted bounds of the conflict banner's buttons, for automation.
     regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
+    /// Vim mode, while the preferences turn it on.
+    pub vim: Option<vim::VimLayer>,
 }
 
 /// Sets the options an editor takes from the preferences. Fonts come from the theme.
@@ -259,6 +262,7 @@ fn apply_prefs(
 impl EditorPane {
     /// Carries changed preferences into every open editor.
     pub fn prefs_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vim_prefs_changed(cx);
         let prefs = Prefs::get(cx).editor.clone();
         for tab in &self.tabs {
             tab.state
@@ -287,6 +291,7 @@ impl EditorPane {
             notice: None,
             perf: Perf::default(),
             regions,
+            vim: None,
         }
     }
 
@@ -1157,11 +1162,55 @@ impl Render for EditorPane {
                 // The element sets the state's read-only flag on every paint, so the lock
                 // set when the file opened lasts only if the element carries it too.
                 let locked = self.locked.contains(&path);
+                let vim_on = self.vim.is_some();
+                let pane = entity.clone();
                 div()
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .capture_any_mouse_down(go_to_definition_on_first_click(state.clone()))
+                    .when(vim_on, |d| {
+                        d.on_mouse_up(
+                            gpui::MouseButton::Left,
+                            cx.listener(|pane, _, _, cx| pane.vim_cursor_moved(cx)),
+                        )
+                    })
                     .child(Editor::new(&state).readonly(locked).h_full())
+                    .when(vim_on, |d| {
+                        d.child(
+                            canvas(
+                                |_, _, _| {},
+                                move |_, _, window, cx| pane.read(cx).paint_vim_cursor(window, cx),
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                    })
+            }))
+            .children(self.vim.as_ref().map(|layer| {
+                // The engine's status names the mode too; the bar shows the mode itself.
+                let status = Some(layer.status()).filter(|s| !s.starts_with("--"));
+                let mode = match layer.mode() {
+                    beamarium_vim::Mode::Normal => "NORMAL",
+                    beamarium_vim::Mode::Insert => "INSERT",
+                    beamarium_vim::Mode::Replace => "REPLACE",
+                    beamarium_vim::Mode::Visual => "VISUAL",
+                    beamarium_vim::Mode::VisualLine => "V-LINE",
+                };
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap_3()
+                    .px_3()
+                    .py_0p5()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().text_color(cx.theme().foreground).child(mode))
+                    .children(status)
             }))
             .child(
                 // Painted after the editor in the same frame, so it times what the user sees.

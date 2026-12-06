@@ -19,6 +19,7 @@ beamarium-servers.workspace = true
 beamarium-lsp.workspace = true
 beamarium-buffers.workspace = true
 beamarium-diagrams.workspace = true
+beamarium-vim = { path = "../beamarium-vim" }
 gpui.workspace = true
 gpui-platform.workspace = true
 gpui-component = { workspace = true, features = ["tree-sitter-elixir"] }

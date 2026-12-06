@@ -474,6 +474,7 @@ dependencies = [
  "beamarium-lsp",
  "beamarium-protocol",
  "beamarium-servers",
+ "beamarium-vim",
  "futures",
  "gpui-component",
  "gpui-pre",

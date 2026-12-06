@@ -156,6 +156,28 @@ pub fn sections(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
         ],
         cx,
     ));
+    out.push(heading("Vim", cx));
+    out.push(card(
+        ws,
+        "settings_vim",
+        vec![
+            row(
+                "Vim mode",
+                switch("vim-enabled", "vim.enabled", prefs.vim.enabled),
+                cx,
+            ),
+            row(
+                "System clipboard",
+                switch(
+                    "vim-clipboard",
+                    "vim.system_clipboard",
+                    prefs.vim.system_clipboard,
+                ),
+                cx,
+            ),
+        ],
+        cx,
+    ));
     out
 }
 

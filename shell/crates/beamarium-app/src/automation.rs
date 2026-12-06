@@ -899,10 +899,17 @@ fn editor(ws: &Workspace, window: &Window, cx: &App) -> serde_json::Value {
         });
         let menu = state.completion_menu_state();
         let cursor = state.cursor_position();
+        let selection = state.selected_range();
         json!({
             "len": text.len(),
+            "text": if text.len() <= 4096 { Some(text.to_string()) } else { None },
             "focused": state.focus_handle(cx).is_focused(window),
             "cursor": [cursor.line, cursor.character],
+            "selection": [selection.start, selection.end],
+            "vim": pane.vim.as_ref().map(|v| json!({
+                "mode": format!("{:?}", v.mode()),
+                "status": v.status(),
+            })),
             "diagnostics": diagnostics,
             "hover": hover,
             "completion": {
@@ -967,15 +974,22 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
         const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
     }
 
-    if keystroke.modifiers != Modifiers::default() {
-        return Err("post-key takes a key without modifiers".into());
+    let shift = keystroke.modifiers.shift;
+    let unshifted = Modifiers {
+        shift: false,
+        ..keystroke.modifiers
+    };
+    if unshifted != Modifiers::default() {
+        return Err("post-key takes a key with at most shift".into());
     }
     let (chars, code): (String, u16) = match keystroke.key.as_str() {
+        "escape" => ("\u{1b}".into(), 53),
         "enter" => ("\r".into(), 36),
         "backspace" => ("\u{7f}".into(), 51),
         "tab" => ("\t".into(), 48),
         "space" => (" ".into(), 49),
-        key if key.chars().count() == 1 => (key.into(), 0),
+        key if key.chars().count() == 1 && shift => (shifted(key), key_code(key)),
+        key if key.chars().count() == 1 => (key.into(), key_code(key)),
         key => return Err(format!("post-key cannot post {key:?}")),
     };
     let number = window_number(window)?;
@@ -1011,7 +1025,8 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
                 class!(NSEvent),
                 keyEventWithType: kind,
                 location: Point { x: 0.0, y: 0.0 },
-                modifierFlags: 0u64,
+                // NSEventModifierFlagShift.
+                modifierFlags: if shift { 1u64 << 17 } else { 0 },
                 timestamp: now,
                 windowNumber: number,
                 context: std::ptr::null_mut::<AnyObject>(),
@@ -1028,6 +1043,27 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The US-layout virtual key code AppKit reports for a character, which gpui reads to name
+/// the key. Characters without a key of their own keep 0.
+fn key_code(key: &str) -> u16 {
+    const KEYS: &str = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.";
+    let c = key.chars().next().unwrap_or('\0').to_ascii_lowercase();
+    match c {
+        '`' => 50,
+        c => KEYS.find(c).map_or(0, |i| i as u16),
+    }
+}
+
+/// What shift types on a US layout.
+fn shifted(key: &str) -> String {
+    const PLAIN: &str = "`1234567890-=[]\\;',./";
+    const SHIFT: &str = "~!@#$%^&*()_+{}|:\"<>?";
+    match PLAIN.find(key) {
+        Some(i) => SHIFT[i..].chars().next().unwrap_or_default().to_string(),
+        None => key.to_uppercase(),
+    }
 }
 
 /// The CGWindowID that `screencapture -l` takes, which AppKit calls the window number.
