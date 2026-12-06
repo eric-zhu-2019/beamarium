@@ -39,7 +39,7 @@ fn dd_with_counts_and_at_the_end() {
     assert_eq!(run("a\nb\n|c", "dd"), "a\n|b");
     assert_eq!(run("|a\nb\nc", "2dd"), "|c");
     assert_eq!(run("|a\nb\nc", "9dd"), "|");
-    assert_eq!(run("a\n|b\n", "dd"), "a\n|");
+    assert_eq!(run("a\n|b\n", "dd"), "|a\n");
     assert_eq!(run("a\n|  b\n  c", "dd"), "a\n  |c");
 }
 

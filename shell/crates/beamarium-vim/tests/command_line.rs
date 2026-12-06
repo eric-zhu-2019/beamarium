@@ -18,8 +18,8 @@ fn ex_commands() {
     assert_eq!(ex(":x<CR>"), vec![Effect::Ex(Ex::WriteQuit)]);
     assert_eq!(ex(":noh<CR>"), vec![Effect::Ex(Ex::NoHighlight)]);
     assert_eq!(
-        ex(":%s/a/b<CR>"),
-        vec![Effect::Ex(Ex::Unknown("%s/a/b".into()))]
+        ex(":frob<CR>"),
+        vec![Effect::Ex(Ex::Unknown("frob".into()))]
     );
     assert_eq!(ex(": w <CR>"), vec![Effect::Ex(Ex::Write)]);
 }

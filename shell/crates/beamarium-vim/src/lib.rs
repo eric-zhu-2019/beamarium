@@ -83,12 +83,21 @@ pub enum Effect {
         system: bool,
     },
     Ex(Ex),
+    /// An editor feature vim keys stand for: `gd`, `K`, `gra`.
+    Ide(Ide),
     /// Scroll so `row` sits at the top, center, or bottom of the viewport.
     Reveal {
         row: usize,
         at: RevealAt,
     },
     Bell,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ide {
+    Definition,
+    Hover,
+    CodeActions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +125,10 @@ pub struct Options {
     pub system_clipboard: bool,
     /// Columns that `>` and `<` shift by.
     pub shift_width: usize,
+    /// Lines kept between the cursor and the top or bottom of the view by `H`, `L`,
+    /// Ctrl-e and Ctrl-y (vim's `scrolloff`). Match the editor's own margin, or it scrolls
+    /// back to make room.
+    pub scroll_off: usize,
 }
 
 impl Default for Options {
@@ -123,6 +136,7 @@ impl Default for Options {
         Options {
             system_clipboard: false,
             shift_width: 2,
+            scroll_off: 0,
         }
     }
 }
@@ -162,6 +176,21 @@ struct Search {
     case_sensitive: bool,
 }
 
+/// The last `:s`, for `&` and `:&&`.
+#[derive(Clone)]
+struct Subst {
+    search: Search,
+    replace: String,
+    global: bool,
+}
+
+/// A spot that survives edits elsewhere well enough: a line and a byte offset into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pos {
+    line: usize,
+    off: usize,
+}
+
 struct CommandLine {
     prompt: char,
     text: String,
@@ -187,6 +216,21 @@ pub struct Vim {
     /// The selection last sent with `Effect::Select`, to tell our own selection apart from
     /// one the editor made.
     shown: Option<Range<usize>>,
+    marks: HashMap<char, Pos>,
+    jumps: Vec<Pos>,
+    /// Where Ctrl-o and Ctrl-i are in `jumps`; `jumps.len()` when not walking it.
+    jump_at: usize,
+    recording: Option<(char, Vec<Key>)>,
+    macros: HashMap<char, Vec<Key>>,
+    last_macro: Option<char>,
+    /// How deep `@` replays are nested, so a macro that calls itself stops.
+    playing: usize,
+    last_ex: Option<String>,
+    last_subst: Option<Subst>,
+    /// Insert-mode Ctrl-o: one Normal command, then back to Insert.
+    one_shot: bool,
+    /// Insert-mode Ctrl-r: the next key names a register to insert.
+    insert_register: bool,
 }
 
 /// One command's work: a scratch copy of the text that edits apply to, and the effects to
@@ -271,7 +315,23 @@ impl Vim {
             head: 0,
             last_visual: None,
             shown: None,
+            marks: HashMap::new(),
+            jumps: Vec::new(),
+            jump_at: 0,
+            recording: None,
+            macros: HashMap::new(),
+            last_macro: None,
+            playing: 0,
+            last_ex: None,
+            last_subst: None,
+            one_shot: false,
+            insert_register: false,
         }
+    }
+
+    /// The register a macro is being recorded into.
+    pub fn recording(&self) -> Option<char> {
+        self.recording.as_ref().map(|(r, _)| *r)
     }
 
     pub fn mode(&self) -> Mode {
@@ -286,6 +346,30 @@ impl Vim {
     }
 
     pub fn handle(&mut self, key: Key, view: &View) -> Outcome {
+        let commanding = self.command_line.is_none()
+            && self.pending.is_empty()
+            && matches!(self.mode, Mode::Normal | Mode::Visual | Mode::VisualLine);
+        if commanding
+            && key == Key::Char('q')
+            && self.playing == 0
+            && let Some((reg, keys)) = self.recording.take()
+        {
+            if reg.is_ascii_uppercase() {
+                let lower = reg.to_ascii_lowercase();
+                self.macros.entry(lower).or_default().extend(keys);
+            } else {
+                self.macros.insert(reg, keys);
+            }
+            return Outcome {
+                consumed: true,
+                effects: Vec::new(),
+            };
+        }
+        if self.playing == 0
+            && let Some((_, keys)) = &mut self.recording
+        {
+            keys.push(key);
+        }
         if self.command_line.is_some() {
             return self.command_line_key(key, view);
         }
@@ -300,6 +384,12 @@ impl Vim {
     pub fn status(&self) -> String {
         if let Some(c) = &self.command_line {
             return format!("{}{}", c.prompt, c.text);
+        }
+        if self.insert_register {
+            return "\"".into();
+        }
+        if self.one_shot && self.pending.is_empty() {
+            return "-- (insert) --".into();
         }
         if !self.pending.is_empty() {
             return self.pending.iter().map(key_label).collect();
@@ -353,7 +443,7 @@ impl Vim {
     fn command_key(&mut self, key: Key, view: &View) -> Outcome {
         let visual = self.mode != Mode::Normal;
         if let Key::Ctrl(c) = key {
-            let known = if visual { "dufb[c" } else { "dufbr[c" };
+            let known = if visual { "dufb[cey" } else { "dufbr[caxoiey" };
             if !known.contains(c) {
                 self.pending.clear();
                 return Outcome {
@@ -393,7 +483,20 @@ impl Vim {
         } else {
             self.run_normal(cmd, &mut ctx);
         }
+        self.end_one_shot();
         self.finish(ctx, view, visual)
+    }
+
+    /// After the one command Insert-mode Ctrl-o allows, typing goes on where it stopped.
+    fn end_one_shot(&mut self) {
+        if !self.one_shot || self.command_line.is_some() {
+            return;
+        }
+        self.one_shot = false;
+        if self.mode == Mode::Normal {
+            self.mode = Mode::Insert;
+            self.resume_session();
+        }
     }
 
     fn insert_key(&mut self, key: Key, view: &View) -> Outcome {
@@ -401,13 +504,52 @@ impl Vim {
             consumed: false,
             effects: Vec::new(),
         };
+        if self.insert_register {
+            self.insert_register = false;
+            let mut ctx = Ctx::new(view, view.cursor);
+            match key {
+                Key::Char(c) => self.insert_register_text(&mut ctx, c),
+                _ => {
+                    return Outcome {
+                        consumed: true,
+                        effects: Vec::new(),
+                    };
+                }
+            }
+            return self.finish(ctx, view, false);
+        }
         match key {
             Key::Esc | Key::Ctrl('[') | Key::Ctrl('c') => {
                 let mut ctx = Ctx::new(view, view.cursor);
                 self.end_session(&mut ctx);
                 self.finish(ctx, view, false)
             }
-            Key::Char(_) | Key::Enter | Key::Backspace | Key::Tab | Key::Ctrl('w' | 'u') => {
+            Key::Ctrl('o') => {
+                self.suspend_session();
+                self.mode = Mode::Normal;
+                self.one_shot = true;
+                Outcome {
+                    consumed: true,
+                    effects: Vec::new(),
+                }
+            }
+            Key::Ctrl('r') => {
+                self.insert_register = true;
+                Outcome {
+                    consumed: true,
+                    effects: Vec::new(),
+                }
+            }
+            Key::Ctrl(c @ ('w' | 'u' | 'h' | 't' | 'd')) => {
+                let key = if c == 'h' { Key::Backspace } else { key };
+                if let Some(s) = &mut self.session {
+                    s.keys.push(key);
+                }
+                let mut ctx = Ctx::new(view, view.cursor);
+                exec::type_key(&mut ctx, key, self.options.shift_width);
+                self.finish(ctx, view, false)
+            }
+            Key::Char(_) | Key::Enter | Key::Backspace | Key::Tab => {
                 if let Some(s) = &mut self.session {
                     s.keys.push(key);
                 }
@@ -471,6 +613,7 @@ impl Vim {
                 let visual = self.mode != Mode::Normal;
                 let mut ctx = Ctx::new(view, if visual { self.head } else { view.cursor });
                 self.run_command_line(line, &mut ctx);
+                self.end_one_shot();
                 return self.finish(ctx, view, visual);
             }
             _ => self.command_line = Some(line),
@@ -491,6 +634,8 @@ impl Vim {
         }
         let mut effects = Vec::new();
         if let Some(d) = ctx.dirty {
+            let pos = self.pos(&ctx.text, d.start);
+            self.marks.insert('.', pos);
             let text = ctx.text.string(d.start..d.new_end);
             effects.push(Effect::Edit {
                 range: d.start..d.old_end,

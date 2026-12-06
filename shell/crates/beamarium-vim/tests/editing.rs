@@ -103,7 +103,6 @@ fn insert_mode_lets_typing_reach_the_editor() {
         Key::Backspace,
         Key::Tab,
         Key::Left,
-        Key::Ctrl('w'),
     ] {
         assert!(!e.key(k).consumed, "{k:?}");
     }
@@ -228,9 +227,17 @@ fn empty_buffer() {
 
 #[test]
 fn trailing_newline_and_last_line() {
-    assert_eq!(run("a\n|b", "o<Esc>"), "a\nb\n|");
-    assert_eq!(run("a\n|b", "x"), "a\n|");
-    assert_eq!(run("|a\nb\n", "G"), "a\nb\n|");
+    // "a\nb\n" is two lines and a final line break, so the empty line `o` opened in a
+    // file without one is not a line to stay on.
+    assert_eq!(run("a\n|b", "o<Esc>"), "a\n|b\n");
+    assert_eq!(run("a\n|b\n", "o<Esc>"), "a\nb\n|\n");
+    assert_eq!(run("a\n|b", "x"), "|a\n");
+    assert_eq!(run("a\n|b\n", "x"), "a\n|\n");
+    assert_eq!(run("|a\nb\n", "G"), "a\n|b\n");
+    assert_eq!(run("|a\nb\n", "jj"), "a\n|b\n");
+    assert_eq!(run("a\n|b\n", "dd"), "|a\n");
+    assert_eq!(run("|a\nb\n", "yyjp"), "a\nb\n|a\n");
+    assert_eq!(run("|a\nb\n", "Gyyp"), "a\nb\n|b\n");
     assert_eq!(run("a\n|b", "ddp"), "a\n|b");
 }
 

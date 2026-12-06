@@ -1,7 +1,7 @@
 //! Turns the keys typed so far in Normal or Visual mode into a command, or says more keys
 //! are needed.
 
-use crate::{Key, RevealAt};
+use crate::{Ide, Key, RevealAt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Find {
@@ -40,7 +40,9 @@ pub(crate) enum Motion {
     FirstLine,
     LastLine,
     Find(Find, char),
-    RepeatFind { reverse: bool },
+    RepeatFind {
+        reverse: bool,
+    },
     Match,
     ParaFwd,
     ParaBack,
@@ -51,8 +53,39 @@ pub(crate) enum Motion {
     HalfUp,
     PageDown,
     PageUp,
-    SearchNext { reverse: bool },
-    Star { forward: bool },
+    SearchNext {
+        reverse: bool,
+    },
+    Star {
+        forward: bool,
+    },
+    /// `'a` goes to the line (linewise), `` `a `` to the exact spot.
+    Mark {
+        name: char,
+        exact: bool,
+    },
+    /// `g_`: the last non-blank char of the line.
+    LastNonBlank,
+}
+
+impl Motion {
+    /// Motions that leave a spot `''` and Ctrl-o come back to.
+    pub(crate) fn is_jump(self) -> bool {
+        matches!(
+            self,
+            Motion::FirstLine
+                | Motion::LastLine
+                | Motion::Match
+                | Motion::ParaFwd
+                | Motion::ParaBack
+                | Motion::ScreenTop
+                | Motion::ScreenMid
+                | Motion::ScreenBottom
+                | Motion::SearchNext { .. }
+                | Motion::Star { .. }
+                | Motion::Mark { .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,32 +129,75 @@ pub(crate) enum InsertAt {
     LineEnd,
     Below,
     Above,
+    /// `gi`: where Insert mode was last left.
+    LastInsert,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
     Move(Motion),
     Op(Op, Target),
-    Put { before: bool },
+    /// `gp`/`gP` (`after`) leave the cursor just past the new text.
+    Put {
+        before: bool,
+        after: bool,
+    },
     Insert(InsertAt),
     ReplaceMode,
     ReplaceChar(char),
     ToggleCase,
-    Join { spaces: bool },
+    Join {
+        spaces: bool,
+    },
     Undo,
     Redo,
     Repeat,
-    Visual { line: bool },
+    Visual {
+        line: bool,
+    },
     Reselect,
     Scroll(RevealAt),
     CommandLine(char),
     Cancel,
     // Visual mode only.
-    SelectObject { obj: Obj, around: bool },
-    VisualOp { op: Op, lines: bool },
+    SelectObject {
+        obj: Obj,
+        around: bool,
+    },
+    VisualOp {
+        op: Op,
+        lines: bool,
+    },
     VisualPut,
-    VisualJoin { spaces: bool },
+    VisualJoin {
+        spaces: bool,
+    },
     SwapEnds,
+    VisualReplace(char),
+    SetMark(char),
+    /// `q{reg}`: start recording a macro.
+    Record(char),
+    /// `@{reg}`; `@` replays the last one, `:` the last command line.
+    Play(char),
+    /// `Ctrl-a` / `Ctrl-x`: add the count to the number at or after the cursor.
+    Increment {
+        up: bool,
+    },
+    /// `Ctrl-o` / `Ctrl-i`: walk the jump list.
+    Jump {
+        back: bool,
+    },
+    /// `Ctrl-e` / `Ctrl-y`: scroll the view by lines.
+    ScrollLines {
+        down: bool,
+    },
+    /// `&`: repeat the last `:s` on this line.
+    RepeatSubst,
+    /// `ZZ` / `ZQ`.
+    Quit {
+        write: bool,
+    },
+    Ide(Ide),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +310,12 @@ fn normal_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
         return match k {
             Key::Esc | Key::Ctrl('[') | Key::Ctrl('c') => Ok(Act::Cancel),
             Key::Ctrl('r') => Ok(Act::Redo),
+            Key::Ctrl('a') => Ok(Act::Increment { up: true }),
+            Key::Ctrl('x') => Ok(Act::Increment { up: false }),
+            Key::Ctrl('o') => Ok(Act::Jump { back: true }),
+            Key::Ctrl('i') | Key::Tab => Ok(Act::Jump { back: false }),
+            Key::Ctrl('e') => Ok(Act::ScrollLines { down: true }),
+            Key::Ctrl('y') => Ok(Act::ScrollLines { down: false }),
             _ => motion(r, k)?.map(Act::Move).ok_or(Fail::Invalid),
         };
     };
@@ -250,8 +332,33 @@ fn normal_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
         'C' => op(Op::Change, LineEnd),
         'S' => Ok(Act::Op(Op::Change, Target::Lines)),
         'Y' => Ok(Act::Op(Op::Yank, Target::Lines)),
-        'p' => Ok(Act::Put { before: false }),
-        'P' => Ok(Act::Put { before: true }),
+        'p' => Ok(Act::Put {
+            before: false,
+            after: false,
+        }),
+        'P' => Ok(Act::Put {
+            before: true,
+            after: false,
+        }),
+        'm' => match r.take_char()? {
+            c if c.is_ascii_lowercase() || "'`".contains(c) => Ok(Act::SetMark(c)),
+            _ => Err(Fail::Invalid),
+        },
+        'q' => match r.take_char()? {
+            c if c.is_ascii_alphanumeric() || c == '"' => Ok(Act::Record(c)),
+            _ => Err(Fail::Invalid),
+        },
+        '@' => match r.take_char()? {
+            c if c.is_ascii_alphanumeric() || "\"@:".contains(c) => Ok(Act::Play(c)),
+            _ => Err(Fail::Invalid),
+        },
+        '&' => Ok(Act::RepeatSubst),
+        'K' => Ok(Act::Ide(Ide::Hover)),
+        'Z' => match r.take()? {
+            Key::Char('Z') => Ok(Act::Quit { write: true }),
+            Key::Char('Q') => Ok(Act::Quit { write: false }),
+            _ => Err(Fail::Invalid),
+        },
         'J' => Ok(Act::Join { spaces: true }),
         'r' => Ok(Act::ReplaceChar(r.take_char()?)),
         '~' => Ok(Act::ToggleCase),
@@ -274,6 +381,20 @@ fn normal_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
             Key::Char('~') => operator(r, Op::Toggle, '~'),
             Key::Char('J') => Ok(Act::Join { spaces: false }),
             Key::Char('v') => Ok(Act::Reselect),
+            Key::Char('i') => Ok(Act::Insert(InsertAt::LastInsert)),
+            Key::Char('p') => Ok(Act::Put {
+                before: false,
+                after: true,
+            }),
+            Key::Char('P') => Ok(Act::Put {
+                before: true,
+                after: true,
+            }),
+            Key::Char('d' | 'D') => Ok(Act::Ide(Ide::Definition)),
+            Key::Char('r') => match r.take()? {
+                Key::Char('a') => Ok(Act::Ide(Ide::CodeActions)),
+                _ => Err(Fail::Invalid),
+            },
             k => Ok(Act::Move(g_motion(k)?)),
         },
         _ => motion(r, k)?.map(Act::Move).ok_or(Fail::Invalid),
@@ -285,10 +406,13 @@ fn visual_act(r: &mut Reader, k: Key) -> Result<Act, Fail> {
     let Key::Char(c) = k else {
         return match k {
             Key::Esc | Key::Ctrl('[') | Key::Ctrl('c') => Ok(Act::Cancel),
+            Key::Ctrl('e') => Ok(Act::ScrollLines { down: true }),
+            Key::Ctrl('y') => Ok(Act::ScrollLines { down: false }),
             _ => motion(r, k)?.map(Act::Move).ok_or(Fail::Invalid),
         };
     };
     match c {
+        'r' => Ok(Act::VisualReplace(r.take_char()?)),
         'd' | 'x' => vop(Op::Delete, false),
         'X' | 'D' => vop(Op::Delete, true),
         'c' | 's' => vop(Op::Change, false),
@@ -379,6 +503,7 @@ fn g_motion(k: Key) -> Result<Motion, Fail> {
         Key::Char('g') => Ok(Motion::FirstLine),
         Key::Char('e') => Ok(Motion::WordEndBack(false)),
         Key::Char('E') => Ok(Motion::WordEndBack(true)),
+        Key::Char('_') => Ok(Motion::LastNonBlank),
         _ => Err(Fail::Invalid),
     }
 }
@@ -423,6 +548,13 @@ fn motion(r: &mut Reader, k: Key) -> Result<Option<Motion>, Fail> {
         Key::Char('N') => SearchNext { reverse: true },
         Key::Char('*') => Star { forward: true },
         Key::Char('#') => Star { forward: false },
+        Key::Char(c @ ('\'' | '`')) => match r.take_char()? {
+            name if name.is_ascii_lowercase() || "'`.^<>".contains(name) => Mark {
+                name,
+                exact: c == '`',
+            },
+            _ => return Err(Fail::Invalid),
+        },
         _ => return Ok(None),
     }))
 }

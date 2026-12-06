@@ -4,13 +4,17 @@
 use std::ops::Range;
 
 use beamarium_buffers::{Edit, Origin};
-use beamarium_vim::{Effect, Ex, Key, Mode, Options, View, Vim};
+use beamarium_vim::{Effect, Ex, Ide, Key, Mode, Options, RevealAt, View, Vim};
 use gpui::Focusable as _;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Hsla, Keystroke, SharedString, Window, fill, size,
+    App, Bounds, ClipboardItem, Context, Entity, EntityId, Hsla, Keystroke, SharedString, Window,
+    fill, size,
 };
 use gpui_component::ActiveTheme as _;
-use gpui_component::input::{EditorState, Redo, Undo};
+use gpui_component::input::{
+    EditorState, GoToDefinition, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+    Redo, ShowHover, ToggleCodeActions, Undo,
+};
 
 use super::EditorPane;
 use crate::appearance::Prefs;
@@ -18,12 +22,80 @@ use crate::appearance::Prefs;
 /// The engine and what the pane last showed of it.
 pub struct VimLayer {
     engine: Vim,
+    /// Search matches painted in one editor, cleared when another tab takes them.
+    highlights: Option<(EntityId, RangeDecorationCollection)>,
+    /// The top row vim last scrolled to, with the scroll offset before and the one asked
+    /// for. Keys that come before the editor lays out again start from that row, not from
+    /// the old frame, unless something else has scrolled since.
+    scrolled: Option<(usize, f64, f64)>,
 }
 
 impl VimLayer {
     pub fn new(cx: &App) -> VimLayer {
         VimLayer {
             engine: Vim::new(options(cx)),
+            highlights: None,
+            scrolled: None,
+        }
+    }
+
+    /// The rows on screen, counting a scroll vim made that no frame has shown yet.
+    fn rows(&self, s: &EditorState) -> Range<usize> {
+        let rows = s.visible_row_range().unwrap_or(0..1);
+        match self.scrolled {
+            Some((top, before, target)) if [before, target].contains(&s.scroll_y_f64()) => {
+                top..top + rows.len()
+            }
+            _ => rows,
+        }
+    }
+
+    pub fn recording(&self) -> Option<char> {
+        self.engine.recording()
+    }
+
+    /// Paints the engine's search matches over `state`, or clears them.
+    fn paint_highlights(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        let ranges = {
+            let s = state.read(cx);
+            let text = s.text().clone();
+            self.engine.search_highlights(&View {
+                text: &text,
+                cursor: s.cursor(),
+                selection: s.selected_range(),
+                visible_rows: 0..usize::MAX,
+            })
+        };
+        if let Some((id, old)) = &self.highlights
+            && *id != state.entity_id()
+        {
+            old.clear(cx);
+            self.highlights = None;
+        }
+        let color = cx.theme().warning.opacity(0.3);
+        let decorations: Vec<RangeDecoration> = ranges
+            .into_iter()
+            .map(|r| {
+                RangeDecoration::new(r)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        match &self.highlights {
+            Some((_, c)) => c.set(decorations, cx),
+            None if decorations.is_empty() => {}
+            None => {
+                let c = state.update(cx, |s, cx| {
+                    s.create_range_decorations_collection(decorations, cx)
+                });
+                self.highlights = Some((state.entity_id(), c));
+            }
+        }
+    }
+
+    fn clear_highlights(&mut self, cx: &mut App) {
+        if let Some((_, c)) = self.highlights.take() {
+            c.clear(cx);
         }
     }
 
@@ -45,6 +117,8 @@ fn options(cx: &App) -> Options {
     Options {
         system_clipboard: Prefs::get(cx).vim.system_clipboard,
         shift_width: Prefs::get(cx).editor.tab_size,
+        // The editor keeps the cursor this many lines from the edges (its default margin).
+        scroll_off: 3,
     }
 }
 
@@ -83,22 +157,28 @@ pub fn key(ks: &Keystroke) -> Option<Key> {
     }
 }
 
-fn view(state: &EditorState) -> (beamarium_buffers::Rope, usize, Range<usize>, Range<usize>) {
+fn view(
+    state: &EditorState,
+    layer: &VimLayer,
+) -> (beamarium_buffers::Rope, usize, Range<usize>, Range<usize>) {
     (
         state.text().clone(),
         state.cursor(),
         state.selected_range(),
-        state.visible_row_range().unwrap_or(0..1),
+        layer.rows(state),
     )
 }
 
 impl EditorPane {
     /// Turns vim mode on or off to match the preferences.
-    pub fn vim_prefs_changed(&mut self, cx: &App) {
+    pub fn vim_prefs_changed(&mut self, cx: &mut App) {
         let enabled = Prefs::get(cx).vim.enabled;
         match (&mut self.vim, enabled) {
             (None, true) => self.vim = Some(VimLayer::new(cx)),
-            (Some(_), false) => self.vim = None,
+            (Some(layer), false) => {
+                layer.clear_highlights(cx);
+                self.vim = None;
+            }
             (Some(layer), true) => {
                 if layer.engine.mode() == Mode::Normal {
                     layer.engine = Vim::new(options(cx));
@@ -142,25 +222,30 @@ impl EditorPane {
             let clip = cx.read_from_clipboard().and_then(|c| c.text());
             layer.engine.set_clipboard(clip);
         }
-        let (text, cursor, selection, visible_rows) = view(state.read(cx));
+        let (text, cursor, selection, visible_rows) = view(state.read(cx), layer);
         let outcome = layer.engine.handle(
             key,
             &View {
                 text: &text,
                 cursor,
                 selection,
-                visible_rows,
+                visible_rows: visible_rows.clone(),
             },
         );
         if cfg!(debug_assertions) && std::env::var_os("BEAMARIUM_VIM_TRACE").is_some() {
             eprintln!(
-                "vim: {key:?} cursor={cursor} -> consumed={} mode={:?} {:?}",
+                "vim: {key:?} cursor={cursor} rows={visible_rows:?} y={} scrolled={:?} -> consumed={} mode={:?} {:?}",
+                state.read(cx).scroll_y_f64(),
+                layer.scrolled,
                 outcome.consumed,
                 layer.engine.mode(),
                 outcome.effects
             );
         }
         self.vim_effects(outcome.effects, &state, window, cx);
+        if let Some(layer) = self.vim.as_mut() {
+            layer.paint_highlights(&state, cx);
+        }
         cx.notify();
         outcome.consumed
     }
@@ -173,7 +258,7 @@ impl EditorPane {
         let Some(layer) = self.vim.as_mut() else {
             return;
         };
-        let (text, cursor, selection, visible_rows) = view(state.read(cx));
+        let (text, cursor, selection, visible_rows) = view(state.read(cx), layer);
         let effect = layer.engine.cursor_moved(&View {
             text: &text,
             cursor,
@@ -215,7 +300,21 @@ impl EditorPane {
                     }
                 }
                 Effect::Ex(ex) => self.vim_ex(ex, window, cx),
-                Effect::Reveal { .. } | Effect::Bell => {}
+                Effect::Ide(ide) => {
+                    let action: Box<dyn gpui::Action> = match ide {
+                        Ide::Definition => Box::new(GoToDefinition),
+                        Ide::Hover => Box::new(ShowHover),
+                        Ide::CodeActions => Box::new(ToggleCodeActions),
+                    };
+                    window.dispatch_action(action, cx);
+                }
+                Effect::Reveal { row, at } => {
+                    if let Some(layer) = self.vim.as_mut() {
+                        let rows = layer.rows(state.read(cx));
+                        layer.scrolled = state.update(cx, |s, cx| reveal(s, rows, row, at, cx));
+                    }
+                }
+                Effect::Bell => {}
             }
         }
     }
@@ -295,6 +394,30 @@ impl EditorPane {
     fn set_notice(&mut self, text: String) {
         self.notice = Some((SharedString::from(text), std::time::Instant::now()));
     }
+}
+
+/// Scrolls so buffer line `row` sits at the top, middle, or bottom of the view, moving by
+/// the difference from `rows` so the editor's own padding does not matter. The editor
+/// applies it at its next layout, after any scroll to the cursor it was asked for, which
+/// uses the same slot.
+fn reveal(
+    s: &mut EditorState,
+    rows: Range<usize>,
+    row: usize,
+    at: RevealAt,
+    cx: &mut Context<EditorState>,
+) -> Option<(usize, f64, f64)> {
+    let lh = f64::from(f32::from(s.line_height()?));
+    let height = rows.len().max(1);
+    let top = match at {
+        RevealAt::Top => row,
+        RevealAt::Center => row.saturating_sub(height / 2),
+        RevealAt::Bottom => row.saturating_sub(height - 1),
+    };
+    let before = s.scroll_y_f64();
+    let target = (before - (top as f64 - rows.start as f64) * lh).min(0.0);
+    s.set_scroll_y_f64(target, cx);
+    Some((top, before, target))
 }
 
 fn next_char(text: &beamarium_buffers::Rope, at: usize) -> usize {

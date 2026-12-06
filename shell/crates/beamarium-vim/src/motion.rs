@@ -185,9 +185,16 @@ impl Vim {
             }
             ScreenTop | ScreenMid | ScreenBottom => {
                 let (top, bottom) = (ctx.rows.start, ctx.rows.end.max(ctx.rows.start + 1) - 1);
+                let off = self.options.scroll_off.min((bottom - top) / 2);
+                let lo = if top == 0 { 0 } else { top + off };
+                let hi = if bottom >= t.last_line() {
+                    bottom
+                } else {
+                    bottom - off
+                };
                 let l = match m {
-                    ScreenTop => (top + n - 1).min(bottom),
-                    ScreenBottom => bottom.saturating_sub(n - 1).max(top),
+                    ScreenTop => (top + n - 1).max(lo).min(bottom),
+                    ScreenBottom => bottom.saturating_sub(n - 1).min(hi).max(top),
                     _ => (top + bottom) / 2,
                 };
                 (t.first_nonblank(l.min(t.last_line())), Linewise)
@@ -243,6 +250,22 @@ impl Vim {
                 let s = self.search.as_ref()?;
                 self.highlight = true;
                 (search::find(t, s, cur, s.forward != reverse, n)?, Exclusive)
+            }
+            Mark { name, exact } => {
+                let p = self.mark(t, name)?;
+                if exact {
+                    (p, Exclusive)
+                } else {
+                    (t.first_nonblank(t.line_of(p)), Linewise)
+                }
+            }
+            LastNonBlank => {
+                let l = (line + n - 1).min(t.last_line());
+                let (s, mut e) = (t.line_start(l), t.line_end(l));
+                while e > s && t.at(t.prev(e)).is_whitespace() {
+                    e = t.prev(e);
+                }
+                (if e > s { t.prev(e) } else { s }, Inclusive)
             }
             Star { forward } => {
                 let end = t.line_end(line);

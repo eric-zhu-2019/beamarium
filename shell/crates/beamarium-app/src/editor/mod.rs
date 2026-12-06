@@ -1189,8 +1189,12 @@ impl Render for EditorPane {
             }))
             .children(self.vim.as_ref().map(|layer| {
                 // The engine's status names the mode too; the bar shows the mode itself.
-                let status = Some(layer.status()).filter(|s| !s.starts_with("--"));
+                let raw = layer.status();
+                let one_shot = raw.starts_with("-- (insert)");
+                let status = Some(raw).filter(|s| !s.starts_with("--"));
+                let recording = layer.recording().map(|r| format!("recording @{r}"));
                 let mode = match layer.mode() {
+                    beamarium_vim::Mode::Normal if one_shot => "(INSERT)",
                     beamarium_vim::Mode::Normal => "NORMAL",
                     beamarium_vim::Mode::Insert => "INSERT",
                     beamarium_vim::Mode::Replace => "REPLACE",
@@ -1211,6 +1215,9 @@ impl Render for EditorPane {
                     .text_color(cx.theme().muted_foreground)
                     .child(div().text_color(cx.theme().foreground).child(mode))
                     .children(status)
+                    .children(
+                        recording.map(|r| div().ml_auto().text_color(cx.theme().warning).child(r)),
+                    )
             }))
             .child(
                 // Painted after the editor in the same frame, so it times what the user sees.

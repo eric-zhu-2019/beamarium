@@ -45,6 +45,9 @@ pub(crate) trait Text {
         self.line_count() - 1
     }
 
+    /// The text ends with a line break, so its last line is whole and nothing follows it.
+    fn ends_with_newline(&self) -> bool;
+
     fn is_empty_line(&self, l: usize) -> bool {
         self.line_start(l) == self.line_end(l)
     }
@@ -76,7 +79,7 @@ pub(crate) trait Text {
 
     /// Normal mode keeps the cursor on a char, never on the line break.
     fn on_char(&self, i: usize) -> usize {
-        let l = self.line_of(i);
+        let l = self.line_of(i).min(self.last_line());
         i.min(self.last_char(l))
     }
 
@@ -139,16 +142,26 @@ impl Text for Rope {
         self.byte_to_line_idx(i.min(self.len()), LINES)
     }
 
+    /// Lines as vim counts them: the empty "line" after a final line break is not one.
     fn line_count(&self) -> usize {
-        self.len_lines(LINES)
+        let n = self.len_lines(LINES);
+        if n > 1 && self.ends_with_newline() {
+            n - 1
+        } else {
+            n
+        }
+    }
+
+    fn ends_with_newline(&self) -> bool {
+        self.len() > 0 && self.byte(self.len() - 1) == b'\n'
     }
 
     fn line_start(&self, l: usize) -> usize {
-        self.line_to_byte_idx(l.min(self.last_line()), LINES)
+        self.line_to_byte_idx(l.min(self.len_lines(LINES) - 1), LINES)
     }
 
     fn line_next(&self, l: usize) -> usize {
-        if l >= self.last_line() {
+        if l + 1 >= self.len_lines(LINES) {
             self.len()
         } else {
             self.line_to_byte_idx(l + 1, LINES)

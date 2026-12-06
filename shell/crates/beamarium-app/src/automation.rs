@@ -906,9 +906,11 @@ fn editor(ws: &Workspace, window: &Window, cx: &App) -> serde_json::Value {
             "focused": state.focus_handle(cx).is_focused(window),
             "cursor": [cursor.line, cursor.character],
             "selection": [selection.start, selection.end],
+            "visible_rows": state.visible_row_range().map(|r| [r.start, r.end]),
             "vim": pane.vim.as_ref().map(|v| json!({
                 "mode": format!("{:?}", v.mode()),
                 "status": v.status(),
+                "recording": v.recording().map(String::from),
             })),
             "diagnostics": diagnostics,
             "hover": hover,
@@ -975,12 +977,14 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
     }
 
     let shift = keystroke.modifiers.shift;
-    let unshifted = Modifiers {
+    let control = keystroke.modifiers.control;
+    let plain = Modifiers {
         shift: false,
+        control: false,
         ..keystroke.modifiers
     };
-    if unshifted != Modifiers::default() {
-        return Err("post-key takes a key with at most shift".into());
+    if plain != Modifiers::default() {
+        return Err("post-key takes a key with at most shift and ctrl".into());
     }
     let (chars, code): (String, u16) = match keystroke.key.as_str() {
         "escape" => ("\u{1b}".into(), 53),
@@ -993,6 +997,15 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
         key => return Err(format!("post-key cannot post {key:?}")),
     };
     let number = window_number(window)?;
+    // Ctrl turns a letter into its control character; AppKit still names the key by the
+    // letter.
+    let typed = match chars.chars().next() {
+        Some(c) if control && chars.len() == 1 && c.is_ascii_alphabetic() => {
+            char::from(c.to_ascii_lowercase() as u8 & 0x1f).to_string()
+        }
+        _ => chars.clone(),
+    };
+    let typed = std::ffi::CString::new(typed).map_err(|e| e.to_string())?;
     let chars = std::ffi::CString::new(chars).map_err(|e| e.to_string())?;
     unsafe extern "C" {
         static _dispatch_main_q: c_void;
@@ -1017,6 +1030,9 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
     unsafe {
         let string_class: &AnyClass = class!(NSString);
         let chars: *mut AnyObject = msg_send![string_class, stringWithUTF8String: chars.as_ptr()];
+        let typed: *mut AnyObject = msg_send![string_class, stringWithUTF8String: typed.as_ptr()];
+        // NSEventModifierFlagShift and NSEventModifierFlagControl.
+        let flags = (u64::from(shift) << 17) | (u64::from(control) << 18);
         let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
         let now: f64 = msg_send![info, systemUptime];
         // NSEventTypeKeyDown and NSEventTypeKeyUp.
@@ -1025,12 +1041,11 @@ fn post_key(window: &Window, keystroke: &Keystroke) -> Result<(), String> {
                 class!(NSEvent),
                 keyEventWithType: kind,
                 location: Point { x: 0.0, y: 0.0 },
-                // NSEventModifierFlagShift.
-                modifierFlags: if shift { 1u64 << 17 } else { 0 },
+                modifierFlags: flags,
                 timestamp: now,
                 windowNumber: number,
                 context: std::ptr::null_mut::<AnyObject>(),
-                characters: chars,
+                characters: typed,
                 charactersIgnoringModifiers: chars,
                 isARepeat: Bool::NO,
                 keyCode: code
