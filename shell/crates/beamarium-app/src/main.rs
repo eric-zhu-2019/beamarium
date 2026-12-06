@@ -39,7 +39,7 @@ use runtime::RuntimePanel;
 use runtime::diagram_tabs::DiagramTabs;
 use tree::FileTree;
 
-actions!(beamarium, [Quit, RestartCore, OpenSettings, Save]);
+actions!(beamarium, [Quit, RestartCore, OpenSettings, Save, CloseTab]);
 
 const USAGE: &str = "usage: beamarium [--core-dev <core-dir>] <folder>";
 
@@ -744,6 +744,7 @@ fn main() {
         cx.bind_keys([
             gpui::KeyBinding::new("cmd-q", Quit, None),
             gpui::KeyBinding::new("cmd-s", Save, None),
+            gpui::KeyBinding::new("cmd-w", CloseTab, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
@@ -1009,6 +1010,19 @@ fn main() {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, cx| {
                     ws.update(cx, |ws, cx| ws.save(window, cx))
+                });
+            });
+        });
+
+        let ws = workspace.clone();
+        cx.on_action(move |_: &CloseTab, cx| {
+            let ws = ws.clone();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.editor
+                            .update(cx, |pane, cx| pane.close_active(window, cx))
+                    })
                 });
             });
         });

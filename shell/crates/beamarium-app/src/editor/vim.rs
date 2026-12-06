@@ -469,10 +469,7 @@ impl EditorPane {
             Ex::Quit if dirty => {
                 self.set_notice("E37: No write since last change (add ! to override)".into())
             }
-            Ex::WriteQuit if dirty => {
-                self.closing.insert(path);
-                self.save(window, cx);
-            }
+            Ex::WriteQuit if dirty => self.save_and_close(path, window, cx),
             _ => self.close(&path, window, cx),
         }
     }

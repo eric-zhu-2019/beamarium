@@ -827,6 +827,55 @@ impl EditorPane {
         cx.notify();
     }
 
+    /// Closes the active tab, as Cmd-W does.
+    pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.active {
+            self.request_close(ix, window, cx);
+        }
+    }
+
+    /// Closes tab `ix`, first asking whether to save it when it has unsaved edits.
+    fn request_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.tabs.get(ix).map(|t| t.path.clone()) else {
+            return;
+        };
+        if !self.store.get(&path).is_some_and(|b| b.is_dirty()) {
+            self.close(&path, window, cx);
+            return;
+        }
+        self.activate(ix, window, cx);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("Do you want to save the changes you made to {name}?"),
+            Some("Your changes will be lost if you don't save them."),
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = answer.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |pane, window, cx| match answer {
+                0 => pane.save_and_close(path, window, cx),
+                1 => pane.close(&path, window, cx),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Saves `path` and closes its tab once the save lands. A failed save leaves it open.
+    pub(super) fn save_and_close(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.closing.insert(path.clone());
+        self.save_path(path, window, cx);
+    }
+
     /// Applies edits the store accepted to the editor showing `path`.
     fn apply(
         &mut self,
@@ -1081,7 +1130,7 @@ impl EditorPane {
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         div()
             .flex()
             .h(px(30.))
@@ -1096,6 +1145,7 @@ impl EditorPane {
                 let read_only = buffer.is_some_and(|b| b.is_read_only());
                 div()
                     .id(("tab", ix))
+                    .group("tab")
                     .flex()
                     .items_center()
                     .gap_1()
@@ -1117,14 +1167,56 @@ impl EditorPane {
                                 .child("read-only"),
                         )
                     })
-                    .child(
-                        div()
-                            .w(px(10.))
-                            .text_color(theme.muted_foreground)
-                            .child(if dirty { "●" } else { "" }),
-                    )
+                    .child(self.close_button(ix, active, dirty, cx))
                     .on_click(cx.listener(move |pane, _, window, cx| pane.activate(ix, window, cx)))
             }))
+    }
+
+    /// A tab's close button. A tab with unsaved edits shows a dot in its place until hovered;
+    /// other tabs show it while active or hovered.
+    fn close_button(
+        &self,
+        ix: usize,
+        active: bool,
+        dirty: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let close = div()
+            .id(("close-tab", ix))
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .hover(|s| s.bg(theme.secondary_hover))
+            .when(dirty || !active, |d| d.invisible())
+            .group_hover("tab", |s| s.visible())
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |pane, _, window, cx| {
+                cx.stop_propagation();
+                pane.request_close(ix, window, cx);
+            }))
+            .when(active, |d| {
+                d.child(self.region("tab_close").absolute().size_full())
+            })
+            .child("×");
+        let dot = div()
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!dirty, |d| d.invisible())
+            .group_hover("tab", |s| s.invisible())
+            .child("●");
+        div()
+            .relative()
+            .size(px(16.))
+            .text_color(theme.muted_foreground)
+            .child(dot)
+            .child(close)
     }
 
     fn banner(&self, path: &Path, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
