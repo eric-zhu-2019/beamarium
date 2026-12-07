@@ -38,7 +38,9 @@ use gpui_component::theme::Theme;
 use gpui_component::{ActiveTheme as _, Root, Sizable as _};
 use runtime::RuntimePanel;
 use runtime::diagram_tabs::DiagramTabs;
-use shortcuts::{CloseTab, OpenSettings, Quit, RestartCore, Save, ShortcutsView, ShowShortcuts};
+use shortcuts::{
+    CloseTab, OpenSettings, Quit, RestartCore, Save, ShortcutsList, ShortcutsView, ShowShortcuts,
+};
 use tree::FileTree;
 
 const USAGE: &str = "usage: beamarium [--core-dev <core-dir>] <folder>";
@@ -98,6 +100,9 @@ pub struct Workspace {
     pub settings_open: bool,
     /// The keyboard shortcuts screen, while it is open.
     pub shortcuts: Option<Entity<ShortcutsView>>,
+    pub settings_tab: settings_view::SettingsTab,
+    /// The shortcut list in Settings, made the first time Settings opens.
+    pub settings_shortcuts: Option<Entity<ShortcutsList>>,
     /// The server whose log the editor area shows.
     pub log_open: Option<ServerKind>,
     /// Frame intervals and main-thread stalls while the automation socket's frame timer runs.
@@ -501,8 +506,11 @@ impl Host for ClientHost {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.regions.borrow_mut().clear();
+        if self.settings_open && self.settings_shortcuts.is_none() {
+            self.settings_shortcuts = Some(cx.new(|cx| ShortcutsList::new(false, window, cx)));
+        }
         let prompt = self
             .prompt()
             .map(|(kind, text)| servers_view::prompt_banner(kind, text, cx));
@@ -849,6 +857,8 @@ fn main() {
                         diagnostics,
                         settings_open: false,
                         shortcuts: None,
+                        settings_shortcuts: None,
+                        settings_tab: Default::default(),
                         log_open: None,
                         frames: None,
                         frames_generation: 0,

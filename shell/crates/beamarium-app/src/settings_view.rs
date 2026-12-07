@@ -48,6 +48,14 @@ const UI_FONTS: &[&str] = &[
 /// The UI font's System choice, shown by this name.
 const SYSTEM_UI_FONT: &str = "System";
 
+/// The page Settings shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Shortcuts,
+}
+
 pub fn sections(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
     Prefs::request_fonts(cx);
     let prefs = Prefs::get(cx).clone();

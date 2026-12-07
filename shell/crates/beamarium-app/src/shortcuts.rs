@@ -2,6 +2,7 @@
 //! screen (⇧⌘/) are built from it, and the screen reads each key back from the keymap, so
 //! it shows what a key press really does.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Action, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyBinding, Menu, MenuItem, ParentElement as _, Render, SharedString,
@@ -265,24 +266,19 @@ fn matches(row: &Row, words: &[String]) -> bool {
     words.iter().all(|w| text.contains(w.as_str()))
 }
 
-/// The shortcuts screen: a filter over every row, grouped under their headings.
-pub struct ShortcutsView {
+/// A filter over every row, the rows grouped under their headings. Settings shows one, and
+/// so does the shortcuts screen.
+pub struct ShortcutsList {
     filter: Entity<InputState>,
-    /// Where focus was before the screen opened, to give it back on close.
-    previous: Option<FocusHandle>,
-    workspace: WeakEntity<Workspace>,
+    /// Fill the parent and scroll inside it, as on the shortcuts screen. Settings scrolls
+    /// as a whole, so there the list takes its full height.
+    fill: bool,
     _filter_changed: Subscription,
 }
 
-impl ShortcutsView {
-    pub fn new(
-        workspace: WeakEntity<Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let previous = window.focused(cx);
+impl ShortcutsList {
+    pub fn new(fill: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter shortcuts"));
-        filter.update(cx, |f, cx| f.focus(window, cx));
         let _filter_changed = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -290,24 +286,13 @@ impl ShortcutsView {
         });
         Self {
             filter,
-            previous,
-            workspace,
+            fill,
             _filter_changed,
         }
     }
-
-    pub fn close(&mut self, window: &mut Window, cx: &mut App) {
-        if let Some(previous) = self.previous.take() {
-            window.focus(&previous, cx);
-        }
-        let _ = self.workspace.update(cx, |ws, cx| {
-            ws.shortcuts = None;
-            cx.notify();
-        });
-    }
 }
 
-impl Render for ShortcutsView {
+impl Render for ShortcutsList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let words: Vec<String> = self
             .filter
@@ -367,9 +352,70 @@ impl Render for ShortcutsView {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Vim keys show here when Vim is on in Settings (⌘,).")
+                .child("Vim keys show here when Vim mode is on.")
         });
+        let rows = div().pr_2().child(list).children(empty);
+        let rows = if self.fill {
+            div()
+                .id("shortcuts-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(rows)
+                .into_any_element()
+        } else {
+            rows.into_any_element()
+        };
+        div()
+            .when(self.fill, |d| d.size_full())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Input::new(&self.filter).small())
+            .children(vim_note)
+            .child(rows)
+    }
+}
 
+/// The shortcuts screen (⇧⌘/): the list over the window, focused on its filter.
+pub struct ShortcutsView {
+    list: Entity<ShortcutsList>,
+    /// Where focus was before the screen opened, to give it back on close.
+    previous: Option<FocusHandle>,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl ShortcutsView {
+    pub fn new(
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let previous = window.focused(cx);
+        let list = cx.new(|cx| ShortcutsList::new(true, window, cx));
+        let filter = list.read(cx).filter.clone();
+        filter.update(cx, |f, cx| f.focus(window, cx));
+        Self {
+            list,
+            previous,
+            workspace,
+        }
+    }
+
+    pub fn close(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(previous) = self.previous.take() {
+            window.focus(&previous, cx);
+        }
+        let _ = self.workspace.update(cx, |ws, cx| {
+            ws.shortcuts = None;
+            cx.notify();
+        });
+    }
+}
+
+impl Render for ShortcutsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         div()
             .id("shortcuts-backdrop")
             .absolute()
@@ -390,7 +436,7 @@ impl Render for ShortcutsView {
                 div()
                     .id("shortcuts")
                     .w(px(620.))
-                    .max_h(gpui::relative(0.85))
+                    .h(gpui::relative(0.85))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -422,18 +468,7 @@ impl Render for ShortcutsView {
                                     ),
                             ),
                     )
-                    .child(Input::new(&self.filter).small())
-                    .children(vim_note)
-                    .child(
-                        div()
-                            .id("shortcuts-list")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .pr_2()
-                            .child(list)
-                            .children(empty),
-                    ),
+                    .child(div().flex_1().min_h_0().child(self.list.clone())),
             )
     }
 }
