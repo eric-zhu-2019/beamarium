@@ -613,6 +613,7 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
             "log_open": ws.log_open.map(|k| k.key()),
             "prompt": prompt(),
             "settings": settings(),
+            "shortcuts_open": ws.shortcuts.is_some(),
         }),
         _ => return Err(format!("unknown query {what:?}")),
     };

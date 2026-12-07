@@ -6,6 +6,7 @@ mod problems;
 mod runtime;
 mod servers_view;
 mod settings_view;
+mod shortcuts;
 mod tree;
 
 use std::cell::RefCell;
@@ -30,16 +31,15 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::{
     App, AppContext as _, Bounds, Context, Div, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, Styled as _, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, px, size,
+    WindowBounds, WindowOptions, canvas, div, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::theme::Theme;
 use gpui_component::{ActiveTheme as _, Root, Sizable as _};
 use runtime::RuntimePanel;
 use runtime::diagram_tabs::DiagramTabs;
+use shortcuts::{CloseTab, OpenSettings, Quit, RestartCore, Save, ShortcutsView, ShowShortcuts};
 use tree::FileTree;
-
-actions!(beamarium, [Quit, RestartCore, OpenSettings, Save, CloseTab]);
 
 const USAGE: &str = "usage: beamarium [--core-dev <core-dir>] <folder>";
 
@@ -96,6 +96,8 @@ pub struct Workspace {
     /// Carries each client's diagnostics to the UI, named by their source.
     diagnostics: UnboundedSender<(String, Published)>,
     pub settings_open: bool,
+    /// The keyboard shortcuts screen, while it is open.
+    pub shortcuts: Option<Entity<ShortcutsView>>,
     /// The server whose log the editor area shows.
     pub log_open: Option<ServerKind>,
     /// Frame intervals and main-thread stalls while the automation socket's frame timer runs.
@@ -656,6 +658,7 @@ impl Render for Workspace {
             .children(server_items);
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -673,6 +676,11 @@ impl Render for Workspace {
             )
             .child(bottom)
             .child(status)
+            .children(
+                self.shortcuts
+                    .clone()
+                    .map(|view| self.region("shortcuts").absolute().inset_0().child(view)),
+            )
             .child(
                 canvas(
                     |_, _, _| {},
@@ -741,11 +749,8 @@ fn main() {
         gpui_component::init(cx);
         editor::languages::register();
         appearance::init(&data_dir, cx);
-        cx.bind_keys([
-            gpui::KeyBinding::new("cmd-q", Quit, None),
-            gpui::KeyBinding::new("cmd-s", Save, None),
-            gpui::KeyBinding::new("cmd-w", CloseTab, None),
-        ]);
+        cx.bind_keys(shortcuts::bindings(cx));
+        cx.set_menus(shortcuts::menus());
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let (tx, mut updates) = futures::channel::mpsc::unbounded();
@@ -843,6 +848,7 @@ fn main() {
                         changed,
                         diagnostics,
                         settings_open: false,
+                        shortcuts: None,
                         log_open: None,
                         frames: None,
                         frames_generation: 0,
@@ -1034,7 +1040,25 @@ fn main() {
                 cx.notify();
             })
         });
-        cx.bind_keys([gpui::KeyBinding::new("cmd-,", OpenSettings, None)]);
+
+        let ws = workspace.clone();
+        cx.on_action(move |_: &ShowShortcuts, cx| {
+            let ws = ws.clone();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    if let Some(open) = ws.read(cx).shortcuts.clone() {
+                        open.update(cx, |view, cx| view.close(window, cx));
+                        return;
+                    }
+                    let weak = ws.downgrade();
+                    let view = cx.new(|cx| ShortcutsView::new(weak, window, cx));
+                    ws.update(cx, |ws, cx| {
+                        ws.shortcuts = Some(view);
+                        cx.notify();
+                    });
+                });
+            });
+        });
 
         #[cfg(debug_assertions)]
         if let Some(path) = args.automation

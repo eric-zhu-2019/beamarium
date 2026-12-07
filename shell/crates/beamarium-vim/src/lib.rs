@@ -4,10 +4,13 @@
 
 mod block;
 mod exec;
+mod help;
 mod motion;
 mod parse;
 mod search;
 mod text;
+
+pub use help::{HELP, HelpRow};
 
 use std::collections::HashMap;
 use std::ops::Range;
