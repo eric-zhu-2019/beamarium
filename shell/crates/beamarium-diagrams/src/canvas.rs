@@ -781,8 +781,9 @@ fn card_lines(v: &Vertex, restarts: u32) -> Vec<(String, Option<Hsla>)> {
     }
 }
 
-/// The key in the corner of a full diagram.
-fn legend_panel(view: &View, pal: &Palette) -> gpui::Div {
+/// The bar under a full diagram: the key to its cards and lines, then `footer`. It sits
+/// outside the drawing, so it never covers a card.
+fn legend_bar(view: &View, pal: &Palette, footer: String) -> gpui::Div {
     let card = |border: Hsla, bg: Hsla| {
         div()
             .w(px(18.))
@@ -829,26 +830,26 @@ fn legend_panel(view: &View, pal: &Palette) -> gpui::Div {
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .child(sample)
             .child(e.text)
     });
     div()
-        .absolute()
-        .bottom_2()
-        .right_2()
+        .w_full()
         .px_2()
         .py_1()
         .flex()
-        .flex_col()
-        .gap(px(2.))
-        .rounded(px(6.))
-        .border_1()
+        .flex_wrap()
+        .items_center()
+        .gap_x_3()
+        .gap_y(px(2.))
+        .border_t_1()
         .border_color(pal.border)
         .bg(pal.background)
         .text_xs()
         .text_color(pal.muted)
         .children(rows)
+        .child(div().ml_auto().child(footer))
 }
 
 impl Render for DiagramView {
@@ -1124,7 +1125,7 @@ impl Render for DiagramView {
             }
             _ => None,
         };
-        if self.mode == Mode::Full {
+        let bar = (self.mode == Mode::Full).then(|| {
             let footer = match self.feed.view() {
                 View::Tree { .. } => format!(
                     "{} cards · zoom {:.0}% · {} · scroll zooms, drag pans",
@@ -1137,18 +1138,9 @@ impl Render for DiagramView {
                 ),
                 _ => format!("{} cards · zoom {:.0}%", graph.len(), z * 100.),
             };
-            root = root.child(
-                div()
-                    .absolute()
-                    .bottom_1()
-                    .left_2()
-                    .text_xs()
-                    .text_color(pal.muted)
-                    .child(footer),
-            );
-        }
+            legend_bar(self.feed.view(), &pal, footer)
+        });
         if self.mode == Mode::Full {
-            root = root.child(legend_panel(self.feed.view(), &pal));
             let button = |id: &'static str, icon: &'static str, tip: &'static str| {
                 div()
                     .id(id)
@@ -1202,7 +1194,7 @@ impl Render for DiagramView {
         }
 
         let entity = cx.entity();
-        root.child(
+        let root = root.child(
             canvas(
                 |_, _, _| {},
                 move |_, _, _, cx| {
@@ -1211,7 +1203,17 @@ impl Render for DiagramView {
             )
             .absolute()
             .size_0(),
-        )
+        );
+        match bar {
+            Some(bar) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(root.flex_1().min_h_0())
+                .child(bar)
+                .into_any_element(),
+            None => root.into_any_element(),
+        }
     }
 }
 
