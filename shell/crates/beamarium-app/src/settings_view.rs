@@ -19,33 +19,80 @@ use serde_json::json;
 use crate::Workspace;
 use crate::appearance::Prefs;
 
-/// Editor fonts offered first when installed. Any installed family whose name says it is
-/// monospaced is offered too, and settings.json takes any family at all.
+/// Editor fonts offered first when installed, ZParen's list. Fonts with ligatures come
+/// with their Nerd Font builds, which install under other family names. Any installed
+/// family whose name says it is monospaced is offered with them.
 const MONO_FONTS: &[&str] = &[
+    "SF Mono",
     "Menlo",
     "Monaco",
-    "SF Mono",
+    "Courier New",
+    "PT Mono",
+    "Andale Mono",
     "JetBrains Mono",
+    "JetBrainsMono Nerd Font",
+    "JetBrainsMono Nerd Font Mono",
     "Fira Code",
+    "FiraCode Nerd Font",
+    "FiraCode Nerd Font Mono",
     "Fira Mono",
     "Source Code Pro",
-    "Cascadia Code",
-    "Hack",
     "IBM Plex Mono",
+    "Cascadia Code",
+    "CaskaydiaCove Nerd Font",
+    "CaskaydiaCove Nerd Font Mono",
+    "Hack",
     "Iosevka",
+    "Iosevka Term",
+    "Iosevka Nerd Font",
+    "IosevkaTerm Nerd Font",
     "Inconsolata",
+    "Ubuntu Mono",
+    "Roboto Mono",
     "Victor Mono",
-    "Courier New",
+    "VictorMono Nerd Font",
+    "VictorMono Nerd Font Mono",
+    "Geist Mono",
+    "Commit Mono",
+    "Monaspace Neon",
+    "Monaspace Argon",
+    "MonaspiceNe Nerd Font",
+    "Maple Mono",
+    "Maple Mono NF",
+    "Lilex",
+    "Lilex Nerd Font",
+    "0xProto",
+    "0xProto Nerd Font",
+    "Berkeley Mono",
+    "Input Mono",
+    "Operator Mono",
+    "Hasklig",
+    "Hasklug Nerd Font",
+    "Hasklug Nerd Font Mono",
+    "DejaVu Sans Mono",
 ];
 
 const UI_FONTS: &[&str] = &[
     "Helvetica Neue",
+    "Helvetica",
     "Avenir Next",
+    "Avenir",
+    "Lucida Grande",
+    "Gill Sans",
+    "Futura",
+    "Optima",
+    "Verdana",
     "Inter",
     "IBM Plex Sans",
-    "Lucida Grande",
-    "Verdana",
+    "Source Sans 3",
+    "Roboto",
+    "Open Sans",
+    "Geist",
+    "Noto Sans",
 ];
+
+const EDITOR_SAMPLE: &str = "def hi(n), do: \"Hi #{n}!\" # 0O 1lI";
+const UI_SAMPLE: &str = "Compiled toy_mix in 0.4s: 0 warnings";
 
 /// The UI font's System choice, shown by this name.
 const SYSTEM_UI_FONT: &str = "System";
@@ -339,15 +386,17 @@ fn general_rows(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
             theme_menu("theme-dark", "theme.dark", &prefs.theme.dark, true, cx),
             cx,
         ),
-        row(
+        font_row(
             "Interface font",
-            Some("Menus, panels, tabs and messages."),
+            "Menus, panels, tabs and messages.",
             font_menu(
                 "ui-font",
                 "ui.font_family",
                 &ui_font_label(&prefs.ui.font_family),
                 ui_font_choices(fonts.as_deref()),
             ),
+            &prefs.ui.font_family,
+            UI_SAMPLE,
             cx,
         ),
         row(
@@ -370,15 +419,17 @@ fn editor_rows(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
     let prefs = Prefs::get(cx).clone();
     let fonts = cx.global::<Prefs>().fonts.clone();
     vec![
-        ws.region("settings_editor_font").child(row(
+        ws.region("settings_editor_font").child(font_row(
             "Font",
-            Some("Code in the editor."),
+            "Code in the editor.",
             font_menu(
                 "editor-font",
                 "editor.font_family",
                 &prefs.editor.font_family,
                 mono_font_choices(fonts.as_deref(), &prefs.editor.font_family),
             ),
+            &prefs.editor.font_family,
+            EDITOR_SAMPLE,
             cx,
         )),
         row(
@@ -581,23 +632,73 @@ fn theme_menu(
     })
 }
 
+/// A font menu's entries: the common families this Mac has as (label, value) pairs, then
+/// every other installed family.
+struct FontChoices {
+    common: Vec<(String, String)>,
+    other: Vec<String>,
+}
+
 fn font_menu(
     id: &'static str,
     name: &'static str,
     current: &str,
-    choices: Vec<(String, String)>,
+    choices: FontChoices,
 ) -> impl IntoElement {
     let current = SharedString::from(current.to_owned());
     menu_button(id, current.clone(), move |menu| {
-        choices.iter().fold(menu, |menu, (label, value)| {
+        let item = |label: &String, value: &String| {
             let value = value.clone();
-            menu.item(
-                PopupMenuItem::new(label.clone())
-                    .checked(label.as_str() == current.as_ref())
-                    .on_click(move |_, _, cx| set(name, json!(value), cx)),
-            )
-        })
+            PopupMenuItem::new(label.clone())
+                .checked(label.as_str() == current.as_ref())
+                .on_click(move |_, _, cx| set(name, json!(value), cx))
+        };
+        let mut menu = choices
+            .common
+            .iter()
+            .fold(menu, |menu, (label, value)| menu.item(item(label, value)));
+        if !choices.other.is_empty() {
+            menu = menu.separator().label("Other installed fonts");
+        }
+        choices
+            .other
+            .iter()
+            .fold(menu, |menu, family| menu.item(item(family, family)))
     })
+}
+
+/// A font setting: the menu and a sample line set in the font.
+fn font_row(
+    label: &'static str,
+    hint: &'static str,
+    menu: impl IntoElement,
+    family: &str,
+    sample: &'static str,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let shown = platform_family(family).to_owned();
+    let control = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap_1p5()
+        .child(menu)
+        .child(
+            div()
+                .max_w_full()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(theme.secondary)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_family(shown)
+                .child(sample),
+        );
+    row(label, Some(hint), control, cx)
 }
 
 fn menu_button(
@@ -659,23 +760,28 @@ fn ui_font_label(family: &str) -> String {
     }
 }
 
-/// (label, value) pairs for the interface font menu.
-fn ui_font_choices(installed: Option<&Vec<String>>) -> Vec<(String, String)> {
-    let mut out = vec![(SYSTEM_UI_FONT.to_owned(), ".AppleSystemUIFont".to_owned())];
-    if let Some(installed) = installed {
-        out.extend(
-            UI_FONTS
-                .iter()
-                .filter(|f| installed.iter().any(|i| i == *f))
-                .map(|f| (f.to_string(), f.to_string())),
-        );
-    }
-    out
+/// The interface font menu: System, the common families, then the rest.
+fn ui_font_choices(installed: Option<&Vec<String>>) -> FontChoices {
+    let mut common = vec![(SYSTEM_UI_FONT.to_owned(), ".AppleSystemUIFont".to_owned())];
+    let Some(installed) = installed else {
+        return FontChoices {
+            common,
+            other: Vec::new(),
+        };
+    };
+    common.extend(
+        UI_FONTS
+            .iter()
+            .filter(|f| installed.iter().any(|i| i == *f))
+            .map(|f| (f.to_string(), f.to_string())),
+    );
+    let other = others(installed, |f| UI_FONTS.contains(&f));
+    FontChoices { common, other }
 }
 
-/// (label, value) pairs for the editor font menu: the known monospaced families that are
-/// installed, then any other installed family named as monospaced, then the current one.
-fn mono_font_choices(installed: Option<&Vec<String>>, current: &str) -> Vec<(String, String)> {
+/// The editor font menu: the known monospaced families that are installed, any other
+/// installed family named as monospaced, the current one, then every other family.
+fn mono_font_choices(installed: Option<&Vec<String>>, current: &str) -> FontChoices {
     let mut names: Vec<String> = match installed {
         Some(installed) => {
             let mut names: Vec<String> = MONO_FONTS
@@ -684,9 +790,7 @@ fn mono_font_choices(installed: Option<&Vec<String>>, current: &str) -> Vec<(Str
                 .map(|f| f.to_string())
                 .collect();
             for family in installed {
-                let lower = family.to_lowercase();
-                let mono = lower.contains("mono") || lower.contains(" code");
-                if mono && !family.starts_with('.') && !names.contains(family) {
+                if named_mono(family) && !family.starts_with('.') && !names.contains(family) {
                     names.push(family.clone());
                 }
             }
@@ -697,5 +801,73 @@ fn mono_font_choices(installed: Option<&Vec<String>>, current: &str) -> Vec<(Str
     if !names.iter().any(|n| n == current) {
         names.insert(0, current.to_owned());
     }
-    names.into_iter().map(|n| (n.clone(), n)).collect()
+    let other = installed
+        .map(|installed| others(installed, |f| f == current || names.iter().any(|n| n == f)))
+        .unwrap_or_default();
+    FontChoices {
+        common: names.into_iter().map(|n| (n.clone(), n)).collect(),
+        other,
+    }
+}
+
+fn named_mono(family: &str) -> bool {
+    let lower = family.to_lowercase();
+    lower.contains("mono") || lower.contains(" code") || lower.contains("nerd font")
+}
+
+/// Installed families, sorted, without the hidden system ones and those `listed` names.
+fn others(installed: &[String], listed: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = installed
+        .iter()
+        .filter(|f| !f.starts_with('.') && !listed(f))
+        .cloned()
+        .collect();
+    out.sort_by_key(|f| f.to_lowercase());
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn installed() -> Vec<String> {
+        [
+            "Zapfino",
+            ".SF NS",
+            "Menlo",
+            "Avenir",
+            "Hack Nerd Font",
+            "Arial",
+            "Fira Code",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn editor_menu_lists_code_fonts_then_every_other_family() {
+        let choices = mono_font_choices(Some(&installed()), "Menlo");
+        let common: Vec<_> = choices.common.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(common, ["Menlo", "Fira Code", "Hack Nerd Font"]);
+        assert_eq!(choices.other, ["Arial", "Avenir", "Zapfino"]);
+    }
+
+    #[test]
+    fn editor_menu_keeps_a_font_set_in_the_file() {
+        let choices = mono_font_choices(Some(&installed()), "Arial");
+        assert_eq!(choices.common[0].0, "Arial");
+        assert!(!choices.other.contains(&"Arial".to_string()));
+    }
+
+    #[test]
+    fn interface_menu_starts_with_system() {
+        let choices = ui_font_choices(Some(&installed()));
+        let common: Vec<_> = choices.common.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(common, ["System", "Avenir"]);
+        assert_eq!(
+            choices.other,
+            ["Arial", "Fira Code", "Hack Nerd Font", "Menlo", "Zapfino"]
+        );
+    }
 }
