@@ -9,10 +9,10 @@ defmodule Lsp do
       file: "lib/toy_mix/application.ex",
       lang: "elixir",
       probes: %{
-        hover: {6, "start_link", 2},
-        completion: {6, "Supervisor.", 11},
-        definition: {6, "Counter]", 1},
-        references: {6, "Counter]", 1}
+        hover: {7, "start_link", 2},
+        completion: {7, "Supervisor.", 11},
+        definition: {7, "Counter]", 1},
+        references: {7, "Counter]", 1}
       },
       opened: [{"start(_type, _args)", "start(_type, args)"}],
       messy: [{"([ToyMix.Counter], strategy: :one", "(  [ToyMix.Counter],strategy:   :one"}],
