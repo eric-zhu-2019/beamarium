@@ -16,21 +16,24 @@ use gpui::{
     App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
     Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, UniformListScrollHandle, Window, canvas, div, px, uniform_list,
+    Subscription, Task, UniformListScrollHandle, Window, canvas, div, px, svg, uniform_list,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Sizable as _};
 
 use crate::editor::{OpenFocus, watch};
 
+pub mod git;
 pub mod ops;
 pub use ops::NewKind;
 
+use git::GitState;
+
 /// The walk stops after this many entries, so a huge folder costs bounded time and memory.
 pub const MAX_ENTRIES: usize = 20_000;
-pub const ROW_HEIGHT: f32 = 22.;
+pub const ROW_HEIGHT: f32 = 24.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -336,6 +339,8 @@ enum Editing {
 /// The name being typed for a new entry or a rename.
 struct Edit {
     what: Editing,
+    /// The part of the first value to select once the box has the keyboard.
+    select: Range<usize>,
     input: Entity<InputState>,
     _events: Subscription,
 }
@@ -348,6 +353,7 @@ pub struct FileTree {
     expansion: Expansion,
     pub rows: Vec<Row>,
     pub truncated: bool,
+    git: git::Status,
     hooks: Hooks,
     /// The row the keyboard and the menus act on, drawn highlighted.
     pub selected: Option<PathBuf>,
@@ -375,6 +381,7 @@ impl FileTree {
             expansion: Expansion::default(),
             rows: Vec::new(),
             truncated: false,
+            git: git::Status::default(),
             hooks,
             selected: None,
             followed: None,
@@ -405,11 +412,12 @@ impl FileTree {
         let root = self.root.clone();
         let walk = cx
             .background_executor()
-            .spawn(async move { walk(&root, MAX_ENTRIES) });
+            .spawn(async move { (walk(&root, MAX_ENTRIES), git::status(&root)) });
         self.walking = Some(cx.spawn(async move |this, cx| {
-            let walked = walk.await;
+            let (walked, git) = walk.await;
             let _ = this.update(cx, |tree, cx| {
                 tree.walking = None;
+                tree.git = git;
                 (tree.walked, tree.truncated) = (Some(walked.0), walked.1);
                 tree.regroup(cx);
                 if std::mem::take(&mut tree.walk_again) {
@@ -549,6 +557,7 @@ impl FileTree {
         &mut self,
         what: Editing,
         value: &str,
+        select: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -565,14 +574,24 @@ impl FileTree {
                 .placeholder(placeholder)
                 .default_value(value.to_owned())
         });
-        let _events = cx.subscribe_in(&input, window, |tree, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                tree.commit_edit(window, cx);
-            }
-        });
+        let _events = cx.subscribe_in(
+            &input,
+            window,
+            |tree, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => tree.commit_edit(window, cx),
+                // Clicking away drops the name, unless a newer box already took its place.
+                InputEvent::Blur if tree.edit.as_ref().is_some_and(|e| e.input == *input) => {
+                    tree.cancel_edit();
+                    tree.error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         self.error = None;
         self.edit = Some(Edit {
             what,
+            select,
             input,
             _events,
         });
@@ -594,7 +613,12 @@ impl FileTree {
         if let Some(ix) = self.rows.iter().position(|r| r.path == dir) {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
         }
-        self.start_edit(Editing::New { dir, kind }, "", window, cx);
+        // A new file starts as its extension with the cursor before it.
+        let value = match kind {
+            NewKind::File => extension_for(&self.root, &dir),
+            NewKind::Folder => "",
+        };
+        self.start_edit(Editing::New { dir, kind }, value, 0..0, window, cx);
     }
 
     /// Starts renaming `at`, or the selected row. The top folder keeps its name.
@@ -607,7 +631,12 @@ impl FileTree {
         }
         let name = name_of(&path);
         self.selected = Some(path.clone());
-        self.start_edit(Editing::Rename { path }, &name, window, cx);
+        // Typing replaces the name and keeps the extension.
+        let stem = match name.rfind('.') {
+            Some(dot) if dot > 0 => dot,
+            _ => name.len(),
+        };
+        self.start_edit(Editing::Rename { path }, &name, 0..stem, window, cx);
     }
 
     fn cancel_edit(&mut self) {
@@ -694,9 +723,10 @@ impl FileTree {
         self.rebuild(cx);
     }
 
-    fn menu(&self, row: &Row, menu: PopupMenu, cx: &mut Context<Self>) -> PopupMenu {
+    /// The menu for a row, or for the empty space under the rows when there is none.
+    fn menu(&self, row: Option<&Row>, menu: PopupMenu, cx: &mut Context<Self>) -> PopupMenu {
         let tree = cx.entity().downgrade();
-        let path = row.path.clone();
+        let path = row.map_or(&self.root, |row| &row.path).clone();
         let item =
             |label: &'static str,
              act: fn(&mut FileTree, &Path, &mut Window, &mut Context<FileTree>)| {
@@ -705,38 +735,36 @@ impl FileTree {
                     let _ = tree.update(cx, |tree, cx| act(tree, &path, window, cx));
                 })
             };
-        let top = row.path == self.root;
-        let relative = row
-            .path
-            .strip_prefix(&self.root)
-            .unwrap_or(&row.path)
-            .to_path_buf();
-        menu.item(item("New File…", |t, p, w, cx| {
-            t.start_new(NewKind::File, Some(p), w, cx)
-        }))
-        .item(item("New Folder…", |t, p, w, cx| {
-            t.start_new(NewKind::Folder, Some(p), w, cx)
-        }))
-        .separator()
-        .item(item("Rename…", |t, p, w, cx| t.start_rename(Some(p), w, cx)).disabled(top))
-        .item(
-            item("Move to Trash", |t, p, w, cx| {
-                t.move_to_trash(Some(p), w, cx)
-            })
-            .disabled(top),
-        )
-        .separator()
-        .item(item("Reveal in Finder", |_, p, _, cx| cx.reveal_path(p)))
-        .item(item("Copy Path", |_, p, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()))
-        }))
-        .item(
-            PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(relative.display().to_string()))
-            }),
-        )
-        .separator()
-        .item(item("Collapse All", |t, _, _, cx| t.collapse_all(cx)))
+        let menu = menu
+            .item(item("New File…", |t, p, w, cx| {
+                t.start_new(NewKind::File, Some(p), w, cx)
+            }))
+            .item(item("New Folder…", |t, p, w, cx| {
+                t.start_new(NewKind::Folder, Some(p), w, cx)
+            }))
+            .separator();
+        if row.is_none() {
+            return menu.item(item("Collapse All", |t, _, _, cx| t.collapse_all(cx)));
+        }
+        let top = path == self.root;
+        let relative = path.strip_prefix(&self.root).unwrap_or(&path).to_path_buf();
+        menu.item(item("Rename…", |t, p, w, cx| t.start_rename(Some(p), w, cx)).disabled(top))
+            .item(item("Reveal in Finder", |_, p, _, cx| cx.reveal_path(p)))
+            .item(item("Copy Path", |_, p, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()))
+            }))
+            .item(
+                PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(relative.display().to_string()))
+                }),
+            )
+            .separator()
+            .item(
+                item("Move to Trash", |t, p, w, cx| {
+                    t.move_to_trash(Some(p), w, cx)
+                })
+                .disabled(top),
+            )
     }
 
     /// The row where a new entry's name is typed, drawn under the folder it goes in.
@@ -790,6 +818,19 @@ impl FileTree {
         for ix in range {
             let row_ix = match new_entry {
                 Some((at, depth)) if ix == at => {
+                    let folder = matches!(
+                        self.edit.as_ref().map(|e| &e.what),
+                        Some(Editing::New {
+                            kind: NewKind::Folder,
+                            ..
+                        })
+                    );
+                    let icon = if folder {
+                        "icons/folder.svg"
+                    } else {
+                        "icons/file.svg"
+                    };
+                    let faint = cx.theme().muted_foreground;
                     let input = self.name_input(cx);
                     out.push(
                         div()
@@ -797,8 +838,11 @@ impl FileTree {
                             .h(px(ROW_HEIGHT))
                             .flex()
                             .items_center()
-                            .pl(px(8. + 12. * depth as f32 + 14.))
-                            .pr_2()
+                            .gap_1p5()
+                            .pl(px(INSET + 6. + INDENT * depth as f32))
+                            .pr(px(INSET + 6.))
+                            .child(div().w(px(12.)).flex_shrink_0())
+                            .child(icon_of(icon, 13., faint))
                             .children(input)
                             .into_any_element(),
                     );
@@ -825,8 +869,9 @@ impl FileTree {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
+        let folder = row.kind != Kind::File;
         let marker = match row.kind {
-            Kind::File => " ",
+            Kind::File => "",
             _ if row.expanded => "▾",
             _ => "▸",
         };
@@ -837,22 +882,39 @@ impl FileTree {
             Kind::App => Some("app"),
             _ => None,
         };
+        let language = if folder {
+            None
+        } else {
+            language_icon(&row.name)
+        };
+        let icon = match language {
+            Some(icon) => icon_of(icon, 13., theme.primary),
+            None if folder => icon_of("icons/folder.svg", 13., theme.muted_foreground),
+            None => icon_of("icons/file.svg", 13., theme.muted_foreground),
+        };
+        let git = self.git.of(&row.path, folder);
+        let git_color = git.map(|state| match state {
+            GitState::Modified | GitState::Renamed => theme.warning,
+            GitState::Added | GitState::Untracked => theme.success,
+            GitState::Conflicted | GitState::Deleted => theme.danger,
+        });
         let selected = self.selected.as_ref() == Some(&row.path);
         let bounds = self.row_bounds.clone();
         let path = row.path.clone();
         let (clicked, pressed, menu_row) = (row.clone(), row.path.clone(), row.clone());
         let tree = cx.entity().downgrade();
         let editing = input.is_some();
-        div()
-            .id(gpui::ElementId::Name(row.path.display().to_string().into()))
+        let shown: SharedString = row.path.display().to_string().into();
+        let inner = div()
+            .id(gpui::ElementId::Name(shown.clone()))
             .relative()
-            .w_full()
-            .h(px(ROW_HEIGHT))
+            .size_full()
             .flex()
             .items_center()
-            .gap_1()
-            .pl(px(8. + 12. * row.depth as f32))
-            .pr_2()
+            .gap_1p5()
+            .pl(px(6. + INDENT * row.depth as f32))
+            .pr(px(6.))
+            .rounded_md()
             .text_sm()
             .whitespace_nowrap()
             .when(selected, |d| d.bg(theme.list_active))
@@ -862,20 +924,52 @@ impl FileTree {
             })
             .child(
                 div()
-                    .w(px(10.))
+                    .w(px(12.))
                     .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(9.))
                     .text_color(theme.muted_foreground)
                     .child(marker),
             )
+            .child(icon)
             .children(input)
             .when(!editing, |d| {
-                d.child(row.name.clone())
-                    .children(
-                        label.map(|l| div().text_xs().text_color(theme.muted_foreground).child(l)),
-                    )
-                    .on_click(cx.listener(move |tree, _, window, cx| {
-                        tree.click(&clicked, OpenFocus::Stay, window, cx)
-                    }))
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when_some(git_color, |d, color| d.text_color(color))
+                                .child(row.name.clone()),
+                        )
+                        .children(label.map(|l| {
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(l)
+                        })),
+                )
+                .children(git.zip(git_color).map(|(state, color)| {
+                    div()
+                        .id("git")
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(color)
+                        .child(if folder { "•" } else { state.letter() })
+                        .tooltip(move |window, cx| Tooltip::new(state.title()).build(window, cx))
+                }))
+                .on_click(cx.listener(move |tree, _, window, cx| {
+                    tree.click(&clicked, OpenFocus::Stay, window, cx)
+                }))
             })
             .child(
                 canvas(
@@ -895,11 +989,54 @@ impl FileTree {
                 }),
             )
             .context_menu(move |menu, _, cx| match tree.upgrade() {
-                Some(tree) => tree.update(cx, |tree, cx| tree.menu(&menu_row, menu, cx)),
+                Some(tree) => tree.update(cx, |tree, cx| tree.menu(Some(&menu_row), menu, cx)),
                 None => menu,
-            })
+            });
+        div()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px(px(INSET))
+            .child(inner)
             .into_any_element()
     }
+}
+
+/// Space between the panel's edge and a row's rounded highlight.
+const INSET: f32 = 6.;
+/// How far each level of folders moves its rows in.
+const INDENT: f32 = 14.;
+
+fn icon_of(path: &'static str, size: f32, color: gpui::Hsla) -> gpui::Svg {
+    svg()
+        .path(path)
+        .size(px(size))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+/// The icon for a file of one of the BEAM's languages, by its name.
+fn language_icon(name: &str) -> Option<&'static str> {
+    match Path::new(name).extension()?.to_str()? {
+        "ex" | "exs" | "eex" | "heex" | "leex" => Some("icons/elixir.svg"),
+        "erl" | "hrl" | "escript" => Some("icons/erlang.svg"),
+        _ => None,
+    }
+}
+
+/// What a new file in `dir` most likely ends in, from the build file nearest above it.
+fn extension_for(root: &Path, dir: &Path) -> &'static str {
+    for at in dir.ancestors().take_while(|at| at.starts_with(root)) {
+        if at.join("mix.exs").is_file() {
+            let test = dir
+                .strip_prefix(at)
+                .is_ok_and(|rest| rest.starts_with("test"));
+            return if test { ".exs" } else { ".ex" };
+        }
+        if at.join("rebar.config").is_file() {
+            return ".erl";
+        }
+    }
+    ".ex"
 }
 
 use gpui::prelude::FluentBuilder as _;
@@ -910,9 +1047,10 @@ impl Render for FileTree {
         if std::mem::take(&mut self.edit_needs_focus)
             && let Some(edit) = &self.edit
         {
+            let select = edit.select.clone();
             edit.input.update(cx, |input, cx| {
                 input.focus(window, cx);
-                input.select_all(window, cx);
+                input.set_selected_range(select, cx);
             });
         }
         let theme = cx.theme().clone();
@@ -932,46 +1070,66 @@ impl Render for FileTree {
                 .text_color(theme.danger)
                 .child(error)
         });
-        let new_button = |id: &'static str, label: &'static str, tip: &'static str, kind| {
-            Button::new(id)
-                .label(label)
-                .xsmall()
-                .ghost()
-                .tooltip(tip)
-                .on_click(
-                    cx.listener(move |tree, _, window, cx| tree.start_new(kind, None, window, cx)),
-                )
-        };
+        let icon_button =
+            |id: &'static str,
+             icon: &'static str,
+             tip: &'static str,
+             act: fn(&mut FileTree, &mut Window, &mut Context<FileTree>)| {
+                div()
+                    .id(id)
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .text_color(theme.muted_foreground)
+                    .hover(|s| s.bg(theme.list_hover))
+                    .child(icon_of(icon, 12., theme.muted_foreground))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .on_click(cx.listener(move |tree, _, window, cx| act(tree, window, cx)))
+            };
         let header = div()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .justify_between()
-            .pl_2()
-            .pr_1()
-            .py_0p5()
+            .gap_1()
+            .pl(px(14.))
+            .pr(px(10.))
+            .pt(px(6.))
+            .pb(px(2.))
             .child(
                 div()
-                    .text_xs()
+                    .flex_1()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme.muted_foreground)
                     .child("Files"),
             )
-            .child(
-                div()
-                    .flex()
-                    .child(new_button(
-                        "tree-new-file",
-                        "+ File",
-                        "New file in the selected folder",
-                        NewKind::File,
-                    ))
-                    .child(new_button(
-                        "tree-new-folder",
-                        "+ Folder",
-                        "New folder in the selected folder",
-                        NewKind::Folder,
-                    )),
-            );
+            .child(icon_button(
+                "tree-new-file",
+                "icons/plus.svg",
+                "New file",
+                |tree, window, cx| {
+                    let root = tree.root.clone();
+                    tree.start_new(NewKind::File, Some(&root), window, cx)
+                },
+            ))
+            .child(icon_button(
+                "tree-new-folder",
+                "icons/folder.svg",
+                "New folder",
+                |tree, window, cx| {
+                    let root = tree.root.clone();
+                    tree.start_new(NewKind::Folder, Some(&root), window, cx)
+                },
+            ))
+            .child(icon_button(
+                "tree-refresh",
+                "icons/refresh.svg",
+                "Refresh",
+                |tree, _, cx| tree.rewalk(cx),
+            ));
+        let tree = cx.entity().downgrade();
         let count = self.rows.len() + usize::from(self.new_entry_at().is_some());
         div()
             .id("file-tree-pane")
@@ -983,9 +1141,20 @@ impl Render for FileTree {
             .flex_col()
             .child(header)
             .child(
-                uniform_list("file-tree", count, cx.processor(Self::render_rows))
-                    .track_scroll(&self.scroll)
-                    .flex_1(),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        uniform_list("file-tree", count, cx.processor(Self::render_rows))
+                            .track_scroll(&self.scroll)
+                            .flex_1(),
+                    )
+                    .context_menu(move |menu, _, cx| match tree.upgrade() {
+                        Some(tree) => tree.update(cx, |tree, cx| tree.menu(None, menu, cx)),
+                        None => menu,
+                    }),
             )
             .children(error)
             .children(truncated)
@@ -995,6 +1164,31 @@ impl Render for FileTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_file_takes_the_extension_of_its_project() {
+        let keep = tempfile::tempdir().unwrap();
+        let root = keep.path();
+        for dir in ["mixy/lib/deep", "mixy/test/unit", "rebar/src", "plain"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("mixy/mix.exs"), "").unwrap();
+        std::fs::write(root.join("rebar/rebar.config"), "").unwrap();
+        let ext = |dir: &str| extension_for(root, &root.join(dir));
+        assert_eq!(ext("mixy/lib/deep"), ".ex");
+        assert_eq!(ext("mixy/test/unit"), ".exs");
+        assert_eq!(ext("rebar/src"), ".erl");
+        assert_eq!(ext("plain"), ".ex");
+    }
+
+    #[test]
+    fn beam_language_files_get_their_own_icon() {
+        assert_eq!(language_icon("a.ex"), Some("icons/elixir.svg"));
+        assert_eq!(language_icon("page.html.heex"), Some("icons/elixir.svg"));
+        assert_eq!(language_icon("a.hrl"), Some("icons/erlang.svg"));
+        assert_eq!(language_icon("README.md"), None);
+        assert_eq!(language_icon(".gitignore"), None);
+    }
 
     fn dir(path: &str, children: Vec<Node>) -> Node {
         Node {

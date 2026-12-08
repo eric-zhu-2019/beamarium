@@ -1,5 +1,6 @@
 #[cfg(debug_assertions)]
 mod appearance;
+mod assets;
 mod automation;
 mod editor;
 mod problems;
@@ -757,351 +758,360 @@ fn main() {
         .clone()
         .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../../core").into());
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        name_fonts_before_init(cx);
-        gpui_component::init(cx);
-        editor::languages::register();
-        appearance::init(&data_dir, cx);
-        cx.bind_keys(shortcuts::bindings(cx));
-        cx.set_menus(shortcuts::menus());
-        set_dock_icon();
-        cx.on_action(|_: &Quit, cx| cx.quit());
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            name_fonts_before_init(cx);
+            gpui_component::init(cx);
+            editor::languages::register();
+            appearance::init(&data_dir, cx);
+            cx.bind_keys(shortcuts::bindings(cx));
+            cx.set_menus(shortcuts::menus());
+            set_dock_icon();
+            cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let (tx, mut updates) = futures::channel::mpsc::unbounded();
-        let core = CoreClient::start(
-            CoreCommand::dev(core_dir),
-            args.folder.clone(),
-            Backoff::default(),
-            move |update| {
-                let _ = tx.unbounded_send(update);
-            },
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("beamarium: cannot open the core socket: {e}");
-            std::process::exit(1);
-        });
-        let core = Arc::new(core);
-        eprintln!("beamarium: socket_dir {}", core.socket_dir().display());
-
-        let core_for_quit = core.clone();
-        let restart_core = core.clone();
-        cx.on_action(move |_: &RestartCore, _| restart_core.restart());
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-
-        eprintln!("beamarium: data_dir {}", data_dir.display());
-        let (servers_tx, mut servers_changed) = futures::channel::mpsc::unbounded();
-        let (diagnostics, mut published) = futures::channel::mpsc::unbounded();
-        let changed = servers_tx.clone();
-        let servers = Servers::new(
-            beamarium_servers::default_store,
-            Settings::load(data_dir.join("settings.json")),
-            move || {
-                let _ = servers_tx.unbounded_send(());
-            },
-        );
-
-        let (files_tx, mut files_changed) = futures::channel::mpsc::unbounded();
-        let watch = Watch::start(&args.folder, move || {
-            let _ = files_tx.unbounded_send(());
-        })
-        .map_err(|e| eprintln!("beamarium: cannot watch {}: {e}", args.folder.display()))
-        .ok()
-        .map(Rc::new);
-        let folder = args.folder.clone();
-
-        let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-        let mut workspace = None;
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(720.), px(480.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(title),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    window
-                        .observe_window_appearance(|_, cx| appearance::appearance_changed(cx))
-                        .detach();
-                    let regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>> =
-                        Default::default();
-                    let editor = cx.new(|_| {
-                        let mut pane = EditorPane::new(regions.clone());
-                        pane.watch = watch.clone();
-                        pane.root = Some(
-                            std::fs::canonicalize(&args.folder)
-                                .unwrap_or_else(|_| args.folder.clone()),
-                        );
-                        pane
-                    });
-                    let runtime = cx.new(|cx| RuntimePanel::new(core.clone(), cx));
-                    let diagrams = cx.new(|_| DiagramTabs::new(core.clone(), runtime.downgrade()));
-                    runtime.update(cx, |panel, _| panel.diagrams = Some(diagrams.clone()));
-                    let open: tree::OpenFile = Rc::new({
-                        let editor = editor.clone();
-                        let diagrams = diagrams.clone();
-                        move |path, focus, window, cx| {
-                            diagrams.update(cx, |d, cx| d.show(None, cx));
-                            editor.update(cx, |pane, cx| pane.open_with(path, focus, window, cx))
-                        }
-                    });
-                    let hooks = tree::Hooks {
-                        open,
-                        unsaved_under: Rc::new({
-                            let editor = editor.clone();
-                            move |path, cx| editor.read(cx).unsaved_under(path)
-                        }),
-                        moved: Rc::new({
-                            let editor = editor.clone();
-                            move |old, new, window, cx| {
-                                editor.update(cx, |pane, cx| pane.path_moved(old, new, window, cx))
-                            }
-                        }),
-                    };
-                    let tree = cx.new(|cx| FileTree::new(folder, hooks, cx));
-                    let ws = cx.new(|cx| Workspace {
-                        _saved: cx
-                            .subscribe(&editor, |ws: &mut Workspace, _, saved, _| ws.saved(saved)),
-                        _active_file: cx.observe(&editor, |ws: &mut Workspace, editor, cx| {
-                            let active = editor.read(cx).active_path().map(Path::to_path_buf);
-                            ws.tree
-                                .update(cx, |tree, cx| tree.follow(active.as_deref(), cx));
-                        }),
-                        hotload: HotLoad::default(),
-                        status: CoreStatus::Starting,
-                        projects: None,
-                        core,
-                        servers,
-                        clients: BTreeMap::new(),
-                        envs: BTreeMap::new(),
-                        changed,
-                        diagnostics,
-                        settings_open: false,
-                        shortcuts: None,
-                        settings_shortcuts: None,
-                        settings_page: Default::default(),
-                        settings_focus: cx.focus_handle(),
-                        settings_previous: None,
-                        settings_focus_pending: false,
-                        log_open: None,
-                        frames: None,
-                        frames_generation: 0,
-                        paints: 0,
-                        regions,
-                        first_frame_logged: false,
-                        root: args.folder.clone(),
-                        editor,
-                        tree,
-                        runtime,
-                        diagrams,
-                        watch,
-                    });
-                    workspace = Some(ws.clone());
-                    cx.new(|cx| Root::new(ws, window, cx))
+            let (tx, mut updates) = futures::channel::mpsc::unbounded();
+            let core = CoreClient::start(
+                CoreCommand::dev(core_dir),
+                args.folder.clone(),
+                Backoff::default(),
+                move |update| {
+                    let _ = tx.unbounded_send(update);
                 },
             )
-            .expect("open the workspace window");
-        let workspace = workspace.expect("the window builder ran");
-        let editor = workspace.read(cx).editor.clone();
-        let _ = window.update(cx, |_, window, cx| {
-            appearance::sync_window(window, cx);
-            editor.update(cx, |pane, cx| pane.prefs_changed(window, cx));
-        });
-        let vim_editor = editor.clone();
-        cx.intercept_keystrokes(move |event, window, cx| {
-            let took = vim_editor.update(cx, |pane, cx| {
-                pane.vim_keystroke(&event.keystroke, window, cx)
+            .unwrap_or_else(|e| {
+                eprintln!("beamarium: cannot open the core socket: {e}");
+                std::process::exit(1);
             });
-            if took {
-                cx.stop_propagation();
-            }
-        })
-        .detach();
-        cx.observe_global::<appearance::Prefs>(move |cx| {
+            let core = Arc::new(core);
+            eprintln!("beamarium: socket_dir {}", core.socket_dir().display());
+
+            let core_for_quit = core.clone();
+            let restart_core = core.clone();
+            cx.on_action(move |_: &RestartCore, _| restart_core.restart());
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+
+            eprintln!("beamarium: data_dir {}", data_dir.display());
+            let (servers_tx, mut servers_changed) = futures::channel::mpsc::unbounded();
+            let (diagnostics, mut published) = futures::channel::mpsc::unbounded();
+            let changed = servers_tx.clone();
+            let servers = Servers::new(
+                beamarium_servers::default_store,
+                Settings::load(data_dir.join("settings.json")),
+                move || {
+                    let _ = servers_tx.unbounded_send(());
+                },
+            );
+
+            let (files_tx, mut files_changed) = futures::channel::mpsc::unbounded();
+            let watch = Watch::start(&args.folder, move || {
+                let _ = files_tx.unbounded_send(());
+            })
+            .map_err(|e| eprintln!("beamarium: cannot watch {}: {e}", args.folder.display()))
+            .ok()
+            .map(Rc::new);
+            let folder = args.folder.clone();
+
+            let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+            let mut workspace = None;
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(size(px(720.), px(480.))),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some(title),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        window
+                            .observe_window_appearance(|_, cx| appearance::appearance_changed(cx))
+                            .detach();
+                        let regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>> =
+                            Default::default();
+                        let editor = cx.new(|_| {
+                            let mut pane = EditorPane::new(regions.clone());
+                            pane.watch = watch.clone();
+                            pane.root = Some(
+                                std::fs::canonicalize(&args.folder)
+                                    .unwrap_or_else(|_| args.folder.clone()),
+                            );
+                            pane
+                        });
+                        let runtime = cx.new(|cx| RuntimePanel::new(core.clone(), cx));
+                        let diagrams =
+                            cx.new(|_| DiagramTabs::new(core.clone(), runtime.downgrade()));
+                        runtime.update(cx, |panel, _| panel.diagrams = Some(diagrams.clone()));
+                        let open: tree::OpenFile = Rc::new({
+                            let editor = editor.clone();
+                            let diagrams = diagrams.clone();
+                            move |path, focus, window, cx| {
+                                diagrams.update(cx, |d, cx| d.show(None, cx));
+                                editor
+                                    .update(cx, |pane, cx| pane.open_with(path, focus, window, cx))
+                            }
+                        });
+                        let hooks = tree::Hooks {
+                            open,
+                            unsaved_under: Rc::new({
+                                let editor = editor.clone();
+                                move |path, cx| editor.read(cx).unsaved_under(path)
+                            }),
+                            moved: Rc::new({
+                                let editor = editor.clone();
+                                move |old, new, window, cx| {
+                                    editor.update(cx, |pane, cx| {
+                                        pane.path_moved(old, new, window, cx)
+                                    })
+                                }
+                            }),
+                        };
+                        let tree = cx.new(|cx| FileTree::new(folder, hooks, cx));
+                        let ws = cx.new(|cx| Workspace {
+                            _saved: cx.subscribe(&editor, |ws: &mut Workspace, _, saved, _| {
+                                ws.saved(saved)
+                            }),
+                            _active_file: cx.observe(&editor, |ws: &mut Workspace, editor, cx| {
+                                let active = editor.read(cx).active_path().map(Path::to_path_buf);
+                                ws.tree
+                                    .update(cx, |tree, cx| tree.follow(active.as_deref(), cx));
+                            }),
+                            hotload: HotLoad::default(),
+                            status: CoreStatus::Starting,
+                            projects: None,
+                            core,
+                            servers,
+                            clients: BTreeMap::new(),
+                            envs: BTreeMap::new(),
+                            changed,
+                            diagnostics,
+                            settings_open: false,
+                            shortcuts: None,
+                            settings_shortcuts: None,
+                            settings_page: Default::default(),
+                            settings_focus: cx.focus_handle(),
+                            settings_previous: None,
+                            settings_focus_pending: false,
+                            log_open: None,
+                            frames: None,
+                            frames_generation: 0,
+                            paints: 0,
+                            regions,
+                            first_frame_logged: false,
+                            root: args.folder.clone(),
+                            editor,
+                            tree,
+                            runtime,
+                            diagrams,
+                            watch,
+                        });
+                        workspace = Some(ws.clone());
+                        cx.new(|cx| Root::new(ws, window, cx))
+                    },
+                )
+                .expect("open the workspace window");
+            let workspace = workspace.expect("the window builder ran");
+            let editor = workspace.read(cx).editor.clone();
             let _ = window.update(cx, |_, window, cx| {
                 appearance::sync_window(window, cx);
-                editor.update(cx, |pane, cx| pane.prefs_changed(window, cx))
+                editor.update(cx, |pane, cx| pane.prefs_changed(window, cx));
             });
-        })
-        .detach();
-        cx.activate(true);
-
-        let (activate, mut activations) = futures::channel::mpsc::unbounded();
-        holder.serve(move |activation| {
-            let _ = activate.unbounded_send(activation);
-        });
-        cx.spawn(async move |cx| {
-            while let Some(activation) = activations.next().await {
-                eprintln!("beamarium: another launch on this folder, bringing the window forward");
-                let shown = window.update(cx, |_, window, cx| {
-                    cx.activate(true);
-                    window.activate_window();
+            let vim_editor = editor.clone();
+            cx.intercept_keystrokes(move |event, window, cx| {
+                let took = vim_editor.update(cx, |pane, cx| {
+                    pane.vim_keystroke(&event.keystroke, window, cx)
                 });
-                if shown.is_err() {
-                    break;
+                if took {
+                    cx.stop_propagation();
                 }
-                activation.shown();
-            }
-        })
-        .detach();
-
-        let quit_core = core_for_quit;
-        let ws = workspace.clone();
-        let mut holder = Some(holder);
-        cx.on_app_quit(move |cx| {
-            // A launch from here on opens its own window.
-            drop(holder.take());
-            quit_core.shutdown();
-            let clients = ws.update(cx, |ws, _| std::mem::take(&mut ws.clients));
-            // Each drop stops its server within about a second, so stop them together, and
-            // quit after QUIT_WAIT whatever is left.
-            let (stopped, stops) = std::sync::mpsc::channel();
-            let n = clients.len();
-            for client in clients.into_values() {
-                let stopped = stopped.clone();
-                std::thread::spawn(move || {
-                    drop(client);
-                    let _ = stopped.send(());
+            })
+            .detach();
+            cx.observe_global::<appearance::Prefs>(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    appearance::sync_window(window, cx);
+                    editor.update(cx, |pane, cx| pane.prefs_changed(window, cx))
                 });
-            }
-            let deadline = Instant::now() + QUIT_WAIT;
-            for _ in 0..n {
-                if stops
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .is_err()
-                {
-                    eprintln!("beamarium: a language server did not stop in time");
-                    break;
-                }
-            }
-            async {}
-        })
-        .detach();
+            })
+            .detach();
+            cx.activate(true);
 
-        let ws = workspace.clone();
-        cx.spawn(async move |cx| {
-            while let Some(update) = updates.next().await {
-                let applied = window.update(cx, |_, window, cx| {
-                    ws.update(cx, |ws, cx| {
-                        ws.apply(update, cx);
-                        cx.notify();
+            let (activate, mut activations) = futures::channel::mpsc::unbounded();
+            holder.serve(move |activation| {
+                let _ = activate.unbounded_send(activation);
+            });
+            cx.spawn(async move |cx| {
+                while let Some(activation) = activations.next().await {
+                    eprintln!(
+                        "beamarium: another launch on this folder, bringing the window forward"
+                    );
+                    let shown = window.update(cx, |_, window, cx| {
+                        cx.activate(true);
+                        window.activate_window();
                     });
-                    window.refresh();
-                });
-                if applied.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        let ws = workspace.clone();
-        cx.spawn(async move |cx| {
-            while servers_changed.next().await.is_some() {
-                let applied = window.update(cx, |_, window, cx| {
-                    ws.update(cx, |ws, cx| {
-                        ws.sync_clients(cx);
-                        cx.notify();
-                    });
-                    window.refresh();
-                });
-                if applied.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        let ws = workspace.clone();
-        cx.spawn(async move |cx| {
-            while let Some((source, diagnostics)) = published.next().await {
-                let applied = window.update(cx, |_, _, cx| {
-                    ws.update(cx, |ws, cx| {
-                        ws.editor
-                            .update(cx, |pane, cx| pane.published(&source, diagnostics, cx));
-                        cx.notify();
-                    })
-                });
-                if applied.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        let ws = workspace.clone();
-        cx.spawn(async move |cx| {
-            while files_changed.next().await.is_some() {
-                let applied = window.update(cx, |_, window, cx| {
-                    ws.update(cx, |ws, cx| ws.files_changed(window, cx));
-                });
-                if applied.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        // A diagram in the editor's place holds no focus, so Cmd-S reaches no element there.
-        // The window is busy dispatching, so the save waits until the dispatch ends.
-        let ws = workspace.clone();
-        cx.on_action(move |_: &Save, cx| {
-            let ws = ws.clone();
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| {
-                    ws.update(cx, |ws, cx| ws.save(window, cx))
-                });
-            });
-        });
-
-        let ws = workspace.clone();
-        cx.on_action(move |_: &CloseTab, cx| {
-            let ws = ws.clone();
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| {
-                    ws.update(cx, |ws, cx| {
-                        ws.editor
-                            .update(cx, |pane, cx| pane.close_active(window, cx))
-                    })
-                });
-            });
-        });
-
-        let ws = workspace.clone();
-        cx.on_action(move |_: &OpenSettings, cx| {
-            ws.update(cx, |ws, cx| ws.open_settings(None, cx))
-        });
-
-        let ws = workspace.clone();
-        cx.on_action(move |_: &ShowShortcuts, cx| {
-            let ws = ws.clone();
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| {
-                    if let Some(open) = ws.read(cx).shortcuts.clone() {
-                        open.update(cx, |view, cx| view.close(window, cx));
-                        return;
+                    if shown.is_err() {
+                        break;
                     }
-                    let weak = ws.downgrade();
-                    let view = cx.new(|cx| ShortcutsView::new(weak, window, cx));
-                    ws.update(cx, |ws, cx| {
-                        ws.shortcuts = Some(view);
-                        cx.notify();
+                    activation.shown();
+                }
+            })
+            .detach();
+
+            let quit_core = core_for_quit;
+            let ws = workspace.clone();
+            let mut holder = Some(holder);
+            cx.on_app_quit(move |cx| {
+                // A launch from here on opens its own window.
+                drop(holder.take());
+                quit_core.shutdown();
+                let clients = ws.update(cx, |ws, _| std::mem::take(&mut ws.clients));
+                // Each drop stops its server within about a second, so stop them together, and
+                // quit after QUIT_WAIT whatever is left.
+                let (stopped, stops) = std::sync::mpsc::channel();
+                let n = clients.len();
+                for client in clients.into_values() {
+                    let stopped = stopped.clone();
+                    std::thread::spawn(move || {
+                        drop(client);
+                        let _ = stopped.send(());
+                    });
+                }
+                let deadline = Instant::now() + QUIT_WAIT;
+                for _ in 0..n {
+                    if stops
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .is_err()
+                    {
+                        eprintln!("beamarium: a language server did not stop in time");
+                        break;
+                    }
+                }
+                async {}
+            })
+            .detach();
+
+            let ws = workspace.clone();
+            cx.spawn(async move |cx| {
+                while let Some(update) = updates.next().await {
+                    let applied = window.update(cx, |_, window, cx| {
+                        ws.update(cx, |ws, cx| {
+                            ws.apply(update, cx);
+                            cx.notify();
+                        });
+                        window.refresh();
+                    });
+                    if applied.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            let ws = workspace.clone();
+            cx.spawn(async move |cx| {
+                while servers_changed.next().await.is_some() {
+                    let applied = window.update(cx, |_, window, cx| {
+                        ws.update(cx, |ws, cx| {
+                            ws.sync_clients(cx);
+                            cx.notify();
+                        });
+                        window.refresh();
+                    });
+                    if applied.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            let ws = workspace.clone();
+            cx.spawn(async move |cx| {
+                while let Some((source, diagnostics)) = published.next().await {
+                    let applied = window.update(cx, |_, _, cx| {
+                        ws.update(cx, |ws, cx| {
+                            ws.editor
+                                .update(cx, |pane, cx| pane.published(&source, diagnostics, cx));
+                            cx.notify();
+                        })
+                    });
+                    if applied.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            let ws = workspace.clone();
+            cx.spawn(async move |cx| {
+                while files_changed.next().await.is_some() {
+                    let applied = window.update(cx, |_, window, cx| {
+                        ws.update(cx, |ws, cx| ws.files_changed(window, cx));
+                    });
+                    if applied.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            // A diagram in the editor's place holds no focus, so Cmd-S reaches no element there.
+            // The window is busy dispatching, so the save waits until the dispatch ends.
+            let ws = workspace.clone();
+            cx.on_action(move |_: &Save, cx| {
+                let ws = ws.clone();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        ws.update(cx, |ws, cx| ws.save(window, cx))
                     });
                 });
             });
-        });
 
-        #[cfg(debug_assertions)]
-        if let Some(path) = args.automation
-            && let Err(e) = automation::serve(path, window.into(), workspace, cx)
-        {
-            eprintln!("beamarium: automation socket: {e}");
-            cx.quit();
-        }
-    });
+            let ws = workspace.clone();
+            cx.on_action(move |_: &CloseTab, cx| {
+                let ws = ws.clone();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        ws.update(cx, |ws, cx| {
+                            ws.editor
+                                .update(cx, |pane, cx| pane.close_active(window, cx))
+                        })
+                    });
+                });
+            });
+
+            let ws = workspace.clone();
+            cx.on_action(move |_: &OpenSettings, cx| {
+                ws.update(cx, |ws, cx| ws.open_settings(None, cx))
+            });
+
+            let ws = workspace.clone();
+            cx.on_action(move |_: &ShowShortcuts, cx| {
+                let ws = ws.clone();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        if let Some(open) = ws.read(cx).shortcuts.clone() {
+                            open.update(cx, |view, cx| view.close(window, cx));
+                            return;
+                        }
+                        let weak = ws.downgrade();
+                        let view = cx.new(|cx| ShortcutsView::new(weak, window, cx));
+                        ws.update(cx, |ws, cx| {
+                            ws.shortcuts = Some(view);
+                            cx.notify();
+                        });
+                    });
+                });
+            });
+
+            #[cfg(debug_assertions)]
+            if let Some(path) = args.automation
+                && let Err(e) = automation::serve(path, window.into(), workspace, cx)
+            {
+                eprintln!("beamarium: automation socket: {e}");
+                cx.quit();
+            }
+        });
 }
 
 /// Asks before killing processes that still run old code. Nothing is killed without Kill.
