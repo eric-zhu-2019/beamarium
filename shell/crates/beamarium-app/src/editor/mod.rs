@@ -20,6 +20,8 @@ use beamarium_app::preferences::EditorPrefs;
 use beamarium_app::{format, read_only};
 
 use crate::appearance::Prefs;
+use crate::runtime::diagram_tabs::DiagramTabs;
+use beamarium_diagrams::DiagramView;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -221,6 +223,9 @@ pub enum OpenFocus {
     Stay,
 }
 
+/// What a tab's close button does.
+type OnClose = dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App);
+
 pub struct EditorPane {
     pub store: BufferStore,
     tabs: Vec<Tab>,
@@ -260,6 +265,9 @@ pub struct EditorPane {
     regions: Rc<RefCell<BTreeMap<&'static str, Bounds<Pixels>>>>,
     /// Vim mode, while the preferences turn it on.
     pub vim: Option<vim::VimLayer>,
+    /// The diagram tabs, which share the tab bar with the files. The one that is shown
+    /// takes the place of the active file.
+    diagrams: Option<(Entity<DiagramTabs>, Subscription)>,
     /// Tabs to close once their save lands, for `:wq`.
     closing: BTreeSet<PathBuf>,
 }
@@ -317,12 +325,23 @@ impl EditorPane {
             perf: Perf::default(),
             regions,
             vim: None,
+            diagrams: None,
             closing: BTreeSet::new(),
         }
     }
 
     pub fn active_path(&self) -> Option<&Path> {
         self.active.map(|i| self.tabs[i].path.as_path())
+    }
+
+    pub fn set_diagrams(&mut self, diagrams: Entity<DiagramTabs>, cx: &mut Context<Self>) {
+        let changed = cx.observe(&diagrams, |_, _, cx| cx.notify());
+        self.diagrams = Some((diagrams, changed));
+    }
+
+    /// The diagram shown in place of the active file, with its tab's index.
+    fn diagram(&self, cx: &gpui::App) -> Option<(usize, Entity<DiagramView>)> {
+        self.diagrams.as_ref()?.0.read(cx).shown()
     }
 
     pub fn tab_paths(&self) -> impl Iterator<Item = &Path> {
@@ -812,14 +831,25 @@ impl EditorPane {
         self.check_disk(path, window, cx);
     }
 
+    /// Shows file tab `ix`, in place of a diagram if one is shown.
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diagram(cx).is_some()
+            && let Some((diagrams, _)) = &self.diagrams
+        {
+            diagrams.update(cx, |d, cx| d.show(None, cx));
+        }
+        self.select(ix, window, cx);
+    }
+
+    /// Makes file tab `ix` the active file. A diagram that is shown stays in front.
+    fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.active != Some(ix) {
             self.open_error = None;
             self.vim_switching_file(&self.tabs[ix].path.clone(), cx);
         }
         self.active = Some(ix);
         let stay = self.behind.take().is_some_and(|p| p == self.tabs[ix].path);
-        if !stay {
+        if !stay && self.diagram(cx).is_none() {
             self.tabs[ix]
                 .state
                 .update(cx, |state, cx| state.focus(window, cx));
@@ -850,7 +880,7 @@ impl EditorPane {
             self.completion = None;
             self.open_error = None;
             if !self.tabs.is_empty() {
-                self.activate(ix.min(self.tabs.len() - 1), window, cx);
+                self.select(ix.min(self.tabs.len() - 1), window, cx);
             }
         }
         cx.notify();
@@ -901,7 +931,11 @@ impl EditorPane {
 
     /// Closes the active tab, as Cmd-W does.
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.active {
+        if let Some((shown, _)) = self.diagram(cx)
+            && let Some((diagrams, _)) = &self.diagrams
+        {
+            diagrams.update(cx, |d, cx| d.close(shown, cx));
+        } else if let Some(ix) = self.active {
             self.request_close(ix, window, cx);
         }
     }
@@ -1203,34 +1237,39 @@ impl EditorPane {
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        div()
-            .flex()
-            .h(px(30.))
-            .flex_shrink_0()
-            .bg(theme.tab_bar)
-            .border_b_1()
-            .border_color(theme.border)
-            .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
-                let active = self.active == Some(ix);
-                let buffer = self.store.get(&tab.path);
+        let shown = self.diagram(cx).map(|(i, _)| i);
+        let tab = |id: gpui::ElementId, active: bool| {
+            div()
+                .id(id)
+                .group("tab")
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_3()
+                .text_sm()
+                .border_r_1()
+                .border_color(theme.border)
+                .when(active, |d| {
+                    d.bg(theme.tab_active)
+                        .text_color(theme.tab_active_foreground)
+                })
+                .when(!active, |d| d.text_color(theme.tab_foreground))
+        };
+        let files: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, file)| {
+                let active = self.active == Some(ix) && shown.is_none();
+                let buffer = self.store.get(&file.path);
                 let dirty = buffer.is_some_and(|b| b.is_dirty());
                 let read_only = buffer.is_some_and(|b| b.is_read_only());
-                div()
-                    .id(("tab", ix))
-                    .group("tab")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .text_sm()
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .when(active, |d| {
-                        d.bg(theme.tab_active)
-                            .text_color(theme.tab_active_foreground)
-                    })
-                    .when(!active, |d| d.text_color(theme.tab_foreground))
-                    .child(tab.title.clone())
+                let close = cx.listener(move |pane, _: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    pane.request_close(ix, window, cx);
+                });
+                tab(("tab", ix).into(), active)
+                    .child(file.title.clone())
                     .when(read_only, |d| {
                         d.child(
                             div()
@@ -1239,23 +1278,71 @@ impl EditorPane {
                                 .child("read-only"),
                         )
                     })
-                    .child(self.close_button(ix, active, dirty, cx))
+                    .child(self.close_button(
+                        ("close-tab", ix).into(),
+                        active,
+                        dirty,
+                        Box::new(close),
+                        cx,
+                    ))
                     .on_click(cx.listener(move |pane, _, window, cx| pane.activate(ix, window, cx)))
-            }))
+            })
+            .collect();
+        let titles: Vec<SharedString> = match &self.diagrams {
+            Some((diagrams, _)) => diagrams.read(cx).titles().map(Into::into).collect(),
+            None => vec![],
+        };
+        let diagrams: Vec<_> = titles
+            .into_iter()
+            .enumerate()
+            .map(|(ix, title)| {
+                let active = shown == Some(ix);
+                let close = cx.listener(move |pane, _: &gpui::ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some((diagrams, _)) = &pane.diagrams {
+                        diagrams.update(cx, |d, cx| d.close(ix, cx));
+                    }
+                });
+                tab(("diagram-tab", ix).into(), active)
+                    .child(title)
+                    .child(self.close_button(
+                        ("diagram-close", ix).into(),
+                        active,
+                        false,
+                        Box::new(close),
+                        cx,
+                    ))
+                    .on_click(cx.listener(move |pane, _, _, cx| {
+                        if let Some((diagrams, _)) = &pane.diagrams {
+                            diagrams.update(cx, |d, cx| d.show(Some(ix), cx));
+                        }
+                    }))
+            })
+            .collect();
+        div()
+            .flex()
+            .h(px(30.))
+            .flex_shrink_0()
+            .bg(theme.tab_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .children(files)
+            .children(diagrams)
     }
 
     /// A tab's close button. A tab with unsaved edits shows a dot in its place until hovered;
     /// other tabs show it while active or hovered.
     fn close_button(
         &self,
-        ix: usize,
+        id: gpui::ElementId,
         active: bool,
         dirty: bool,
+        close: Box<OnClose>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let close = div()
-            .id(("close-tab", ix))
+            .id(id)
             .absolute()
             .size_full()
             .flex()
@@ -1266,10 +1353,7 @@ impl EditorPane {
             .when(dirty || !active, |d| d.invisible())
             .group_hover("tab", |s| s.visible())
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |pane, _, window, cx| {
-                cx.stop_propagation();
-                pane.request_close(ix, window, cx);
-            }))
+            .on_click(close)
             .when(active, |d| {
                 d.child(self.region("tab_close").absolute().size_full())
             })
@@ -1341,6 +1425,27 @@ impl EditorPane {
 impl Render for EditorPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        let diagram = self.diagram(cx).map(|(_, view)| view);
+        let any_diagram = self
+            .diagrams
+            .as_ref()
+            .is_some_and(|(d, _)| d.read(cx).titles().next().is_some());
+        if let Some(view) = diagram {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.tab_bar(cx))
+                .child(
+                    div().flex_1().min_h_0().relative().child(view).child(
+                        self.region("diagram")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    ),
+                );
+        }
         let active = self
             .active
             .map(|ix| (self.tabs[ix].path.clone(), self.tabs[ix].state.clone()));
@@ -1367,7 +1472,9 @@ impl Render for EditorPane {
             .size_full()
             .flex()
             .flex_col()
-            .when(!self.tabs.is_empty(), |d| d.child(self.tab_bar(cx)))
+            .when(!self.tabs.is_empty() || any_diagram, |d| {
+                d.child(self.tab_bar(cx))
+            })
             .children(message)
             .children(notice)
             .children(banner)

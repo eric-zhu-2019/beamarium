@@ -594,15 +594,13 @@ impl Render for Workspace {
                     .map(|notice| div().px_2().text_sm().child(notice)),
             )
             .child(self.tree.clone());
-        let diagram = self.diagrams.read(cx).shown_view();
-        let pane = editor_content.is_none().then(|| match diagram {
-            Some(view) => self.region("diagram").flex_1().min_h_0().child(view),
-            None => div()
+        let pane = editor_content.is_none().then(|| {
+            div()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.editor.clone()),
+                .child(self.editor.clone())
         });
         let editor = self
             .region("editor")
@@ -610,7 +608,6 @@ impl Render for Workspace {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(self.diagrams.clone())
             .children(prompt)
             .children(old_code)
             .children(editor_content)
@@ -844,11 +841,10 @@ fn main() {
                         let diagrams =
                             cx.new(|_| DiagramTabs::new(core.clone(), runtime.downgrade()));
                         runtime.update(cx, |panel, _| panel.diagrams = Some(diagrams.clone()));
+                        editor.update(cx, |pane, cx| pane.set_diagrams(diagrams.clone(), cx));
                         let open: tree::OpenFile = Rc::new({
                             let editor = editor.clone();
-                            let diagrams = diagrams.clone();
                             move |path, focus, window, cx| {
-                                diagrams.update(cx, |d, cx| d.show(None, cx));
                                 editor
                                     .update(cx, |pane, cx| pane.open_with(path, focus, window, cx))
                             }

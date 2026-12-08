@@ -1,5 +1,5 @@
-//! Diagram tabs in the center area, beside the editor, and the cluster miniature in the
-//! runtime panel. A tab is subscribed only while it is the one shown.
+//! The diagrams open in the center area, whose tabs the editor draws beside its files, and
+//! the cluster miniature in the runtime panel. A tab is subscribed only while it is the one shown.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -8,11 +8,7 @@ use std::sync::Arc;
 use beamarium_app::core_client::CoreClient;
 use beamarium_diagrams::{DiagramEvent, DiagramView, Mode, Requests};
 use beamarium_protocol::{ToCore, ToShell, View};
-use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, div,
-};
-use gpui_component::ActiveTheme as _;
+use gpui::{AppContext as _, Context, Entity, Subscription, WeakEntity};
 
 use super::RuntimePanel;
 
@@ -38,7 +34,7 @@ pub struct DiagramTabs {
     up: Option<String>,
     connected: bool,
     tabs: Vec<Tab>,
-    /// The tab shown in place of the editor, if any.
+    /// The tab shown in place of a file, if any.
     shown: Option<usize>,
     miniature: Option<(Entity<DiagramView>, Subscription)>,
     runtime: WeakEntity<RuntimePanel>,
@@ -219,7 +215,7 @@ impl DiagramTabs {
         self.show(Some(index), cx);
     }
 
-    /// Shows tab `index`, or the editor for `None`, and pauses every other tab.
+    /// Shows tab `index`, or the active file for `None`, and pauses every other tab.
     pub fn show(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         let index = index.filter(|&i| i < self.tabs.len());
         self.shown = index;
@@ -245,7 +241,16 @@ impl DiagramTabs {
     }
 
     pub fn shown_view(&self) -> Option<Entity<DiagramView>> {
-        self.shown.map(|i| self.tabs[i].view.clone())
+        self.shown().map(|(_, view)| view)
+    }
+
+    /// The tab shown in place of a file, and its index.
+    pub fn shown(&self) -> Option<(usize, Entity<DiagramView>)> {
+        self.shown.map(|i| (i, self.tabs[i].view.clone()))
+    }
+
+    pub fn titles(&self) -> impl Iterator<Item = &str> {
+        self.tabs.iter().map(|t| t.title.as_str())
     }
 
     pub fn tab_views(&self) -> impl Iterator<Item = (Kind, &str, &Entity<DiagramView>, bool)> {
@@ -258,86 +263,6 @@ impl DiagramTabs {
     pub fn toggle_dir(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.shown_view() {
             view.update(cx, |v, cx| v.toggle_dir(cx));
-        }
-    }
-}
-
-impl gpui::Render for DiagramTabs {
-    /// The strip above the center area: the editor, then one chip per diagram.
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        if self.tabs.is_empty() {
-            return div();
-        }
-        let chip = |id: String, label: String, active: bool| {
-            div()
-                .id(gpui::ElementId::Name(id.into()))
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .text_xs()
-                .cursor_pointer()
-                .when_active(active, theme.accent, theme.accent_foreground)
-                .child(label)
-        };
-        let mut strip = div()
-            .flex()
-            .flex_shrink_0()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                chip(
-                    "diagram-tab-editor".into(),
-                    "Editor".into(),
-                    self.shown.is_none(),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.show(None, cx))),
-            );
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let active = self.shown == Some(i);
-            strip = strip.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        chip(format!("diagram-tab-{i}"), tab.title.clone(), active)
-                            .on_click(cx.listener(move |this, _, _, cx| this.show(Some(i), cx))),
-                    )
-                    .child(
-                        div()
-                            .id(gpui::ElementId::Name(format!("diagram-close-{i}").into()))
-                            .px_1()
-                            .text_xs()
-                            .cursor_pointer()
-                            .text_color(theme.muted_foreground)
-                            .child("×")
-                            .on_click(cx.listener(move |this, _, _, cx| this.close(i, cx))),
-                    ),
-            );
-        }
-        if self.shown.is_some_and(|i| self.tabs[i].kind == Kind::Tree) {
-            strip = strip.child(
-                chip("diagram-toggle-dir".into(), "Flip layout".into(), false)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_dir(cx))),
-            );
-        }
-        strip
-    }
-}
-
-trait WhenActive {
-    fn when_active(self, active: bool, bg: gpui::Hsla, fg: gpui::Hsla) -> Self;
-}
-
-impl WhenActive for gpui::Stateful<gpui::Div> {
-    fn when_active(self, active: bool, bg: gpui::Hsla, fg: gpui::Hsla) -> Self {
-        if active {
-            self.bg(bg).text_color(fg)
-        } else {
-            self
         }
     }
 }

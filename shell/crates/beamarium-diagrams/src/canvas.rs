@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beamarium_protocol::{EdgeKind, NodeRole, ToCore, ToShell, Vertex, VertexInfo, View};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Bounds, Context, ElementId, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, PathBuilder,
@@ -1166,6 +1167,12 @@ impl Render for DiagramView {
                     .right_2()
                     .flex()
                     .gap_1()
+                    .when(matches!(self.feed.view(), View::Tree { .. }), |d| {
+                        d.child(
+                            button("diagram-flip", "icons/flip.svg", "Flip the layout")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_dir(cx))),
+                        )
+                    })
                     .child(
                         button("diagram-zoom-in", "icons/plus.svg", "Zoom in")
                             .on_click(cx.listener(|this, _, _, cx| this.zoom_by(ZOOM_STEP, cx))),
