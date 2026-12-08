@@ -154,3 +154,39 @@ fn cluster_and_neighborhood_cards_never_overlap() {
         );
     }
 }
+
+#[test]
+fn a_large_neighborhood_is_a_clean_star_that_fits_a_window_at_a_readable_size() {
+    let n = 51;
+    let sizes = vec![Size { w: 190., h: 56. }; n];
+    let ring: Vec<usize> = (0..n).map(|v| usize::from(v > 0)).collect();
+    let lines: Vec<radial::Line> = (1..n)
+        .map(|v| radial::Line {
+            from: 0,
+            to: v,
+            monitor: false,
+        })
+        .collect();
+    let p = radial::layout(&ring, &sizes, &lines);
+    assert_no_overlap(&p, "neighborhood of 51");
+    let center = p.cards[0].center();
+    for v in 1..n {
+        let to = p.cards[v].center();
+        for (other, card) in p.cards.iter().enumerate().skip(1) {
+            if other == v {
+                continue;
+            }
+            let crossed = (0..=200).any(|i| {
+                let t = i as f32 / 200.;
+                let (x, y) = (
+                    center.x + (to.x - center.x) * t,
+                    center.y + (to.y - center.y) * t,
+                );
+                x > card.x && x < card.right() && y > card.y && y < card.bottom()
+            });
+            assert!(!crossed, "the line to card {v} runs behind card {other}");
+        }
+    }
+    let zoom = (1200. / p.extent.w).min(700. / p.extent.h);
+    assert!(zoom > 0.4, "fits a 1200 by 700 window at {zoom}");
+}
