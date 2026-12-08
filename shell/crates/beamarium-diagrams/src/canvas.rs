@@ -14,8 +14,9 @@ use gpui::{
     Bounds, Context, ElementId, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, PathBuilder,
     Pixels, Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, canvas, div, hsla, point, px,
+    Window, canvas, div, hsla, point, px, svg,
 };
+use gpui_component::tooltip::Tooltip;
 use serde_json::json;
 
 use crate::legend::{self, Sample};
@@ -58,6 +59,8 @@ pub enum DiagramEvent {
 const FLASH: Duration = Duration::from_millis(1500);
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.;
+/// How much one press of a zoom button zooms.
+const ZOOM_STEP: f32 = 1.25;
 const KEEP: usize = 2_000;
 
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +112,8 @@ pub struct DiagramView {
     placed: Option<Placed>,
     camera: Camera,
     fit_pending: bool,
+    /// Set by the Fit button: the next fit shows the whole diagram, a tree included.
+    fit_whole: bool,
     drag: Option<Drag>,
     dragged: bool,
     flashes: HashMap<String, Instant>,
@@ -136,6 +141,7 @@ impl DiagramView {
                 zoom: 1.,
             },
             fit_pending: true,
+            fit_whole: false,
             drag: None,
             dragged: false,
             flashes: HashMap::new(),
@@ -404,7 +410,7 @@ impl DiagramView {
         let extent = placement.extent;
         let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         let tree = matches!(self.feed.view(), View::Tree { .. });
-        if tree && self.mode == Mode::Full {
+        if tree && self.mode == Mode::Full && !self.fit_whole {
             // A wide tree fitted whole is unreadable, so a tree starts at full size with its
             // root at the start of the view and its first children beside it.
             let root = placement.cards.iter().min_by(|a, b| match self.dir {
@@ -440,6 +446,34 @@ impl DiagramView {
             },
             zoom,
         };
+    }
+
+    /// Sets the zoom so that the layout point under (`ax`, `ay`) in the view stays put.
+    fn zoom_about(&mut self, ax: f32, ay: f32, zoom: f32) {
+        let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let Camera { pan, zoom: old } = self.camera;
+        self.camera = Camera {
+            pan: Pt {
+                x: ax - (ax - pan.x) * (zoom / old),
+                y: ay - (ay - pan.y) * (zoom / old),
+            },
+            zoom,
+        };
+    }
+
+    /// Zooms by `factor` about the middle of the view, as the zoom buttons do.
+    pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let Some(b) = self.bounds.get() else { return };
+        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+        self.zoom_about(w / 2., h / 2., self.camera.zoom * factor);
+        cx.notify();
+    }
+
+    /// Shows the whole diagram, as the Fit button does.
+    pub fn fit_whole(&mut self, cx: &mut Context<Self>) {
+        self.fit_pending = true;
+        self.fit_whole = true;
+        cx.notify();
     }
 
     fn step_bench(&mut self, window: &mut Window) {
@@ -840,6 +874,7 @@ impl Render for DiagramView {
         {
             self.fit(b, &placement);
             self.fit_pending = false;
+            self.fit_whole = false;
         }
         let z = self.camera.zoom;
         let pan = self.camera.pan;
@@ -950,15 +985,7 @@ impl Render for DiagramView {
                     let new = (old * (1. + dy * 0.003)).clamp(MIN_ZOOM, MAX_ZOOM);
                     // Zooms about the pointer: the layout point under it stays put.
                     let at = e.position - b.origin;
-                    let (ax, ay) = (f32::from(at.x), f32::from(at.y));
-                    let pan = this.camera.pan;
-                    this.camera = Camera {
-                        pan: Pt {
-                            x: ax - (ax - pan.x) * (new / old),
-                            y: ay - (ay - pan.y) * (new / old),
-                        },
-                        zoom: new,
-                    };
+                    this.zoom_about(f32::from(at.x), f32::from(at.y), new);
                     cx.notify();
                 }))
                 .on_mouse_down(
@@ -1119,6 +1146,45 @@ impl Render for DiagramView {
         }
         if self.mode == Mode::Full {
             root = root.child(legend_panel(self.feed.view(), &pal));
+            let button = |id: &'static str, icon: &'static str, tip: &'static str| {
+                div()
+                    .id(id)
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.background)
+                    .hover(|s| s.bg(pal.group))
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    // A press on a button must not start a pan.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(svg().path(icon).size(px(14.)).text_color(pal.muted))
+            };
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_2()
+                    .right_2()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        button("diagram-zoom-in", "icons/plus.svg", "Zoom in")
+                            .on_click(cx.listener(|this, _, _, cx| this.zoom_by(ZOOM_STEP, cx))),
+                    )
+                    .child(
+                        button("diagram-zoom-out", "icons/minus.svg", "Zoom out").on_click(
+                            cx.listener(|this, _, _, cx| this.zoom_by(1. / ZOOM_STEP, cx)),
+                        ),
+                    )
+                    .child(
+                        button("diagram-fit", "icons/fit.svg", "Fit the whole diagram")
+                            .on_click(cx.listener(|this, _, _, cx| this.fit_whole(cx))),
+                    ),
+            );
         }
         if let Some(status) = status {
             root = root.child(

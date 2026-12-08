@@ -510,6 +510,7 @@ name = "beamarium-diagrams"
 version = "0.1.0"
 dependencies = [
  "beamarium-protocol",
+ "gpui-component",
  "gpui-pre",
  "serde_json",
 ]
