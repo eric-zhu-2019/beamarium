@@ -534,7 +534,7 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                 })
             })
             .collect();
-        json!({ "open": ws.settings_open, "servers": rows })
+        json!({ "open": ws.settings_open, "page": ws.settings_page.key(), "servers": rows })
     };
     let value = match what {
         "status" => return Ok(ws.status.label().into()),

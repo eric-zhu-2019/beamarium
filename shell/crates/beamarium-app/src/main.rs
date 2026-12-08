@@ -29,9 +29,9 @@ use editor::watch::Watch;
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
-    App, AppContext as _, Bounds, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, Styled as _, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, canvas, div, px, size,
+    App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, canvas, div, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::theme::Theme;
@@ -100,7 +100,13 @@ pub struct Workspace {
     pub settings_open: bool,
     /// The keyboard shortcuts screen, while it is open.
     pub shortcuts: Option<Entity<ShortcutsView>>,
-    pub settings_tab: settings_view::SettingsTab,
+    pub settings_page: settings_view::SettingsPage,
+    /// Holds focus while Settings is open, so Escape reaches it.
+    pub settings_focus: FocusHandle,
+    /// Where focus was before Settings opened, to give it back on close.
+    pub settings_previous: Option<FocusHandle>,
+    /// Settings opened since the last frame and still needs focus.
+    pub settings_focus_pending: bool,
     /// The shortcut list in Settings, made the first time Settings opens.
     pub settings_shortcuts: Option<Entity<ShortcutsList>>,
     /// The server whose log the editor area shows.
@@ -509,8 +515,11 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.regions.borrow_mut().clear();
         if self.settings_open && self.settings_shortcuts.is_none() {
-            self.settings_shortcuts = Some(cx.new(|cx| ShortcutsList::new(false, window, cx)));
+            self.settings_shortcuts = Some(cx.new(|cx| ShortcutsList::new(window, cx)));
         }
+        let settings = self
+            .settings_open
+            .then(|| settings_view::dialog(self, window, cx));
         let prompt = self
             .prompt()
             .map(|(kind, text)| servers_view::prompt_banner(kind, text, cx));
@@ -549,12 +558,6 @@ impl Render for Workspace {
                 })
                 .unwrap_or_default();
             Some(servers_view::log_panel(kind, lines, cx))
-        } else if self.settings_open {
-            Some(servers_view::settings_panel(
-                self,
-                self.servers.settings_rows(),
-                cx,
-            ))
         } else {
             None
         };
@@ -684,6 +687,7 @@ impl Render for Workspace {
             )
             .child(bottom)
             .child(status)
+            .children(settings)
             .children(
                 self.shortcuts
                     .clone()
@@ -858,7 +862,10 @@ fn main() {
                         settings_open: false,
                         shortcuts: None,
                         settings_shortcuts: None,
-                        settings_tab: Default::default(),
+                        settings_page: Default::default(),
+                        settings_focus: cx.focus_handle(),
+                        settings_previous: None,
+                        settings_focus_pending: false,
                         log_open: None,
                         frames: None,
                         frames_generation: 0,
@@ -1045,10 +1052,7 @@ fn main() {
 
         let ws = workspace.clone();
         cx.on_action(move |_: &OpenSettings, cx| {
-            ws.update(cx, |ws, cx| {
-                ws.settings_open = true;
-                cx.notify();
-            })
+            ws.update(cx, |ws, cx| ws.open_settings(None, cx))
         });
 
         let ws = workspace.clone();

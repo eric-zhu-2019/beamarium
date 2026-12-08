@@ -1,14 +1,16 @@
-//! The Appearance and Editor sections of Settings. Every control writes `settings.json`
-//! through [`Prefs::set`], so the file and the window always agree.
+//! Settings: a dialog over the window with a page list on the left, one page of rows on
+//! the right, and Done. Every control writes `settings.json` through [`Prefs::set`], so the
+//! file and the window always agree.
 
 use beamarium_app::preferences::{
     EDITOR_FONT_SIZES, Preferences, ThemeMode, UI_FONT_SIZES, platform_family,
 };
 use gpui::{
-    App, Context, Div, ElementId, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div,
+    AnyElement, App, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px, relative,
 };
-use gpui_component::button::Button;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _};
@@ -50,147 +52,415 @@ const SYSTEM_UI_FONT: &str = "System";
 
 /// The page Settings shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SettingsTab {
+pub enum SettingsPage {
     #[default]
     General,
+    Editor,
+    Vim,
+    Servers,
     Shortcuts,
 }
 
-pub fn sections(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
+impl SettingsPage {
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Editor,
+        Self::Vim,
+        Self::Servers,
+        Self::Shortcuts,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Editor => "Editor",
+            Self::Vim => "Vim",
+            Self::Servers => "Language Servers",
+            Self::Shortcuts => "Keyboard Shortcuts",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Editor => "editor",
+            Self::Vim => "vim",
+            Self::Servers => "servers",
+            Self::Shortcuts => "shortcuts",
+        }
+    }
+
+    /// The automation region of the page's button in the list.
+    fn region(self) -> &'static str {
+        match self {
+            Self::General => "settings_page_general",
+            Self::Editor => "settings_page_editor",
+            Self::Vim => "settings_page_vim",
+            Self::Servers => "settings_page_servers",
+            Self::Shortcuts => "settings_page_shortcuts",
+        }
+    }
+}
+
+impl Workspace {
+    pub fn open_settings(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            self.settings_open = true;
+            self.settings_focus_pending = true;
+        }
+        if let Some(page) = page {
+            self.settings_page = page;
+        }
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.settings_focus_pending = false;
+        if let Some(previous) = self.settings_previous.take() {
+            window.focus(&previous, cx);
+        }
+        cx.notify();
+    }
+
+    fn show_settings_page(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_page = page;
+        match (page, self.settings_shortcuts.clone()) {
+            (SettingsPage::Shortcuts, Some(list)) => list.update(cx, |l, cx| l.focus(window, cx)),
+            _ => window.focus(&self.settings_focus, cx),
+        }
+        cx.notify();
+    }
+}
+
+/// The dialog, drawn over the whole window while Settings is open.
+pub fn dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
+    if ws.settings_focus_pending {
+        ws.settings_focus_pending = false;
+        ws.settings_previous = window.focused(cx);
+        window.focus(&ws.settings_focus, cx);
+    }
+    let page = ws.settings_page;
+    let rows = match page {
+        SettingsPage::General => general_rows(ws, cx),
+        SettingsPage::Editor => editor_rows(ws, cx),
+        SettingsPage::Vim => vim_rows(ws, cx),
+        SettingsPage::Servers => crate::servers_view::server_rows(ws, cx),
+        SettingsPage::Shortcuts => Vec::new(),
+    };
+    let warnings = warnings(ws, cx);
+    let content = if page == SettingsPage::Shortcuts {
+        div()
+            .flex_1()
+            .min_h_0()
+            .children(ws.settings_shortcuts.clone())
+            .into_any_element()
+    } else {
+        div()
+            .id("settings-page")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(warnings)
+            .child(div().flex().flex_col().children(rows))
+            .into_any_element()
+    };
+    let mut nav = Vec::new();
+    for page in SettingsPage::ALL {
+        nav.push(nav_button(ws, page, cx));
+    }
+    let theme = cx.theme().clone();
+    ws.region("settings")
+        .id("settings-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .flex()
+        .justify_center()
+        .items_start()
+        .pt(px(48.))
+        .bg(theme.overlay)
+        .capture_key_down(cx.listener(|ws, event: &gpui::KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                ws.close_settings(window, cx);
+            }
+        }))
+        .on_click(cx.listener(|ws, _, window, cx| ws.close_settings(window, cx)))
+        .child(
+            div()
+                .id("settings-dialog")
+                .track_focus(&ws.settings_focus)
+                .w(px(780.))
+                .h(relative(0.82))
+                .flex()
+                .overflow_hidden()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .text_color(theme.foreground)
+                .text_sm()
+                .shadow_lg()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w(px(190.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .px_2()
+                        .py_3()
+                        .bg(theme.sidebar)
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .children(nav),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px_5()
+                        .pt_3()
+                        .pb_4()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(page.title()),
+                                )
+                                .child(
+                                    ws.region("settings_done").child(
+                                        Button::new("settings-done")
+                                            .label("Done")
+                                            .small()
+                                            .primary()
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.close_settings(window, cx)
+                                            })),
+                                    ),
+                                ),
+                        )
+                        .child(content),
+                ),
+        )
+        .into_any_element()
+}
+
+fn nav_button(ws: &Workspace, page: SettingsPage, cx: &mut Context<Workspace>) -> AnyElement {
+    let theme = cx.theme();
+    let active = ws.settings_page == page;
+    let hover = theme.sidebar_accent.opacity(0.5);
+    let button = ws
+        .region(page.region())
+        .id(page.region())
+        .h_7()
+        .px_2p5()
+        .flex()
+        .items_center()
+        .rounded_md()
+        .cursor_pointer();
+    let button = if active {
+        button
+            .bg(theme.sidebar_accent)
+            .text_color(theme.sidebar_accent_foreground)
+            .font_weight(FontWeight::MEDIUM)
+    } else {
+        button
+            .text_color(theme.sidebar_foreground)
+            .hover(move |s| s.bg(hover))
+    };
+    button
+        .child(page.title())
+        .on_click(cx.listener(move |ws, _, window, cx| ws.show_settings_page(page, window, cx)))
+        .into_any_element()
+}
+
+/// Problems reading or writing settings.json, shown on every page.
+fn warnings(ws: &Workspace, cx: &App) -> Option<Div> {
+    let warnings = cx.global::<Prefs>().warnings.clone();
+    if warnings.is_empty() {
+        return None;
+    }
+    let theme = cx.theme();
+    Some(
+        ws.region("settings_warnings")
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(theme.warning.opacity(0.15))
+            .border_1()
+            .border_color(theme.warning)
+            .children(warnings.into_iter().map(|w| div().child(w))),
+    )
+}
+
+fn general_rows(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
     Prefs::request_fonts(cx);
     let prefs = Prefs::get(cx).clone();
-    let warnings = cx.global::<Prefs>().warnings.clone();
     let fonts = cx.global::<Prefs>().fonts.clone();
-    let mut out = Vec::new();
-    if !warnings.is_empty() {
-        let theme = cx.theme();
-        out.push(
-            ws.region("settings_warnings")
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .bg(theme.warning.opacity(0.15))
-                .border_1()
-                .border_color(theme.warning)
-                .children(warnings.into_iter().map(|w| div().child(w))),
-        );
-    }
-    out.push(heading("Appearance", cx));
-    out.push(card(
-        ws,
-        "settings_appearance",
-        vec![
-            row("Theme", mode_buttons(&prefs), cx),
-            row(
-                "Light theme",
-                theme_menu("theme-light", "theme.light", &prefs.theme.light, false, cx),
-                cx,
+    vec![
+        ws.region("settings_theme").child(row(
+            "Theme",
+            Some("System follows macOS between light and dark."),
+            mode_buttons(&prefs),
+            cx,
+        )),
+        row(
+            "Light theme",
+            None,
+            theme_menu("theme-light", "theme.light", &prefs.theme.light, false, cx),
+            cx,
+        ),
+        row(
+            "Dark theme",
+            None,
+            theme_menu("theme-dark", "theme.dark", &prefs.theme.dark, true, cx),
+            cx,
+        ),
+        row(
+            "Interface font",
+            Some("Menus, panels, tabs and messages."),
+            font_menu(
+                "ui-font",
+                "ui.font_family",
+                &ui_font_label(&prefs.ui.font_family),
+                ui_font_choices(fonts.as_deref()),
             ),
-            row(
-                "Dark theme",
-                theme_menu("theme-dark", "theme.dark", &prefs.theme.dark, true, cx),
-                cx,
+            cx,
+        ),
+        row(
+            "Interface size",
+            None,
+            stepper("ui-size", "ui.font_size", prefs.ui.font_size, UI_FONT_SIZES),
+            cx,
+        ),
+        row(
+            "Settings file",
+            Some("Settings this window doesn't show, and your own themes, go in settings.json."),
+            open_file_button(),
+            cx,
+        ),
+    ]
+}
+
+fn editor_rows(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
+    Prefs::request_fonts(cx);
+    let prefs = Prefs::get(cx).clone();
+    let fonts = cx.global::<Prefs>().fonts.clone();
+    vec![
+        ws.region("settings_editor_font").child(row(
+            "Font",
+            Some("Code in the editor."),
+            font_menu(
+                "editor-font",
+                "editor.font_family",
+                &prefs.editor.font_family,
+                mono_font_choices(fonts.as_deref(), &prefs.editor.font_family),
             ),
-            row(
-                "Interface font",
-                font_menu(
-                    "ui-font",
-                    "ui.font_family",
-                    &ui_font_label(&prefs.ui.font_family),
-                    ui_font_choices(fonts.as_deref()),
-                ),
-                cx,
+            cx,
+        )),
+        row(
+            "Font size",
+            None,
+            stepper(
+                "editor-size",
+                "editor.font_size",
+                prefs.editor.font_size,
+                EDITOR_FONT_SIZES,
             ),
-            row(
-                "Interface size",
-                stepper("ui-size", "ui.font_size", prefs.ui.font_size, UI_FONT_SIZES),
-                cx,
+            cx,
+        ),
+        row("Tab size", None, tab_buttons(&prefs), cx),
+        row(
+            "Wrapping",
+            None,
+            switch(
+                "soft-wrap",
+                "editor.soft_wrap",
+                "Wrap long lines",
+                prefs.editor.soft_wrap,
             ),
-        ],
-        cx,
-    ));
-    out.push(heading("Editor", cx));
-    out.push(card(
-        ws,
-        "settings_editor",
-        vec![
-            row(
-                "Font",
-                font_menu(
-                    "editor-font",
-                    "editor.font_family",
-                    &prefs.editor.font_family,
-                    mono_font_choices(fonts.as_deref(), &prefs.editor.font_family),
-                ),
-                cx,
+            cx,
+        ),
+        row(
+            "Line numbers",
+            None,
+            switch(
+                "line-numbers",
+                "editor.line_numbers",
+                "Show line numbers",
+                prefs.editor.line_numbers,
             ),
-            row(
-                "Font size",
-                stepper(
-                    "editor-size",
-                    "editor.font_size",
-                    prefs.editor.font_size,
-                    EDITOR_FONT_SIZES,
-                ),
-                cx,
+            cx,
+        ),
+        row(
+            "Whitespace",
+            None,
+            switch(
+                "show-whitespace",
+                "editor.show_whitespace",
+                "Show spaces and tabs",
+                prefs.editor.show_whitespace,
             ),
-            row("Tab size", tab_buttons(&prefs), cx),
-            row(
-                "Soft wrap",
-                switch("soft-wrap", "editor.soft_wrap", prefs.editor.soft_wrap),
-                cx,
+            cx,
+        ),
+    ]
+}
+
+fn vim_rows(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
+    let prefs = Prefs::get(cx).clone();
+    vec![
+        ws.region("settings_vim").child(row(
+            "Keys",
+            Some("Esc goes to Normal mode. Keyboard Shortcuts lists every vim key."),
+            switch(
+                "vim-enabled",
+                "vim.enabled",
+                "Vim keys in the editor",
+                prefs.vim.enabled,
             ),
-            row(
-                "Line numbers",
-                switch(
-                    "line-numbers",
-                    "editor.line_numbers",
-                    prefs.editor.line_numbers,
-                ),
-                cx,
+            cx,
+        )),
+        row(
+            "Clipboard",
+            Some(
+                "When off, yank and put keep to vim's registers, and \"+ still reaches the clipboard.",
             ),
-            row(
-                "Show whitespace",
-                switch(
-                    "show-whitespace",
-                    "editor.show_whitespace",
-                    prefs.editor.show_whitespace,
-                ),
-                cx,
+            switch(
+                "vim-clipboard",
+                "vim.system_clipboard",
+                "Yank and put use the macOS clipboard",
+                prefs.vim.system_clipboard,
             ),
-        ],
-        cx,
-    ));
-    out.push(heading("Vim", cx));
-    out.push(card(
-        ws,
-        "settings_vim",
-        vec![
-            row(
-                "Vim mode",
-                switch("vim-enabled", "vim.enabled", prefs.vim.enabled),
-                cx,
-            ),
-            row(
-                "System clipboard",
-                switch(
-                    "vim-clipboard",
-                    "vim.system_clipboard",
-                    prefs.vim.system_clipboard,
-                ),
-                cx,
-            ),
-        ],
-        cx,
-    ));
-    out
+            cx,
+        ),
+    ]
 }
 
 /// "Open settings.json" for the keys the view does not show and for user themes.
-pub fn open_file_button() -> Button {
+fn open_file_button() -> Button {
     Button::new("settings-open-file")
         .label("Open settings.json")
         .xsmall()
@@ -213,39 +483,53 @@ fn set(name: &'static str, value: serde_json::Value, cx: &mut App) {
     }
 }
 
-fn heading(text: &'static str, cx: &App) -> Div {
-    div()
-        .flex_shrink_0()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
+/// One setting: its name on the left, the control on the right with a hint under it.
+pub fn row(
+    label: &'static str,
+    hint: Option<&'static str>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    hint_row(label, hint.map(SharedString::from), control, cx)
 }
 
-fn card(ws: &Workspace, region: &'static str, rows: Vec<Div>, cx: &App) -> Div {
-    ws.region(region)
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_2()
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded_md()
-        .children(rows)
-}
-
-fn row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+pub fn hint_row(
+    label: &'static str,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
     div()
         .flex()
-        .items_center()
-        .gap_3()
+        .gap_4()
+        .py_2p5()
+        .border_t_1()
+        .border_color(theme.border)
         .child(
             div()
-                .w_32()
+                .w(px(130.))
                 .flex_shrink_0()
-                .text_color(cx.theme().foreground)
+                .pt_0p5()
+                .text_right()
                 .child(label),
         )
-        .child(control)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_1p5()
+                .child(control)
+                .children(hint.map(|hint| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(hint)
+                })),
+        )
 }
 
 fn mode_buttons(prefs: &Preferences) -> Div {
@@ -359,9 +643,10 @@ fn stepper(
         )
 }
 
-fn switch(id: &'static str, name: &'static str, on: bool) -> Switch {
+fn switch(id: &'static str, name: &'static str, label: &'static str, on: bool) -> Switch {
     Switch::new(id)
         .checked(on)
+        .label(label)
         .small()
         .on_click(move |checked, _, cx| set(name, json!(*checked), cx))
 }

@@ -2,7 +2,6 @@
 //! screen (⇧⌘/) are built from it, and the screen reads each key back from the keymap, so
 //! it shows what a key press really does.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Action, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyBinding, Menu, MenuItem, ParentElement as _, Render, SharedString,
@@ -270,14 +269,11 @@ fn matches(row: &Row, words: &[String]) -> bool {
 /// so does the shortcuts screen.
 pub struct ShortcutsList {
     filter: Entity<InputState>,
-    /// Fill the parent and scroll inside it, as on the shortcuts screen. Settings scrolls
-    /// as a whole, so there the list takes its full height.
-    fill: bool,
     _filter_changed: Subscription,
 }
 
 impl ShortcutsList {
-    pub fn new(fill: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter shortcuts"));
         let _filter_changed = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -286,9 +282,12 @@ impl ShortcutsList {
         });
         Self {
             filter,
-            fill,
             _filter_changed,
         }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.filter.update(cx, |f, cx| f.focus(window, cx));
     }
 }
 
@@ -354,20 +353,14 @@ impl Render for ShortcutsList {
                 .text_color(theme.muted_foreground)
                 .child("Vim keys show here when Vim mode is on.")
         });
-        let rows = div().pr_2().child(list).children(empty);
-        let rows = if self.fill {
-            div()
-                .id("shortcuts-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(rows)
-                .into_any_element()
-        } else {
-            rows.into_any_element()
-        };
+        let rows = div()
+            .id("shortcuts-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(div().pr_2().child(list).children(empty));
         div()
-            .when(self.fill, |d| d.size_full())
+            .size_full()
             .flex()
             .flex_col()
             .gap_2()
@@ -392,7 +385,7 @@ impl ShortcutsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let previous = window.focused(cx);
-        let list = cx.new(|cx| ShortcutsList::new(true, window, cx));
+        let list = cx.new(|cx| ShortcutsList::new(window, cx));
         let filter = list.read(cx).filter.clone();
         filter.update(cx, |f, cx| f.focus(window, cx));
         Self {
@@ -418,6 +411,7 @@ impl Render for ShortcutsView {
         let theme = cx.theme().clone();
         div()
             .id("shortcuts-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()

@@ -4,14 +4,13 @@ use beamarium_app::servers::{Button as ItemButton, SettingsRow};
 use beamarium_servers::settings::SourceSetting;
 use beamarium_servers::{Channel, ServerKind};
 use gpui::{
-    Context, Div, ElementId, InteractiveElement as _, ParentElement as _, PathPromptOptions,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    Context, Div, ElementId, ParentElement as _, PathPromptOptions, SharedString, Styled as _, div,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _};
 
 use crate::Workspace;
-use crate::settings_view::SettingsTab;
+use crate::settings_view::SettingsPage;
 
 impl Workspace {
     /// Presses a status item, prompt, or Settings button, the same way for a click and for
@@ -20,10 +19,10 @@ impl Workspace {
         match button {
             ItemButton::UseMyOwn => {
                 self.servers.press(kind, button);
-                self.settings_open = true;
+                self.open_settings(Some(SettingsPage::Servers), cx);
             }
             ItemButton::ChooseBinary => {
-                self.settings_open = true;
+                self.open_settings(Some(SettingsPage::Servers), cx);
                 let answer = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
                     directories: false,
@@ -151,124 +150,34 @@ pub fn prompt_banner(kind: ServerKind, text: String, cx: &mut Context<Workspace>
         )
 }
 
-pub fn settings_panel(ws: &Workspace, rows: Vec<SettingsRow>, cx: &mut Context<Workspace>) -> Div {
-    let theme = cx.theme();
-    let muted = theme.muted_foreground;
-    let border = theme.border;
-    let general = ws.settings_tab == SettingsTab::General;
-    let (preferences, rows) = if general {
-        (crate::settings_view::sections(ws, cx), rows)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let shortcuts = if general {
-        None
-    } else {
-        ws.settings_shortcuts.clone()
-    };
-    let tabs = settings_tabs(ws, cx);
-    let panel = div()
-        .id("settings")
-        .size_full()
-        .overflow_y_scroll()
-        .p_4()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .text_sm()
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(div().text_lg().child("Settings"))
-                        .child(tabs),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(crate::settings_view::open_file_button())
-                        .child(
-                            Button::new("settings-close")
-                                .label("Close")
-                                .xsmall()
-                                .outline()
-                                .on_click(cx.listener(|ws, _, _, cx| {
-                                    ws.settings_open = false;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-        .children(preferences)
-        .children(shortcuts)
-        .children(general.then(|| {
-            div()
-                .flex_shrink_0()
-                .text_color(muted)
-                .child("Language servers")
-        }))
-        .children(rows.into_iter().map(|row| {
-            let (card, choose) = match row.kind {
+/// The Language Servers page of Settings: one row per server.
+pub fn server_rows(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
+    ws.servers
+        .settings_rows()
+        .into_iter()
+        .map(|row| {
+            let (region, choose) = match row.kind {
                 ServerKind::Expert => ("settings_expert", "choose_expert"),
                 ServerKind::Elp => ("settings_elp", "choose_elp"),
             };
-            ws.region(card)
-                .flex_shrink_0()
+            let controls = div()
+                .w_full()
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap_1()
-                .p_2()
-                .border_1()
-                .border_color(border)
-                .rounded_md()
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(div().w_16().child(row.kind.name()))
-                        .child(div().text_color(muted).child(row.in_use_text())),
-                )
+                .gap_1p5()
                 .child(source_buttons(&row, cx))
                 .children(path_row(ws, choose, &row, cx))
                 .children(channel_buttons(&row, cx))
-                .child(div().child(press_button(row.kind, ItemButton::CheckNow, cx).outline()))
-        }));
-    div().size_full().child(panel)
-}
-
-/// General settings, or the list of every keyboard shortcut.
-fn settings_tabs(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
-    let tab = |region: &'static str, label: &'static str, target: SettingsTab| {
-        ws.region(region).child(
-            Button::new(region)
-                .label(label)
-                .xsmall()
-                .outline()
-                .selected(ws.settings_tab == target)
-                .on_click(cx.listener(move |ws, _, _, cx| {
-                    ws.settings_tab = target;
-                    cx.notify();
-                })),
-        )
-    };
-    div()
-        .flex()
-        .gap_1()
-        .child(tab("settings_tab_general", "General", SettingsTab::General))
-        .child(tab(
-            "settings_tab_shortcuts",
-            "Keyboard Shortcuts",
-            SettingsTab::Shortcuts,
-        ))
+                .child(press_button(row.kind, ItemButton::CheckNow, cx).outline());
+            ws.region(region).child(crate::settings_view::hint_row(
+                row.kind.name(),
+                Some(row.in_use_text().into()),
+                controls,
+                cx,
+            ))
+        })
+        .collect()
 }
 
 fn source_buttons(row: &SettingsRow, cx: &mut Context<Workspace>) -> Div {
