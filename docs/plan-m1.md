@@ -69,7 +69,7 @@ Tests alone are not sufficient verification. A PR is verified only when its unit
 ### Verdict and merge, for every PR
 
 - [x] ~~A full swarm runs once, at the code-ready head. Another full swarm runs only for new behavior, a redesign, or a large new diff. A rebase, a merge-conflict resolution, or a minor fix gets a single verifier at the new head. Run each full swarm per `pstack/skills/swarm/SKILL.md`. One gates lane. The ten live lanes from the PR's **Verify, live** block. The perf lane from its **Verify, perf** block. Two or more audit lanes, each with its own focus, that read the diff and the receipts and distrust the PR body. The root audits the receipts in the stack-ready report before the verdict.~~ Changed by the operator on 2026-12-04. E2a got a full swarm at `774f9d1`. After that each piece got one full check and at most one fix round, with the owner running the live lanes and the root running a gates and audit verifier.
-- [ ] Clean only when every lane is `PASS`. Findings go back to the owner, including a defect that a lane filed as a note. A new head gets a fresh verdict, except for results that stay valid under the patch-id rule in `playbooks/shipping.md`. Held except for E6, which was verified while its perf rule failed on the slowest refresh.
+- [x] Clean only when every lane is `PASS`. Findings go back to the owner, including a defect that a lane filed as a note. A new head gets a fresh verdict, except for results that stay valid under the patch-id rule in `playbooks/shipping.md`. Held, with one late repair. E6 was verified while its perf rule failed on the slowest refresh, and the rework of 2026-12-08 fixed that.
 - [x] ~~Append each clean PR to the stack with its base set to its parent's branch. Apply the patch-id rule from `playbooks/shipping.md` link by link. The operator lands the stack bottom-up, and nobody writes to the chain once landing starts.~~ Voided. The chain was linear and local with no PR bases, and the operator landed it.
 
 ### Boot recipe, for every live lane
@@ -501,7 +501,7 @@ Each live lane runs in its own git worktree on the operator's Mac, because Beama
 - [x] Metric. Time on the target per tree refresh, time to lay out and paint a 500-vertex tree, and frame time while panning it. Trunk lacks diagrams, so these are absolute budgets. `docs/experiments.md` records 1.1 ms per capped refresh as the reference.
 - [x] Probe. `beamarium-drive run perf-diagrams` refreshes the `many_procs` tree 20 times, opens a 500-vertex tree 10 times, and pans it for 5 s, reading the core's refresh log and the shell's frame log.
 - [x] Baseline. Record that trunk has no diagrams, then record the head medians and the spike's 1.1 ms.
-- [ ] Rule. Fail when a capped refresh costs more than 3 ms on the target, layout and first paint of 500 vertices exceeds 50 ms, or pan frame time p95 exceeds 16 ms. Open. On 2026-12-08 three probe runs gave refresh medians of 2.47, 2.70, and 3.81 ms, with a slowest refresh of 6.16 ms. The earlier note blamed the process list scan, and a standalone benchmark shows that was wrong. Listing the 10,000 children of one supervisor is about three quarters of the cost. The whole refresh has a median of 1.1 ms on a busy node, as the spike measured, and 3 to 5 ms on an idle node polled once a second. First paint was 20.0 to 21.6 ms and pan p95 9.4 to 9.6 ms in the two runs that reached them. The budget needs the operator's decision.
+- [x] Rule. Fail when a capped refresh costs more than 3 ms on the target, layout and first paint of 500 vertices exceeds 50 ms, or pan frame time p95 exceeds 16 ms. Passes since the rework of 2026-12-08. A refresh now reads only the children shown, and lists a large supervisor again only when it has worked or after 30 refreshes. Three probe runs gave refresh medians of 0.17, 0.17, and 0.34 ms with a slowest of 0.42 ms, first paint of 21.1 to 21.8 ms, and pan p95 of 9.1 to 9.3 ms. The full listing every 31st refresh still costs 2 to 5 ms on an idle node. Before the rework the medians were 2.47 to 3.81 ms, because listing the 10,000 children of one supervisor costs 3 to 5 ms on an idle node.
 
 **Review gate.** The operator reviews before merge.
 
@@ -601,7 +601,7 @@ On 2026-12-07 `cargo test --workspace` passes 414 tests and `mix test` in `core/
 Open items were worked on 2026-12-08. Each result is on its box above.
 
 - Settled. PR 1's review-bot findings are all triaged, and PR 2 had none. The gates ran clean at E1's head. E5's process list scrolls at 60 frames a second with 10,000 processes. E2's spike has its `REPORT.md`.
-- Open. E6's refresh costs 3 to 5 ms on an idle node against a 3 ms budget. The cost is one call that lists all 10,000 children, and the budget came from a figure measured on a busy node.
+- Settled. E6's refresh was reworked to read only the children shown, and now costs a median of 0.2 to 0.3 ms against the 3 ms budget.
 - Open. Expert was not run under an Elixir 1.19 pin.
 - Not held, and too late to change. The file boundaries of E2a, E2, and E6, and the rule that lanes take input only through the driver.
 - No record. Four of the five playbook files read at each tick, the fallback note for them, and the slop and comment passes before commits.

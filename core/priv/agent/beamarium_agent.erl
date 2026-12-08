@@ -143,8 +143,18 @@ int_or_nil(_) -> nil.
 %% those whose code lives outside OTP and is not Elixir's tooling. With more than one, the
 %% node is the root and each application's top supervisor sits under it. Each supervisor
 %% lists `page_size` children, or the count `shown` gives its vertex id.
-tree(App, #{page_size := PageSize, shown := Shown}) ->
-    timed(fun() -> tree_graph(App, #{page_size => PageSize, shown => Shown}) end).
+%%
+%% Listing a large supervisor's children costs milliseconds, so the reply carries `pages`,
+%% what was listed for each large supervisor by vertex id. Pass it to the next call, which
+%% then reads only the children shown and lists a supervisor again only when it has worked.
+tree(App, #{page_size := PageSize, shown := Shown} = Opts) ->
+    Pages = case Opts of
+        #{pages := Kept} when is_map(Kept) -> Kept;
+        _ -> #{}
+    end,
+    timed(fun() ->
+        tree_graph(App, #{page_size => PageSize, shown => Shown, pages => Pages})
+    end).
 
 tree_graph(App, Opts) ->
     Node = atom_to_binary(node(), utf8),
@@ -152,9 +162,9 @@ tree_graph(App, Opts) ->
         {error, _} = Error ->
             Error;
         [] ->
-            #{vertices => [], edges => []};
+            #{vertices => [], edges => [], pages => #{}};
         [Top] ->
-            graph(supervisor(Top, top_id(Node, Top), 0, Opts, {[], []}));
+            graph(supervisor(Top, top_id(Node, Top), 0, Opts, {[], [], #{}}));
         Tops ->
             Mine = [erlang:system_info(otp_release), erlang:system_info(process_count),
                     erlang:memory(total), []],
@@ -164,13 +174,13 @@ tree_graph(App, Opts) ->
                     Id = top_id(Node, Top),
                     {supervisor(Top, Id, Rank, Opts, edge(Node, Id, supervises, Acc0)), Rank + 1}
                 end,
-                {{[Root], []}, 0},
+                {{[Root], [], #{}}, 0},
                 Tops),
             graph(Acc)
     end.
 
-graph({Vertices, Edges}) ->
-    #{vertices => lists:reverse(Vertices), edges => lists:reverse(Edges)}.
+graph({Vertices, Edges, Pages}) ->
+    #{vertices => lists:reverse(Vertices), edges => lists:reverse(Edges), pages => Pages}.
 
 tops(undefined) ->
     Root = code:root_dir() ++ "/",
@@ -206,16 +216,16 @@ top_supervisor(App) ->
 top_id(Node, Pid) ->
     <<Node/binary, $/, (segment(label(Pid, undefined, [])))/binary>>.
 
-supervisor(Pid, Id, Rank, #{page_size := PageSize, shown := Shown} = Opts, Acc0) ->
-    #{count := Count, dynamic := Dynamic, children := Page} =
-        tree_page(Pid, 0, maps:get(Id, Shown, PageSize)),
+supervisor(Pid, Id, Rank, #{page_size := PageSize, shown := Shown, pages := Pages} = Opts,
+           Acc0) ->
+    #{count := Count, strategy := Strategy, children := Page} = Listing =
+        listing(Pid, maps:get(Id, Shown, PageSize), maps:get(Id, Pages, undefined)),
     Vertex = #{id => Id, label => label(Pid, undefined, []), rank => Rank,
                pid => pid_text(Pid),
-               info => #{kind => supervisor, strategy => strategy(Pid, Count, Dynamic),
-                         children => Count}},
+               info => #{kind => supervisor, strategy => Strategy, children => Count}},
     {Acc1, Next} = lists:foldl(
         fun(Child, {A, R}) -> {child(Id, R, Child, Opts, A), R + 1} end,
-        {vertex(Vertex, Acc0), 0},
+        {vertex(Vertex, keep(Id, Listing, Acc0)), 0},
         [C || {CId, CPid, _, _} = C <- Page, CId =/= undefined orelse is_pid(CPid)]),
     case Count - length(Page) of
         Hidden when Hidden > 0 ->
@@ -249,10 +259,61 @@ child(Parent, Rank, {ChildId, Child, Type, Modules}, Opts, Acc0) ->
                      info => #{kind => worker, mailbox => mailbox(Child)}}, Acc)
     end.
 
-vertex(Vertex, {Vertices, Edges}) -> {[Vertex | Vertices], Edges}.
+vertex(Vertex, {Vertices, Edges, Pages}) -> {[Vertex | Vertices], Edges, Pages}.
 
-edge(From, To, Kind, {Vertices, Edges}) ->
-    {Vertices, [#{from => From, to => To, kind => Kind} | Edges]}.
+edge(From, To, Kind, {Vertices, Edges, Pages}) ->
+    {Vertices, [#{from => From, to => To, kind => Kind} | Edges], Pages}.
+
+%% A supervisor with this many children or more is listed again only when it has worked.
+large() -> 100.
+
+%% Reading a waiting process from outside adds a few reductions to its count. Handling a
+%% message, such as a child's start or exit, adds dozens.
+read_only() -> 8.
+
+%% A kept listing is used for at most this many calls, so a change this reasoning misses
+%% still shows within half a minute.
+max_age() -> 30.
+
+keep(Id, #{count := Count, children := Page} = Listing, {Vertices, Edges, Pages})
+->
+    case Count >= large() orelse Count > length(Page) of
+        true -> {Vertices, Edges, Pages#{Id => Listing}};
+        false -> {Vertices, Edges, Pages}
+    end.
+
+%% `Sup`'s child count, strategy, and first `Size` children. `Kept` is what an earlier call
+%% listed. It still holds when the supervisor has not worked since and every child it shows
+%% is alive, and then nothing here costs more with more children.
+listing(Sup, Size, #{sup := Sup, size := Size, age := Age, reductions := Before,
+                     children := Page} = Kept) when is_integer(Age), is_integer(Before) ->
+    Alive = Age < max_age() andalso
+        lists:all(fun({_, P, _, _}) -> not is_pid(P) orelse is_process_alive(P) end, Page),
+    Most = Before + read_only(),
+    case Alive andalso idle_reductions(Sup, 1) of
+        Now when is_integer(Now), Now >= Before, Now =< Most ->
+            Kept#{age := Age + 1, reductions := Now};
+        _ ->
+            listing(Sup, Size, undefined)
+    end;
+listing(Sup, Size, _Kept) ->
+    #{count := Count, dynamic := Dynamic, children := Page} = tree_page(Sup, 0, Size),
+    #{sup => Sup, size => Size, age => 0, count => Count, children => Page,
+      strategy => strategy(Sup, Count, Dynamic), reductions => idle_reductions(Sup, 5)}.
+
+%% `Sup`'s reductions once it waits with an empty mailbox, or `undefined` while it works.
+idle_reductions(_Sup, 0) ->
+    undefined;
+idle_reductions(Sup, Tries) ->
+    case erlang:process_info(Sup, [status, message_queue_len, reductions]) of
+        [{status, waiting}, {message_queue_len, 0}, {reductions, Reductions}] ->
+            Reductions;
+        undefined ->
+            undefined;
+        _ ->
+            erlang:yield(),
+            idle_reductions(Sup, Tries - 1)
+    end.
 
 %% One page of `Sup`'s children, from 0. Children without an id are in pid order, so a page
 %% keeps its members between polls.

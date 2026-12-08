@@ -20,7 +20,7 @@ defmodule Beamarium.Topology do
   defmodule Sub do
     @moduledoc false
     @enforce_keys [:request, :notify, :watch]
-    defstruct [:request, :notify, :watch, :probe, :timer, seq: 0, last: nil]
+    defstruct [:request, :notify, :watch, :probe, :timer, seq: 0, last: nil, pages: %{}]
   end
 
   def start_link(_), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
@@ -76,19 +76,19 @@ defmodule Beamarium.Topology do
 
   # The probe is linked, so it ends with this process. It never raises, so this process
   # never ends with it.
-  defp poll(%Sub{request: request} = sub) do
+  defp poll(%Sub{request: request, pages: pages} = sub) do
     ref = make_ref()
     owner = self()
-    spawn_link(fn -> send(owner, {:polled, request.sub, ref, probe(request)}) end)
+    spawn_link(fn -> send(owner, {:polled, request.sub, ref, probe(request, pages)}) end)
     %{sub | probe: ref, timer: nil}
   end
 
   # `{:ok, polled}`, `{:ended, reason}` when the view cannot go on, or `{:error, reason}`
   # for a failure worth another try.
-  defp probe(%Subscribe{project: project, node: node, view: view}) do
+  defp probe(%Subscribe{project: project, node: node, view: view}, pages) do
     with {:ok, target} <- ProjectNode.target(project),
          true <- Atom.to_string(target) == node do
-      case fetch(target, view) do
+      case fetch(target, view, pages) do
         {:error, reason} when is_binary(reason) -> {:ended, reason}
         result -> result
       end
@@ -99,17 +99,17 @@ defmodule Beamarium.Topology do
     kind, reason -> {:error, {kind, reason}}
   end
 
-  defp fetch(target, %{view: :cluster}), do: Agent.cluster(target, [node()])
+  defp fetch(target, %{view: :cluster}, _pages), do: Agent.cluster(target, [node()])
 
-  defp fetch(target, %{view: :tree, app: app, page_size: page_size, shown: shown}),
-    do: Agent.tree(target, app, page_size, Map.new(shown, &{&1.supervisor, &1.count}))
+  defp fetch(target, %{view: :tree, app: app, page_size: page_size, shown: shown}, pages),
+    do: Agent.tree(target, app, page_size, Map.new(shown, &{&1.supervisor, &1.count}), pages)
 
-  defp fetch(target, %{view: :neighborhood, pid: pid, depth: depth}),
+  defp fetch(target, %{view: :neighborhood, pid: pid, depth: depth}, _pages),
     do: Agent.neighborhood(target, pid, depth |> max(1) |> min(2))
 
   defp applied(subs, %Sub{request: %{sub: id}} = sub, result) do
     case result do
-      {:ok, %{graph: graph, cost_us: cost_us}} ->
+      {:ok, %{graph: graph, cost_us: cost_us, pages: pages}} ->
         message =
           if sub.last == nil,
             do: %Snapshot{sub: id, seq: 1, cost_us: cost_us, graph: graph},
@@ -121,7 +121,7 @@ defmodule Beamarium.Topology do
             }
 
         send(sub.notify, {:topology, message})
-        %{subs | id => arm(%{sub | seq: message.seq, last: graph})}
+        %{subs | id => arm(%{sub | seq: message.seq, last: graph, pages: pages})}
 
       {:ended, reason} ->
         send(sub.notify, {:topology, %Ended{sub: id, reason: reason}})

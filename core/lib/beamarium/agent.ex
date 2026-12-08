@@ -154,7 +154,11 @@ defmodule Beamarium.Agent do
         Enum.all?(procs, &match?(%{pid: p, name: n} when is_binary(p) and is_binary(n), &1))
 
   @typedoc "A diagram graph in the protocol's shape, and the agent's time on the node."
-  @type polled :: %{graph: %{vertices: [map()], edges: [map()]}, cost_us: non_neg_integer()}
+  @type polled :: %{
+          graph: %{vertices: [map()], edges: [map()]},
+          cost_us: non_neg_integer(),
+          pages: map()
+        }
 
   @doc """
   The node, its visible peers without `exclude`, and their connections. A binary error
@@ -163,11 +167,16 @@ defmodule Beamarium.Agent do
   @spec cluster(node(), [node()]) :: {:ok, polled()} | {:error, term()}
   def cluster(node, exclude), do: graph(call(node, :cluster, [%{exclude: exclude}]))
 
-  @doc "The supervision tree of `app`, or of the project's own applications when `nil`."
-  @spec tree(node(), String.t() | nil, pos_integer(), %{String.t() => pos_integer()}) ::
+  @doc """
+  The supervision tree of `app`, or of the project's own applications when `nil`.
+
+  `pages` is the `pages` of the last reply for the same tree. With it the agent reads only
+  the children shown, and lists a large supervisor again only when it has worked.
+  """
+  @spec tree(node(), String.t() | nil, pos_integer(), %{String.t() => pos_integer()}, map()) ::
           {:ok, polled()} | {:error, term()}
-  def tree(node, app, page_size, shown) do
-    options = %{page_size: page_size, shown: shown}
+  def tree(node, app, page_size, shown, pages \\ %{}) do
+    options = %{page_size: page_size, shown: shown, pages: pages}
     graph(call(node, :tree, [app || :undefined, options]))
   end
 
@@ -181,13 +190,16 @@ defmodule Beamarium.Agent do
     graph = %{vertices: vertices, edges: edges}
 
     if Protocol.graph?(graph),
-      do: {:ok, %{graph: graph, cost_us: cost_us}},
+      do: {:ok, %{graph: graph, cost_us: cost_us, pages: pages(reply)}},
       else: {:error, {:bad_reply, reply}}
   end
 
   defp graph({:ok, {:error, reason}}) when is_binary(reason), do: {:error, reason}
   defp graph({:ok, other}), do: {:error, {:bad_reply, other}}
   defp graph(error), do: error
+
+  defp pages(%{pages: pages}) when is_map(pages), do: pages
+  defp pages(_reply), do: %{}
 
   defp call(node, function, args, timeout \\ @timeout) do
     {:ok, :erpc.call(node, :beamarium_agent, function, args, timeout)}

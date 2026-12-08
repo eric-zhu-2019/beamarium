@@ -149,6 +149,40 @@ defmodule Beamarium.TopologyTest.ManyProcs do
     assert_page(graph, workers, 150, "+9,850 more")
   end
 
+  test "a tree read with the last reply's pages still shows a child that starts or dies",
+       %{node: node} do
+    target = String.to_atom(node)
+    workers = "#{node}/ManyProcs.Supervisor/ManyProcs.Workers"
+    tree = fn pages -> Beamarium.Agent.tree(target, nil, 50, %{}, pages) end
+
+    page = fn graph -> for %{from: ^workers, to: to} <- graph.edges, do: vertex(graph, to) end
+
+    {:ok, first} = tree.(%{})
+    {:ok, again} = tree.(first.pages)
+    assert again.graph == first.graph
+
+    spec = {ManyProcs.Worker, 1}
+    {:ok, extra} = :erpc.call(target, DynamicSupervisor, :start_child, [ManyProcs.Workers, spec])
+
+    on_exit(fn ->
+      :erpc.call(target, DynamicSupervisor, :terminate_child, [ManyProcs.Workers, extra])
+    end)
+
+    {:ok, grown} = tree.(again.pages)
+    assert %{info: %{children: 10_001}} = vertex(grown.graph, workers)
+    assert page.(grown.graph) |> List.last() |> Map.fetch!(:label) == "+9,951 more"
+
+    [%{id: shown, pid: text} | _] = page.(grown.graph)
+    pid = :erpc.call(target, :erlang, :list_to_pid, [String.to_charlist(text)])
+    watch = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^watch, :process, _, _}, 5_000
+
+    {:ok, healed} = tree.(grown.pages)
+    assert vertex(healed.graph, shown) == nil
+    assert length(page.(healed.graph)) == 51
+  end
+
   test "the cluster shows the node and a connected peer, never the core",
        %{project: project, node: node} do
     target = String.to_atom(node)
