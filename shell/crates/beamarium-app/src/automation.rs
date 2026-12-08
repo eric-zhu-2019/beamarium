@@ -207,6 +207,11 @@ fn execute(
             click(window, point(px(number(x)?), px(number(y)?)), modifiers, cx);
             Ok("ok".into())
         }
+        ["right-click", x, y] => {
+            let at = point(px(number(x)?), px(number(y)?));
+            press_at(window, MouseButton::Right, at, Modifiers::default(), cx);
+            Ok("ok".into())
+        }
         ["move", x, y, modifiers @ ..] => {
             let modifiers = parse_modifiers(modifiers)?;
             window.dispatch_event(
@@ -588,7 +593,13 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                     })
                 })
                 .collect();
-            json!({ "rows": rows, "truncated": tree.truncated })
+            json!({
+                "rows": rows,
+                "truncated": tree.truncated,
+                "selected": tree.selected.as_ref().map(|p| p.strip_prefix(&ws.root).unwrap_or(p)),
+                "editing": tree.editing(),
+                "error": tree.error,
+            })
         }
         "socket_dir" => return Ok(ws.core.socket_dir().display().to_string()),
         "core_pid" => core_pid,
@@ -825,6 +836,16 @@ fn click(
     modifiers: Modifiers,
     cx: &mut App,
 ) {
+    press_at(window, MouseButton::Left, position, modifiers, cx);
+}
+
+fn press_at(
+    window: &mut Window,
+    button: MouseButton,
+    position: gpui::Point<gpui::Pixels>,
+    modifiers: Modifiers,
+    cx: &mut App,
+) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position,
@@ -835,7 +856,7 @@ fn click(
     );
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
+            button,
             position,
             modifiers,
             click_count: 1,
@@ -845,7 +866,7 @@ fn click(
     );
     window.dispatch_event(
         PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
+            button,
             position,
             modifiers,
             click_count: 1,

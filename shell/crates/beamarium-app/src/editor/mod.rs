@@ -213,12 +213,22 @@ enum Spot {
     },
 }
 
+/// Where the keyboard goes when a file opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenFocus {
+    Editor,
+    /// It stays where it is, so the file tree keeps its arrow keys after a click.
+    Stay,
+}
+
 pub struct EditorPane {
     pub store: BufferStore,
     tabs: Vec<Tab>,
     active: Option<usize>,
     /// Files being read for a first open, so a second click does not open a second buffer.
     opening: Vec<PathBuf>,
+    /// The file asked to open with `OpenFocus::Stay`, until it is shown.
+    behind: Option<PathBuf>,
     /// Paths with a disk check running, and whether another was asked for meanwhile.
     checking: BTreeMap<PathBuf, bool>,
     /// The running language servers.
@@ -291,6 +301,7 @@ impl EditorPane {
             tabs: Vec::new(),
             active: None,
             opening: Vec::new(),
+            behind: None,
             checking: BTreeMap::new(),
             routes: Vec::new(),
             outbox: Outbox::default(),
@@ -645,6 +656,17 @@ impl EditorPane {
     /// Opens `path` in a tab, or focuses its tab when it is open or opening. Tabs and buffers
     /// are keyed by the file a symlink points at, so a link to an open file focuses its tab.
     pub fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_with(path, OpenFocus::Editor, window, cx);
+    }
+
+    pub fn open_with(
+        &mut self,
+        path: PathBuf,
+        focus: OpenFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.behind = (focus == OpenFocus::Stay).then(|| path.clone());
         self.perf.open_started = Some((path.clone(), Instant::now()));
         self.perf.open_ms = None;
         if let Some(ix) = self.tabs.iter().position(|t| t.path == path) {
@@ -684,12 +706,16 @@ impl EditorPane {
         let (path, mut loaded) = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {
+                self.behind.take_if(|p| *p == asked);
                 self.open_error = Some(format!("Cannot open {title}: {e}").into());
                 cx.notify();
                 return;
             }
         };
         self.open_error = None;
+        if let Some(behind) = self.behind.as_mut().filter(|p| **p == asked) {
+            *behind = path.clone();
+        }
         if let Some((asked_perf, _)) = &mut self.perf.open_started
             && *asked_perf == asked
         {
@@ -792,9 +818,12 @@ impl EditorPane {
             self.vim_switching_file(&self.tabs[ix].path.clone(), cx);
         }
         self.active = Some(ix);
-        self.tabs[ix]
-            .state
-            .update(cx, |state, cx| state.focus(window, cx));
+        let stay = self.behind.take().is_some_and(|p| p == self.tabs[ix].path);
+        if !stay {
+            self.tabs[ix]
+                .state
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -825,6 +854,49 @@ impl EditorPane {
             }
         }
         cx.notify();
+    }
+
+    /// An open file at or under `path` that has unsaved edits.
+    pub fn unsaved_under(&self, path: &Path) -> Option<PathBuf> {
+        self.tabs
+            .iter()
+            .map(|t| &t.path)
+            .find(|p| p.starts_with(path) && self.store.get(p).is_some_and(|b| b.is_dirty()))
+            .cloned()
+    }
+
+    /// The file or folder `old` was renamed to `new`, or is gone when there is none. Tabs
+    /// showing it or files under it close, and reopen at their new paths after a rename.
+    pub fn path_moved(
+        &mut self,
+        old: &Path,
+        new: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_path().map(Path::to_path_buf);
+        let mut under: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .map(|t| t.path.clone())
+            .filter(|p| p.starts_with(old))
+            .collect();
+        for path in &under {
+            self.close(path, window, cx);
+        }
+        let Some(new) = new else {
+            return;
+        };
+        // The tab that was active opens last, so it ends up in front.
+        under.sort_by_key(|p| Some(p) == active.as_ref());
+        for path in under {
+            let moved = match path.strip_prefix(old) {
+                Ok(rest) if rest.as_os_str().is_empty() => new.to_path_buf(),
+                Ok(rest) => new.join(rest),
+                Err(_) => continue,
+            };
+            self.open(moved, window, cx);
+        }
     }
 
     /// Closes the active tab, as Cmd-W does.

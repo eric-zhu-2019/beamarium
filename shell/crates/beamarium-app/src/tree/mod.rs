@@ -13,13 +13,20 @@ use std::rc::Rc;
 
 use beamarium_protocol::{Project, ProjectKind};
 use gpui::{
-    App, Bounds, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas, div, px,
-    uniform_list,
+    App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, canvas, div, px, uniform_list,
 };
-use gpui_component::ActiveTheme as _;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_component::{ActiveTheme as _, Sizable as _};
 
-use crate::editor::watch;
+use crate::editor::{OpenFocus, watch};
+
+pub mod ops;
+pub use ops::NewKind;
 
 /// The walk stops after this many entries, so a huge folder costs bounded time and memory.
 pub const MAX_ENTRIES: usize = 20_000;
@@ -236,7 +243,102 @@ pub fn rows(root: &Node, expansion: &Expansion) -> Vec<Row> {
     out
 }
 
-pub type OpenFile = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+/// One arrow-key press in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Move {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// What an arrow key does, worked out from the rows on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Select(PathBuf),
+    Toggle(PathBuf, bool),
+    Stay,
+}
+
+/// Up and Down walk the rows. Right opens a folder, then steps into it. Left closes a
+/// folder, then steps out to its parent.
+pub fn step(rows: &[Row], selected: Option<&Path>, mv: Move) -> Step {
+    let Some(ix) = selected.and_then(|s| rows.iter().position(|r| r.path == s)) else {
+        return match rows.first() {
+            Some(first) => Step::Select(first.path.clone()),
+            None => Step::Stay,
+        };
+    };
+    let row = &rows[ix];
+    let select = |ix: Option<usize>| match ix.and_then(|ix| rows.get(ix)) {
+        Some(row) => Step::Select(row.path.clone()),
+        None => Step::Stay,
+    };
+    match mv {
+        Move::Up => select(ix.checked_sub(1)),
+        Move::Down => select(Some(ix + 1)),
+        Move::Right if row.kind == Kind::File => Step::Stay,
+        Move::Right if !row.expanded => Step::Toggle(row.path.clone(), true),
+        Move::Right => select(
+            rows.get(ix + 1)
+                .filter(|next| next.depth > row.depth)
+                .map(|_| ix + 1),
+        ),
+        Move::Left if row.expanded => Step::Toggle(row.path.clone(), false),
+        Move::Left => select(rows[..ix].iter().rposition(|r| r.depth < row.depth)),
+    }
+}
+
+impl Expansion {
+    /// Opens every folder between `root` and `path`, so `path` has a row.
+    pub fn reveal(&mut self, root: &Path, path: &Path) {
+        for folder in path.ancestors().skip(1) {
+            if !folder.starts_with(root) {
+                break;
+            }
+            self.toggle(folder, true);
+        }
+    }
+
+    /// Closes every folder but the top one.
+    pub fn collapse_all(&mut self, root: &Node) {
+        fn close(node: &Node, closed: &mut BTreeSet<PathBuf>) {
+            for child in node.children.iter().filter(|c| c.kind != Kind::File) {
+                closed.insert(child.path.clone());
+                close(child, closed);
+            }
+        }
+        self.opened.clear();
+        self.closed.clear();
+        close(root, &mut self.closed);
+    }
+}
+
+pub type OpenFile = Rc<dyn Fn(PathBuf, OpenFocus, &mut Window, &mut App)>;
+
+/// An open file at or under the path that has unsaved edits, if any.
+pub type UnsavedUnder = Rc<dyn Fn(&Path, &App) -> Option<PathBuf>>;
+/// The path was renamed to the second path, or moved to the Trash when there is none.
+pub type Moved = Rc<dyn Fn(&Path, Option<&Path>, &mut Window, &mut App)>;
+
+/// How the tree reaches the editor.
+pub struct Hooks {
+    pub open: OpenFile,
+    pub unsaved_under: UnsavedUnder,
+    pub moved: Moved,
+}
+
+enum Editing {
+    New { dir: PathBuf, kind: NewKind },
+    Rename { path: PathBuf },
+}
+
+/// The name being typed for a new entry or a rename.
+struct Edit {
+    what: Editing,
+    input: Entity<InputState>,
+    _events: Subscription,
+}
 
 pub struct FileTree {
     root: PathBuf,
@@ -246,9 +348,17 @@ pub struct FileTree {
     expansion: Expansion,
     pub rows: Vec<Row>,
     pub truncated: bool,
-    on_open: OpenFile,
-    /// The file last opened from the tree, drawn highlighted.
-    selected: Option<PathBuf>,
+    hooks: Hooks,
+    /// The row the keyboard and the menus act on, drawn highlighted.
+    pub selected: Option<PathBuf>,
+    /// The editor's active file as last seen, so the tree follows it once per change.
+    followed: Option<PathBuf>,
+    edit: Option<Edit>,
+    edit_needs_focus: bool,
+    /// Why the last change to the disk did not happen, shown under the rows.
+    pub error: Option<SharedString>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
     walking: Option<Task<()>>,
     walk_again: bool,
     /// Painted bounds of each visible row, for automation to click.
@@ -256,7 +366,7 @@ pub struct FileTree {
 }
 
 impl FileTree {
-    pub fn new(root: PathBuf, on_open: OpenFile, cx: &mut Context<Self>) -> FileTree {
+    pub fn new(root: PathBuf, hooks: Hooks, cx: &mut Context<Self>) -> FileTree {
         let mut tree = FileTree {
             root,
             walked: None,
@@ -265,8 +375,14 @@ impl FileTree {
             expansion: Expansion::default(),
             rows: Vec::new(),
             truncated: false,
-            on_open,
+            hooks,
             selected: None,
+            followed: None,
+            edit: None,
+            edit_needs_focus: false,
+            error: None,
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
             walking: None,
             walk_again: false,
             row_bounds: Rc::default(),
@@ -315,15 +431,345 @@ impl FileTree {
         cx.notify();
     }
 
-    fn click(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether a name is being typed, and for what, for automation.
+    pub fn editing(&self) -> Option<&'static str> {
+        self.edit.as_ref().map(|e| match e.what {
+            Editing::New {
+                kind: NewKind::File,
+                ..
+            } => "new file",
+            Editing::New {
+                kind: NewKind::Folder,
+                ..
+            } => "new folder",
+            Editing::Rename { .. } => "rename",
+        })
+    }
+
+    /// Selects `path`, opens the folders above it and scrolls its row into view.
+    fn show(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.selected = Some(path.to_path_buf());
+        self.expansion.reveal(&self.root, path);
+        self.rebuild(cx);
+        if let Some(ix) = self.rows.iter().position(|r| r.path == path) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
+        }
+    }
+
+    /// Follows the editor: when its active file changes, that file's row is selected.
+    pub fn follow(&mut self, active: Option<&Path>, cx: &mut Context<Self>) {
+        if self.followed.as_deref() == active {
+            return;
+        }
+        self.followed = active.map(Path::to_path_buf);
+        if let Some(path) = active.filter(|p| p.starts_with(&self.root)) {
+            self.show(path, cx);
+        }
+    }
+
+    /// Selects the row and opens it. A mouse click leaves the keyboard in the tree, so F2 and
+    /// the arrows work on the row just clicked; Enter sends it to the file.
+    fn click(&mut self, row: &Row, focus: OpenFocus, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_edit();
+        self.error = None;
+        self.selected = Some(row.path.clone());
+        window.focus(&self.focus, cx);
         match self.expansion.click(row) {
             Some(file) => {
-                self.selected = Some(file.clone());
                 cx.notify();
-                (self.on_open)(file, window, cx);
+                (self.hooks.open)(file, focus, window, cx);
             }
             None => self.rebuild(cx),
         }
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() {
+            return;
+        }
+        let key = &event.keystroke;
+        let plain = !key.modifiers.modified();
+        let mv = match key.key.as_str() {
+            "up" | "k" if plain => Move::Up,
+            "down" | "j" if plain => Move::Down,
+            "left" | "h" if plain => Move::Left,
+            "right" | "l" if plain => Move::Right,
+            "enter" | "o" if plain => {
+                let row = self.selected_row().cloned();
+                if let Some(row) = row {
+                    self.click(&row, OpenFocus::Editor, window, cx);
+                }
+                return cx.stop_propagation();
+            }
+            "f2" if plain => {
+                self.start_rename(None, window, cx);
+                return cx.stop_propagation();
+            }
+            "backspace" | "delete" if key.modifiers.platform => {
+                self.move_to_trash(None, window, cx);
+                return cx.stop_propagation();
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.error = None;
+        match step(&self.rows, self.selected.as_deref(), mv) {
+            Step::Select(path) => {
+                if let Some(ix) = self.rows.iter().position(|r| r.path == path) {
+                    self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
+                }
+                self.selected = Some(path);
+                cx.notify();
+            }
+            Step::Toggle(path, open) => {
+                self.expansion.toggle(&path, open);
+                self.rebuild(cx);
+            }
+            Step::Stay => {}
+        }
+    }
+
+    fn selected_row(&self) -> Option<&Row> {
+        let selected = self.selected.as_ref()?;
+        self.rows.iter().find(|r| &r.path == selected)
+    }
+
+    /// The folder a new entry goes in: `at` when it is a folder, else the folder holding it.
+    fn folder_for(&self, at: Option<&Path>) -> PathBuf {
+        let at = at.or(self.selected.as_deref());
+        let row = at.and_then(|at| self.rows.iter().find(|r| r.path == at));
+        match row {
+            Some(row) if row.kind != Kind::File => row.path.clone(),
+            Some(row) => row.path.parent().unwrap_or(&self.root).to_path_buf(),
+            None => self.root.clone(),
+        }
+    }
+
+    fn start_edit(
+        &mut self,
+        what: Editing,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = match &what {
+            Editing::New {
+                kind: NewKind::File,
+                ..
+            } => "File name",
+            Editing::New { .. } => "Folder name",
+            Editing::Rename { .. } => "New name",
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value.to_owned())
+        });
+        let _events = cx.subscribe_in(&input, window, |tree, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                tree.commit_edit(window, cx);
+            }
+        });
+        self.error = None;
+        self.edit = Some(Edit {
+            what,
+            input,
+            _events,
+        });
+        self.edit_needs_focus = true;
+        cx.notify();
+    }
+
+    /// Starts typing a name for a new file or folder in `at`, or in the selected row's folder.
+    pub fn start_new(
+        &mut self,
+        kind: NewKind,
+        at: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = self.folder_for(at);
+        self.expansion.toggle(&dir, true);
+        self.rebuild(cx);
+        if let Some(ix) = self.rows.iter().position(|r| r.path == dir) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
+        }
+        self.start_edit(Editing::New { dir, kind }, "", window, cx);
+    }
+
+    /// Starts renaming `at`, or the selected row. The top folder keeps its name.
+    pub fn start_rename(&mut self, at: Option<&Path>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = at.or(self.selected.as_deref()).map(Path::to_path_buf) else {
+            return;
+        };
+        if path == self.root {
+            return;
+        }
+        let name = name_of(&path);
+        self.selected = Some(path.clone());
+        self.start_edit(Editing::Rename { path }, &name, window, cx);
+    }
+
+    fn cancel_edit(&mut self) {
+        self.edit = None;
+        self.edit_needs_focus = false;
+    }
+
+    /// An error when an open file at or under `path` has unsaved edits a change would lose.
+    fn unsaved(&self, path: &Path, cx: &App) -> Result<(), String> {
+        match (self.hooks.unsaved_under)(path, cx) {
+            Some(open) => Err(format!("Save or close {} first.", name_of(&open))),
+            None => Ok(()),
+        }
+    }
+
+    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        let name = edit.input.read(cx).value().to_string();
+        let done = match &edit.what {
+            Editing::New { dir, kind } => ops::create(dir, &name, *kind),
+            Editing::Rename { path } => self
+                .unsaved(path, cx)
+                .and_then(|()| ops::rename(path, &name)),
+        };
+        let made = match done {
+            Ok(made) => made,
+            Err(error) => {
+                // The name stays in the box to be fixed.
+                self.error = Some(error.into());
+                self.edit = Some(edit);
+                return cx.notify();
+            }
+        };
+        self.cancel_edit();
+        self.error = None;
+        window.focus(&self.focus, cx);
+        match &edit.what {
+            Editing::New {
+                kind: NewKind::File,
+                ..
+            } => (self.hooks.open)(made.clone(), OpenFocus::Editor, window, cx),
+            Editing::New { .. } => self.expansion.toggle(&made, true),
+            Editing::Rename { path } if *path != made => {
+                (self.hooks.moved)(path, Some(&made), window, cx)
+            }
+            Editing::Rename { .. } => {}
+        }
+        self.show(&made, cx);
+        self.rewalk(cx);
+    }
+
+    /// Moves `at`, or the selected row, to the Trash. The top folder stays.
+    pub fn move_to_trash(
+        &mut self,
+        at: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = at.or(self.selected.as_deref()).map(Path::to_path_buf) else {
+            return;
+        };
+        if path == self.root {
+            return;
+        }
+        self.cancel_edit();
+        match self.unsaved(&path, cx).and_then(|()| ops::trash(&path)) {
+            Ok(()) => {
+                self.error = None;
+                (self.hooks.moved)(&path, None, window, cx);
+                self.selected = path.parent().map(Path::to_path_buf);
+                self.rewalk(cx);
+            }
+            Err(error) => self.error = Some(error.into()),
+        }
+        cx.notify();
+    }
+
+    fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(grouped) = &self.grouped {
+            self.expansion.collapse_all(grouped);
+        }
+        self.rebuild(cx);
+    }
+
+    fn menu(&self, row: &Row, menu: PopupMenu, cx: &mut Context<Self>) -> PopupMenu {
+        let tree = cx.entity().downgrade();
+        let path = row.path.clone();
+        let item =
+            |label: &'static str,
+             act: fn(&mut FileTree, &Path, &mut Window, &mut Context<FileTree>)| {
+                let (tree, path) = (tree.clone(), path.clone());
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = tree.update(cx, |tree, cx| act(tree, &path, window, cx));
+                })
+            };
+        let top = row.path == self.root;
+        let relative = row
+            .path
+            .strip_prefix(&self.root)
+            .unwrap_or(&row.path)
+            .to_path_buf();
+        menu.item(item("New File…", |t, p, w, cx| {
+            t.start_new(NewKind::File, Some(p), w, cx)
+        }))
+        .item(item("New Folder…", |t, p, w, cx| {
+            t.start_new(NewKind::Folder, Some(p), w, cx)
+        }))
+        .separator()
+        .item(item("Rename…", |t, p, w, cx| t.start_rename(Some(p), w, cx)).disabled(top))
+        .item(
+            item("Move to Trash", |t, p, w, cx| {
+                t.move_to_trash(Some(p), w, cx)
+            })
+            .disabled(top),
+        )
+        .separator()
+        .item(item("Reveal in Finder", |_, p, _, cx| cx.reveal_path(p)))
+        .item(item("Copy Path", |_, p, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()))
+        }))
+        .item(
+            PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(relative.display().to_string()))
+            }),
+        )
+        .separator()
+        .item(item("Collapse All", |t, _, _, cx| t.collapse_all(cx)))
+    }
+
+    /// The row where a new entry's name is typed, drawn under the folder it goes in.
+    fn new_entry_at(&self) -> Option<(usize, usize)> {
+        let Some(Edit {
+            what: Editing::New { dir, .. },
+            ..
+        }) = &self.edit
+        else {
+            return None;
+        };
+        let ix = self.rows.iter().position(|r| &r.path == dir)?;
+        Some((ix + 1, self.rows[ix].depth + 1))
+    }
+
+    fn name_input(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let edit = self.edit.as_ref()?;
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .capture_key_down(cx.listener(|tree, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        tree.cancel_edit();
+                        tree.error = None;
+                        window.focus(&tree.focus, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(Input::new(&edit.input).xsmall())
+                .into_any_element(),
+        )
     }
 
     fn render_rows(
@@ -332,96 +778,216 @@ impl FileTree {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
-        let theme = cx.theme();
-        range
-            .filter_map(|ix| self.rows.get(ix).map(|row| (ix, row)))
-            .map(|(ix, row)| {
-                let marker = match row.kind {
-                    Kind::File => " ",
-                    _ if row.expanded => "▾",
-                    _ => "▸",
-                };
-                let label = match row.kind {
-                    Kind::Project(ProjectKind::Mix) => Some("mix"),
-                    Kind::Project(ProjectKind::Umbrella) => Some("umbrella"),
-                    Kind::Project(ProjectKind::Rebar3) => Some("rebar3"),
-                    Kind::App => Some("app"),
-                    _ => None,
-                };
-                let selected = self.selected.as_ref() == Some(&row.path);
-                let bounds = self.row_bounds.clone();
-                let path = row.path.clone();
-                let painted = row.clone();
-                div()
-                    .id(ix)
-                    .relative()
-                    .h(px(ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .pl(px(8. + 12. * row.depth as f32))
-                    .pr_2()
-                    .text_sm()
-                    .whitespace_nowrap()
-                    .when(selected, |d| d.bg(theme.list_active))
-                    .when(!selected, |d| d.hover(|s| s.bg(theme.list_hover)))
-                    .when(matches!(row.kind, Kind::Project(_) | Kind::App), |d| {
-                        d.font_weight(gpui::FontWeight::SEMIBOLD)
-                    })
-                    .child(
+        let new_entry = self.new_entry_at();
+        let renaming = match &self.edit {
+            Some(Edit {
+                what: Editing::Rename { path },
+                ..
+            }) => Some(path.clone()),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        for ix in range {
+            let row_ix = match new_entry {
+                Some((at, depth)) if ix == at => {
+                    let input = self.name_input(cx);
+                    out.push(
                         div()
-                            .w(px(10.))
-                            .text_color(theme.muted_foreground)
-                            .child(marker),
-                    )
-                    .child(row.name.clone())
+                            .w_full()
+                            .h(px(ROW_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .pl(px(8. + 12. * depth as f32 + 14.))
+                            .pr_2()
+                            .children(input)
+                            .into_any_element(),
+                    );
+                    continue;
+                }
+                Some((at, _)) if ix > at => ix - 1,
+                _ => ix,
+            };
+            let Some(row) = self.rows.get(row_ix).cloned() else {
+                continue;
+            };
+            let input = (renaming.as_ref() == Some(&row.path))
+                .then(|| self.name_input(cx))
+                .flatten();
+            out.push(self.render_row(row, input, cx));
+        }
+        out
+    }
+
+    fn render_row(
+        &self,
+        row: Row,
+        input: Option<gpui::AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let marker = match row.kind {
+            Kind::File => " ",
+            _ if row.expanded => "▾",
+            _ => "▸",
+        };
+        let label = match row.kind {
+            Kind::Project(ProjectKind::Mix) => Some("mix"),
+            Kind::Project(ProjectKind::Umbrella) => Some("umbrella"),
+            Kind::Project(ProjectKind::Rebar3) => Some("rebar3"),
+            Kind::App => Some("app"),
+            _ => None,
+        };
+        let selected = self.selected.as_ref() == Some(&row.path);
+        let bounds = self.row_bounds.clone();
+        let path = row.path.clone();
+        let (clicked, pressed, menu_row) = (row.clone(), row.path.clone(), row.clone());
+        let tree = cx.entity().downgrade();
+        let editing = input.is_some();
+        div()
+            .id(gpui::ElementId::Name(row.path.display().to_string().into()))
+            .relative()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(8. + 12. * row.depth as f32))
+            .pr_2()
+            .text_sm()
+            .whitespace_nowrap()
+            .when(selected, |d| d.bg(theme.list_active))
+            .when(!selected, |d| d.hover(|s| s.bg(theme.list_hover)))
+            .when(matches!(row.kind, Kind::Project(_) | Kind::App), |d| {
+                d.font_weight(gpui::FontWeight::SEMIBOLD)
+            })
+            .child(
+                div()
+                    .w(px(10.))
+                    .flex_shrink_0()
+                    .text_color(theme.muted_foreground)
+                    .child(marker),
+            )
+            .children(input)
+            .when(!editing, |d| {
+                d.child(row.name.clone())
                     .children(
                         label.map(|l| div().text_xs().text_color(theme.muted_foreground).child(l)),
                     )
-                    .child(
-                        canvas(
-                            move |b, _, _| {
-                                bounds.borrow_mut().insert(path.clone(), b);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .on_click(
-                        cx.listener(move |tree, _, window, cx| tree.click(&painted, window, cx)),
-                    )
-                    .into_any_element()
+                    .on_click(cx.listener(move |tree, _, window, cx| {
+                        tree.click(&clicked, OpenFocus::Stay, window, cx)
+                    }))
             })
-            .collect()
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        bounds.borrow_mut().insert(path.clone(), b);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |tree, _, _, cx| {
+                    tree.selected = Some(pressed.clone());
+                    cx.notify();
+                }),
+            )
+            .context_menu(move |menu, _, cx| match tree.upgrade() {
+                Some(tree) => tree.update(cx, |tree, cx| tree.menu(&menu_row, menu, cx)),
+                None => menu,
+            })
+            .into_any_element()
     }
 }
 
 use gpui::prelude::FluentBuilder as _;
 
 impl Render for FileTree {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.row_bounds.borrow_mut().clear();
+        if std::mem::take(&mut self.edit_needs_focus)
+            && let Some(edit) = &self.edit
+        {
+            edit.input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+        let theme = cx.theme().clone();
         let truncated = self.truncated.then(|| {
             div()
                 .px_2()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(theme.muted_foreground)
                 .child(format!("Showing the first {MAX_ENTRIES} files"))
         });
+        let error = self.error.clone().map(|error| {
+            div()
+                .id("tree-error")
+                .px_2()
+                .py_1()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(error)
+        });
+        let new_button = |id: &'static str, label: &'static str, tip: &'static str, kind| {
+            Button::new(id)
+                .label(label)
+                .xsmall()
+                .ghost()
+                .tooltip(tip)
+                .on_click(
+                    cx.listener(move |tree, _, window, cx| tree.start_new(kind, None, window, cx)),
+                )
+        };
+        let header = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .pl_2()
+            .pr_1()
+            .py_0p5()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Files"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .child(new_button(
+                        "tree-new-file",
+                        "+ File",
+                        "New file in the selected folder",
+                        NewKind::File,
+                    ))
+                    .child(new_button(
+                        "tree-new-folder",
+                        "+ Folder",
+                        "New folder in the selected folder",
+                        NewKind::Folder,
+                    )),
+            );
+        let count = self.rows.len() + usize::from(self.new_entry_at().is_some());
         div()
+            .id("file-tree-pane")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .child(header)
             .child(
-                uniform_list(
-                    "file-tree",
-                    self.rows.len(),
-                    cx.processor(Self::render_rows),
-                )
-                .flex_1(),
+                uniform_list("file-tree", count, cx.processor(Self::render_rows))
+                    .track_scroll(&self.scroll)
+                    .flex_1(),
             )
+            .children(error)
             .children(truncated)
     }
 }
@@ -585,5 +1151,76 @@ mod tests {
         assert_eq!(link.name.as_ref(), "link");
         assert_eq!(link.kind, Kind::Dir);
         assert!(link.children.is_empty());
+    }
+
+    fn mix_rows(expansion: &Expansion) -> Vec<Row> {
+        let project = Project {
+            kind: ProjectKind::Mix,
+            path: "/m".into(),
+            apps: vec![],
+        };
+        let tree = dir(
+            "/m",
+            vec![
+                dir("/m/lib", vec![file("/m/lib/a.ex"), file("/m/lib/b.ex")]),
+                dir("/m/test", vec![file("/m/test/a_test.exs")]),
+                file("/m/mix.exs"),
+            ],
+        );
+        rows(&group(tree, &[project]), expansion)
+    }
+
+    #[test]
+    fn arrows_walk_the_rows_and_step_in_and_out_of_folders() {
+        let rows = mix_rows(&Expansion::default());
+        let at = |p: &str, mv| step(&rows, Some(Path::new(p)), mv);
+        let select = |p: &str| Step::Select(p.into());
+        assert_eq!(step(&rows, None, Move::Down), select("/m"));
+        assert_eq!(at("/m/lib", Move::Down), select("/m/lib/a.ex"));
+        assert_eq!(at("/m/lib/a.ex", Move::Up), select("/m/lib"));
+        assert_eq!(at("/m", Move::Up), Step::Stay);
+        assert_eq!(at("/m/mix.exs", Move::Down), Step::Stay);
+        assert_eq!(at("/m/lib", Move::Right), select("/m/lib/a.ex"));
+        assert_eq!(
+            at("/m/test", Move::Right),
+            Step::Toggle("/m/test".into(), true)
+        );
+        assert_eq!(at("/m/lib/b.ex", Move::Right), Step::Stay);
+        assert_eq!(at("/m/lib/b.ex", Move::Left), select("/m/lib"));
+        assert_eq!(
+            at("/m/lib", Move::Left),
+            Step::Toggle("/m/lib".into(), false)
+        );
+        assert_eq!(at("/m/test", Move::Left), select("/m"));
+    }
+
+    #[test]
+    fn revealing_a_file_opens_the_folders_above_it() {
+        let mut expansion = Expansion::default();
+        expansion.reveal(Path::new("/m"), Path::new("/m/test/a_test.exs"));
+        let names: Vec<_> = mix_rows(&expansion)
+            .iter()
+            .map(|r| r.name.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            ["m", "lib", "a.ex", "b.ex", "test", "a_test.exs", "mix.exs"]
+        );
+    }
+
+    #[test]
+    fn collapse_all_leaves_only_the_top_folder_open() {
+        let tree = dir(
+            "/m",
+            vec![dir("/m/lib", vec![file("/m/lib/a.ex")]), file("/m/mix.exs")],
+        );
+        let mut expansion = Expansion::default();
+        expansion.toggle(Path::new("/m/lib"), true);
+        expansion.collapse_all(&tree);
+        let names: Vec<_> = rows(&tree, &expansion)
+            .iter()
+            .map(|r| r.name.to_string())
+            .collect();
+        assert_eq!(names, ["m", "lib", "mix.exs"]);
     }
 }

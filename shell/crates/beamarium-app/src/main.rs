@@ -11,7 +11,7 @@ mod tree;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -129,6 +129,8 @@ pub struct Workspace {
     watch: Option<Rc<Watch>>,
     pub hotload: HotLoad,
     _saved: gpui::Subscription,
+    /// Keeps the file tree on the editor's active file.
+    _active_file: gpui::Subscription,
 }
 
 /// The longest quit waits for the language servers to stop.
@@ -586,7 +588,6 @@ impl Render for Workspace {
             .border_color(theme.border)
             .flex()
             .flex_col()
-            .child(heading("Files"))
             .children(
                 self.notice()
                     .map(|notice| div().px_2().text_sm().child(notice)),
@@ -842,15 +843,33 @@ fn main() {
                     let open: tree::OpenFile = Rc::new({
                         let editor = editor.clone();
                         let diagrams = diagrams.clone();
-                        move |path, window, cx| {
+                        move |path, focus, window, cx| {
                             diagrams.update(cx, |d, cx| d.show(None, cx));
-                            editor.update(cx, |pane, cx| pane.open(path, window, cx))
+                            editor.update(cx, |pane, cx| pane.open_with(path, focus, window, cx))
                         }
                     });
-                    let tree = cx.new(|cx| FileTree::new(folder, open, cx));
+                    let hooks = tree::Hooks {
+                        open,
+                        unsaved_under: Rc::new({
+                            let editor = editor.clone();
+                            move |path, cx| editor.read(cx).unsaved_under(path)
+                        }),
+                        moved: Rc::new({
+                            let editor = editor.clone();
+                            move |old, new, window, cx| {
+                                editor.update(cx, |pane, cx| pane.path_moved(old, new, window, cx))
+                            }
+                        }),
+                    };
+                    let tree = cx.new(|cx| FileTree::new(folder, hooks, cx));
                     let ws = cx.new(|cx| Workspace {
                         _saved: cx
                             .subscribe(&editor, |ws: &mut Workspace, _, saved, _| ws.saved(saved)),
+                        _active_file: cx.observe(&editor, |ws: &mut Workspace, editor, cx| {
+                            let active = editor.read(cx).active_path().map(Path::to_path_buf);
+                            ws.tree
+                                .update(cx, |tree, cx| tree.follow(active.as_deref(), cx));
+                        }),
                         hotload: HotLoad::default(),
                         status: CoreStatus::Starting,
                         projects: None,

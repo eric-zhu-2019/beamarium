@@ -28,6 +28,7 @@ commands:
   post-key <key>                  send a key without modifiers through AppKit's sendEvent:,
                                   as typing does, so the frame draws right after it
   click <x> <y> [cmd|shift|alt|ctrl ...]
+  right-click <x> <y>
                                   window coordinates, as `query regions` reports them
   move <x> <y> [cmd|shift|alt|ctrl ...]
                                   move the pointer there, as for a hover
@@ -204,10 +205,11 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
             Ok(())
         }
         [
-            "dispatch" | "key" | "post-key" | "click" | "resize" | "query" | "window-id" | "press"
-            | "set-source" | "set-channel" | "frames" | "mark-paint" | "minimize" | "activate"
-            | "click-tree" | "open" | "type" | "goto" | "keylat" | "move" | "point" | "lang"
-            | "runtime" | "diagram" | "wheel" | "drag" | "replace" | "hotload" | "pref",
+            "dispatch" | "key" | "post-key" | "click" | "right-click" | "resize" | "query"
+            | "window-id" | "press" | "set-source" | "set-channel" | "frames" | "mark-paint"
+            | "minimize" | "activate" | "click-tree" | "open" | "type" | "goto" | "keylat" | "move"
+            | "point" | "lang" | "runtime" | "diagram" | "wheel" | "drag" | "replace" | "hotload"
+            | "pref",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),
