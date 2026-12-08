@@ -329,6 +329,22 @@ impl Runtime {
         }
     }
 
+    /// How the status line reads: a failure, a fault that may pass, or neither.
+    pub fn status_tone(&self) -> Tone {
+        if !(self.core_connected && self.reported) {
+            return Tone::Plain;
+        }
+        match &self.state {
+            Some(
+                NodeState::BuildFailed { .. }
+                | NodeState::Exited { .. }
+                | NodeState::Refused { .. },
+            ) => Tone::Failed,
+            Some(NodeState::Lost { .. }) => Tone::Warning,
+            _ => Tone::Plain,
+        }
+    }
+
     /// The line under the status: which node, and whether Beamarium manages it.
     pub fn node_text(&self) -> Option<String> {
         let state = self.state.as_ref()?;
@@ -378,6 +394,23 @@ impl Runtime {
                 _,
             ) => &[PanelButton::Stop],
             (Some(_), _) => &[PanelButton::Detach],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Warning,
+    Failed,
+}
+
+impl Tone {
+    pub fn key(self) -> &'static str {
+        match self {
+            Tone::Plain => "plain",
+            Tone::Warning => "warning",
+            Tone::Failed => "failed",
         }
     }
 }
@@ -626,6 +659,11 @@ impl Render for RuntimePanel {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let border = theme.border;
+        let status_color = match self.model.status_tone() {
+            Tone::Plain => theme.foreground,
+            Tone::Warning => theme.warning,
+            Tone::Failed => theme.danger,
+        };
         let buttons = self.model.buttons().iter().map(|&button| {
             region(&self.regions, format!("runtime_{}", button.key())).child(
                 Button::new(ElementId::Name(format!("runtime-{}", button.key()).into()))
@@ -736,7 +774,11 @@ impl Render for RuntimePanel {
             .px_2()
             .pb_2()
             .text_sm()
-            .child(region(&self.regions, "runtime_status".into()).child(self.model.status_text()))
+            .child(
+                region(&self.regions, "runtime_status".into())
+                    .text_color(status_color)
+                    .child(self.model.status_text()),
+            )
             .children(
                 self.model
                     .node_text()
@@ -878,6 +920,39 @@ mod tests {
         ));
         assert_eq!(rt.list.as_ref().unwrap().rows[0].name, "ToyMix.Counter");
         assert_eq!(rt.status_text(), "Node up · OTP 29");
+    }
+
+    #[test]
+    fn only_a_failed_or_unreachable_node_colors_the_status() {
+        let (mut rt, _send) = model();
+        let node = || "a@localhost".to_string();
+        let tone = |rt: &mut Runtime, state| {
+            rt.node(&P.into(), state, Instant::now());
+            rt.status_tone()
+        };
+        assert_eq!(tone(&mut rt, NodeState::Stopped), Tone::Plain);
+        assert_eq!(tone(&mut rt, up("a@localhost")), Tone::Plain);
+        let lost = NodeState::Lost {
+            node: node(),
+            managed: true,
+            since_ms: 0,
+        };
+        assert_eq!(tone(&mut rt, lost), Tone::Warning);
+        let exited = NodeState::Exited {
+            node: node(),
+            status: Some(1),
+            log_tail: vec![],
+        };
+        assert_eq!(tone(&mut rt, exited), Tone::Failed);
+        let failed = NodeState::BuildFailed {
+            diagnostics: vec![],
+        };
+        assert_eq!(tone(&mut rt, failed), Tone::Failed);
+        let refused = NodeState::Refused {
+            node: node(),
+            reason: "The cookie is wrong".into(),
+        };
+        assert_eq!(tone(&mut rt, refused), Tone::Failed);
     }
 
     #[test]

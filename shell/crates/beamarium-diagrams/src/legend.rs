@@ -15,11 +15,13 @@ pub enum Sample {
     GroupCard,
     /// A card in the color it flashes after a restart.
     FlashCard,
+    /// A faded card: a child that is not running, or a node that did not answer.
+    FadedCard,
     Line {
         dashed: bool,
         arrow: bool,
     },
-    /// Text in the color of a mailbox at least this long.
+    /// A card with the border of a mailbox at least this long.
     Mailbox(u64),
 }
 
@@ -47,6 +49,7 @@ pub fn entries(view: &View) -> Vec<Entry> {
         View::Cluster => {
             return vec![
                 entry(Sample::AccentCard { thick: false }, "Node"),
+                entry(Sample::FadedCard, "No answer"),
                 entry(SOLID, "Connected"),
             ];
         }
@@ -55,6 +58,7 @@ pub fn entries(view: &View) -> Vec<Entry> {
             entry(Sample::PlainCard, "Worker"),
             entry(Sample::GroupCard, "Children not shown"),
             entry(Sample::FlashCard, "Just restarted"),
+            entry(Sample::FadedCard, "Not running"),
             entry(SOLID, "Supervises"),
         ],
         View::Neighborhood { .. } => vec![
@@ -99,7 +103,7 @@ mod tests {
         assert!(near.contains(&"Linked") && near.contains(&"Monitors"));
         assert!(!near.contains(&"Supervises"));
 
-        assert_eq!(texts(&View::Cluster), ["Node", "Connected"]);
+        assert_eq!(texts(&View::Cluster), ["Node", "No answer", "Connected"]);
     }
 
     #[test]

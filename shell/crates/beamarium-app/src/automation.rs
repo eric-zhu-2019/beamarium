@@ -805,6 +805,7 @@ fn runtime_state(ws: &Workspace, cx: &App) -> serde_json::Value {
     json!({
         "project": model.project,
         "status": model.status_text(),
+        "status_tone": model.status_tone().key(),
         "node_text": model.node_text(),
         "state": model.known_state(),
         "buttons": model.buttons().iter().map(|b| b.key()).collect::<Vec<_>>(),

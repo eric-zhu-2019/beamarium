@@ -638,6 +638,27 @@ impl Default for Palette {
 
 impl gpui::Global for Palette {}
 
+/// How strongly a card draws when its process is not running or its node did not answer.
+const ABSENT_OPACITY: f32 = 0.45;
+
+/// The color of a card's mailbox warning, if its mailbox is long enough for one.
+fn warning(info: &VertexInfo) -> Option<Hsla> {
+    match info {
+        VertexInfo::Worker { mailbox } => mailbox_color(*mailbox),
+        VertexInfo::Process { mailbox, .. } => mailbox.and_then(mailbox_color),
+        _ => None,
+    }
+}
+
+/// Whether a card stands for something that is not there to ask.
+fn absent(v: &Vertex) -> bool {
+    match &v.info {
+        VertexInfo::Worker { .. } => v.pid.is_none(),
+        VertexInfo::Node { otp_release, .. } => otp_release.is_none(),
+        _ => false,
+    }
+}
+
 fn mailbox_color(n: u64) -> Option<Hsla> {
     match n {
         1000.. => Some(hsla(0.0, 0.75, 0.45, 1.0)),
@@ -700,13 +721,16 @@ fn card_lines(v: &Vertex, restarts: u32) -> Vec<(String, Option<Hsla>)> {
             }
             vec![(line, None)]
         }
-        VertexInfo::Worker { mailbox } => vec![
-            (v.pid.clone().unwrap_or_else(|| "not running".into()), None),
-            (
-                format!("mailbox {}", thousands(*mailbox)),
-                mailbox_color(*mailbox),
-            ),
-        ],
+        VertexInfo::Worker { mailbox } => match &v.pid {
+            Some(pid) => vec![
+                (pid.clone(), None),
+                (
+                    format!("mailbox {}", thousands(*mailbox)),
+                    mailbox_color(*mailbox),
+                ),
+            ],
+            None => vec![("not running".into(), None)],
+        },
         VertexInfo::Process { mailbox, hidden } => {
             let mut lines = vec![(v.pid.clone().unwrap_or_default(), None)];
             let mut line = match mailbox {
@@ -748,6 +772,7 @@ fn legend_panel(view: &View, pal: &Palette) -> gpui::Div {
                 .line_height(px(9.))
                 .child("+"),
             Sample::FlashCard => card(pal.border, pal.flash),
+            Sample::FadedCard => card(pal.border, pal.card).opacity(ABSENT_OPACITY),
             Sample::Line { dashed, arrow } => {
                 let color = if dashed { pal.accent } else { pal.edge };
                 let bit = |w: f32| div().w(px(w)).h(px(1.)).bg(color);
@@ -765,12 +790,7 @@ fn legend_panel(view: &View, pal: &Palette) -> gpui::Div {
                         .child("\u{25B6}")
                 }))
             }
-            Sample::Mailbox(n) => div().w(px(18.)).flex().justify_center().child(
-                div()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(mailbox_color(n).unwrap_or(pal.muted)),
-            ),
+            Sample::Mailbox(n) => card(mailbox_color(n).unwrap_or(pal.border), pal.card),
         };
         div()
             .flex()
@@ -1011,10 +1031,10 @@ impl Render for DiagramView {
                 .text_size(px(12. * z))
                 .line_height(px(15. * z))
                 .overflow_hidden()
-                .border_color(if supervisor || center {
-                    pal.accent
-                } else {
-                    pal.border
+                .border_color(match warning(&v.info) {
+                    Some(color) => color,
+                    None if supervisor || center => pal.accent,
+                    None => pal.border,
                 })
                 .bg(if flashing {
                     pal.flash
@@ -1023,6 +1043,9 @@ impl Render for DiagramView {
                 } else {
                     pal.card
                 });
+            if absent(v) {
+                card = card.opacity(ABSENT_OPACITY);
+            }
             if group {
                 card = card
                     .border_dashed()
@@ -1143,5 +1166,48 @@ impl DiagramView {
         if let Some(at) = self.perf.changed_at.take() {
             self.perf.first_paint_ms = Some((now - at).as_secs_f64() * 1000.);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vertex(pid: Option<&str>, info: VertexInfo) -> Vertex {
+        Vertex {
+            id: "a".into(),
+            label: "a".into(),
+            rank: 0,
+            pid: pid.map(Into::into),
+            info,
+        }
+    }
+
+    #[test]
+    fn a_long_mailbox_colors_the_card_and_a_short_one_does_not() {
+        assert_eq!(warning(&VertexInfo::Worker { mailbox: 99 }), None);
+        let orange = warning(&VertexInfo::Worker { mailbox: 100 });
+        let red = warning(&VertexInfo::Worker { mailbox: 1000 });
+        assert!(orange.is_some() && red.is_some() && orange != red);
+        let process = |mailbox| VertexInfo::Process { mailbox, hidden: 0 };
+        assert_eq!(warning(&process(Some(1000))), red);
+        assert_eq!(warning(&process(None)), None);
+    }
+
+    #[test]
+    fn a_child_without_a_process_and_a_silent_node_are_absent() {
+        let worker = VertexInfo::Worker { mailbox: 0 };
+        assert!(absent(&vertex(None, worker.clone())));
+        let lines = card_lines(&vertex(None, worker.clone()), 0);
+        assert_eq!(lines, [("not running".to_string(), None)]);
+        assert!(!absent(&vertex(Some("<0.1.0>"), worker)));
+        let node = |otp_release: Option<&str>| VertexInfo::Node {
+            role: NodeRole::Peer,
+            otp_release: otp_release.map(Into::into),
+            procs: None,
+            memory: None,
+        };
+        assert!(absent(&vertex(None, node(None))));
+        assert!(!absent(&vertex(None, node(Some("29")))));
     }
 }
