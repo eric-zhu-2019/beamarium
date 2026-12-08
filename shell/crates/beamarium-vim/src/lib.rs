@@ -161,6 +161,9 @@ pub struct Options {
     pub system_clipboard: bool,
     /// Columns that `>` and `<` shift by.
     pub shift_width: usize,
+    /// Indenting, Tab included, inserts `shift_width` spaces; off, a tab character
+    /// (vim's `expandtab`).
+    pub expand_tab: bool,
     /// Lines kept between the cursor and the top or bottom of the view by `H`, `L`,
     /// Ctrl-e and Ctrl-y (vim's `scrolloff`). Match the editor's own margin, or it scrolls
     /// back to make room.
@@ -172,6 +175,7 @@ impl Default for Options {
         Options {
             system_clipboard: false,
             shift_width: 2,
+            expand_tab: true,
             scroll_off: 0,
         }
     }
@@ -642,7 +646,7 @@ impl Vim {
                 }
                 self.squash_session();
                 let mut ctx = Ctx::new(view, view.cursor);
-                exec::type_key(&mut ctx, key, self.options.shift_width);
+                exec::type_key(&mut ctx, key, self.options);
                 self.finish(ctx, view, false)
             }
             Key::Char(_) | Key::Enter | Key::Backspace | Key::Tab => {

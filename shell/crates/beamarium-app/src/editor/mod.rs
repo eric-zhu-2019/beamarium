@@ -264,7 +264,7 @@ fn apply_prefs(
     state.set_tab_size(
         TabSize {
             tab_size: prefs.tab_size,
-            hard_tabs: false,
+            hard_tabs: !prefs.insert_spaces,
         },
         cx,
     );
@@ -971,7 +971,7 @@ impl EditorPane {
             text_document: TextDocumentIdentifier { uri: uri.clone() },
             options: FormattingOptions {
                 tab_size: Prefs::get(cx).editor.tab_size as u32,
-                insert_spaces: true,
+                insert_spaces: Prefs::get(cx).editor.insert_spaces,
                 ..Default::default()
             },
             work_done_progress_params: Default::default(),

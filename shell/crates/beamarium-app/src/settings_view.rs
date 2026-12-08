@@ -444,6 +444,17 @@ fn editor_rows(ws: &Workspace, cx: &mut Context<Workspace>) -> Vec<Div> {
             cx,
         ),
         row("Tab size", None, tab_buttons(&prefs), cx),
+        ws.region("settings_insert_spaces").child(row(
+            "Tab key",
+            Some("Off, Tab and indenting insert a tab character, shown Tab size wide."),
+            switch(
+                "insert-spaces",
+                "editor.insert_spaces",
+                "Insert spaces",
+                prefs.editor.insert_spaces,
+            ),
+            cx,
+        )),
         row(
             "Wrapping",
             None,

@@ -113,6 +113,42 @@ fn shift_width_comes_from_the_options() {
     assert_eq!(e.show(), "    |a");
 }
 
+fn tabs() -> Options {
+    Options {
+        expand_tab: false,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn shifts_indent_with_tabs_when_expand_tab_is_off() {
+    let mut e = ed_with("|a", tabs());
+    e.keys(">>");
+    assert_eq!(e.show(), "\t|a");
+    e.keys("V2>");
+    assert_eq!(e.show(), "\t\t\t|a");
+    e.keys("<<");
+    assert_eq!(e.show(), "\t\t|a");
+}
+
+#[test]
+fn a_visual_count_shifts_by_that_many_levels() {
+    assert_eq!(run("|a", "V2>"), "    |a");
+    assert_eq!(run("      |a", "V2<"), "  |a");
+}
+
+#[test]
+fn ctrl_t_and_a_repeated_tab_follow_expand_tab() {
+    let mut e = ed_with("|a\nb", tabs());
+    e.keys("A<C-t><Esc>");
+    assert_eq!(e.show().replace('|', ""), "\ta\nb");
+    e.keys("jA<Tab><Esc>k.");
+    assert_eq!(e.show().replace('|', ""), "\ta\t\nb\t");
+    let mut e = ed("a\n|b");
+    e.keys("A<Tab><Esc>k.");
+    assert_eq!(e.show().replace('|', ""), "a  \nb\t");
+}
+
 #[test]
 fn case_operators() {
     assert_eq!(run("|foo bar", "gUw"), "|FOO bar");

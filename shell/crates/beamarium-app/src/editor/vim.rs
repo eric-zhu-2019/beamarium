@@ -144,6 +144,7 @@ fn options(cx: &App) -> Options {
     Options {
         system_clipboard: Prefs::get(cx).vim.system_clipboard,
         shift_width: Prefs::get(cx).editor.tab_size,
+        expand_tab: Prefs::get(cx).editor.insert_spaces,
         // The editor keeps the cursor this many lines from the edges (its default margin).
         scroll_off: 3,
     }

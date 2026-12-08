@@ -7,6 +7,7 @@
 //!   "theme":  { "mode": "system", "light": "Default Light", "dark": "Default Dark" },
 //!   "ui":     { "font_family": ".AppleSystemUIFont", "font_size": 16 },
 //!   "editor": { "font_family": "Menlo", "font_size": 13, "tab_size": 2,
+//!               "insert_spaces": true,
 //!               "soft_wrap": false, "line_numbers": true, "show_whitespace": false },
 //!   "vim":    { "enabled": false, "system_clipboard": true }
 //! }
@@ -49,6 +50,8 @@ pub struct EditorPrefs {
     pub font_family: String,
     pub font_size: f32,
     pub tab_size: usize,
+    /// Tab and indenting insert `tab_size` spaces; off, a tab character.
+    pub insert_spaces: bool,
     pub soft_wrap: bool,
     pub line_numbers: bool,
     pub show_whitespace: bool,
@@ -93,6 +96,7 @@ impl Default for Preferences {
                 font_family: DEFAULT_EDITOR_FONT.into(),
                 font_size: 13.0,
                 tab_size: 2,
+                insert_spaces: true,
                 soft_wrap: false,
                 line_numbers: true,
                 show_whitespace: false,
@@ -148,6 +152,7 @@ impl Preferences {
                 font_family: r.family("editor", d.editor.font_family),
                 font_size: r.within("editor", "font_size", d.editor.font_size, EDITOR_FONT_SIZES),
                 tab_size: r.within("editor", "tab_size", d.editor.tab_size, TAB_SIZES),
+                insert_spaces: r.get("editor", "insert_spaces", d.editor.insert_spaces),
                 soft_wrap: r.get("editor", "soft_wrap", d.editor.soft_wrap),
                 line_numbers: r.get("editor", "line_numbers", d.editor.line_numbers),
                 show_whitespace: r.get("editor", "show_whitespace", d.editor.show_whitespace),
@@ -181,6 +186,7 @@ impl Preferences {
                     "font_family": self.editor.font_family,
                     "font_size": self.editor.font_size,
                     "tab_size": self.editor.tab_size,
+                    "insert_spaces": self.editor.insert_spaces,
                     "soft_wrap": self.editor.soft_wrap,
                     "line_numbers": self.editor.line_numbers,
                     "show_whitespace": self.editor.show_whitespace,
@@ -323,6 +329,7 @@ mod tests {
         assert_eq!(p.theme.dark, "Nord");
         assert_eq!(p.editor.font_size, 13.0, "a bad size takes the default");
         assert_eq!(p.editor.tab_size, 4);
+        assert!(p.editor.insert_spaces, "spaces by default");
         assert_eq!(p.editor.font_family, "Fira Code");
         assert!(p.vim.enabled);
         assert_eq!(loaded.warnings.len(), 1);

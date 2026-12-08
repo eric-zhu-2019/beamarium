@@ -5,8 +5,8 @@ use crate::motion::{Kind, Span, change_word_end};
 use crate::parse::{Act, Cmd, InsertAt, Motion, Op, Target};
 use crate::text::{Class, Text, class};
 use crate::{
-    Buf, Change, CommandLine, Ctx, Effect, Ex, Key, Mode, Pos, RegKind, Register, RevealAt, Search,
-    Session, Subst, View, Vim, search,
+    Buf, Change, CommandLine, Ctx, Effect, Ex, Key, Mode, Options, Pos, RegKind, Register,
+    RevealAt, Search, Session, Subst, View, Vim, search,
 };
 
 impl Vim {
@@ -451,13 +451,7 @@ impl Vim {
                     Op::ShiftRight | Op::ShiftLeft => {
                         let last = t.line_of(t.prev(r.end).max(r.start));
                         let first = t.line_of(r.start);
-                        shift(
-                            ctx,
-                            first,
-                            last,
-                            op == Op::ShiftRight,
-                            self.options.shift_width * times,
-                        );
+                        shift(ctx, first, last, op == Op::ShiftRight, self.options, times);
                     }
                     Op::Lower | Op::Upper | Op::Toggle => {
                         let s = case(&t.string(r.clone()), op);
@@ -502,13 +496,9 @@ impl Vim {
                             _ => ctx.cursor = stay,
                         }
                     }
-                    Op::ShiftRight | Op::ShiftLeft => shift(
-                        ctx,
-                        a,
-                        b,
-                        op == Op::ShiftRight,
-                        self.options.shift_width * times,
-                    ),
+                    Op::ShiftRight | Op::ShiftLeft => {
+                        shift(ctx, a, b, op == Op::ShiftRight, self.options, times)
+                    }
                     Op::Lower | Op::Upper | Op::Toggle => {
                         let r = t.line_start(a)..t.line_end(b);
                         let s = case(&t.string(r.clone()), op);
@@ -719,7 +709,7 @@ impl Vim {
                     open_line(ctx, true);
                 }
                 for &k in &s.keys {
-                    type_key(ctx, k, self.options.shift_width);
+                    type_key(ctx, k, self.options);
                 }
             }
         }
@@ -735,7 +725,7 @@ impl Vim {
                         col_offset(&ctx.text, l, b.col)
                     };
                     for &k in &s.keys {
-                        type_key(ctx, k, self.options.shift_width);
+                        type_key(ctx, k, self.options);
                     }
                 }
             }
@@ -832,7 +822,7 @@ impl Vim {
                 if self.mode == Mode::Replace {
                     overtype(ctx, &mut s.replaced, k);
                 } else {
-                    type_key(ctx, k, self.options.shift_width);
+                    type_key(ctx, k, self.options);
                 }
             }
             self.end_session(ctx);
@@ -1123,7 +1113,7 @@ impl Vim {
                             ctx.cursor = ctx.text.next(ctx.cursor);
                         }
                     }
-                    k => type_key(ctx, k, self.options.shift_width),
+                    k => type_key(ctx, k, self.options),
                 }
             }
             return true;
@@ -1290,7 +1280,7 @@ impl Vim {
             }
             Op::ShiftLeft | Op::ShiftRight => {
                 let right = op == Op::ShiftRight;
-                shift(ctx, b.top, b.bottom, right, self.options.shift_width);
+                shift(ctx, b.top, b.bottom, right, self.options, 1);
                 ctx.cursor = ctx.text.first_nonblank(b.top);
             }
             Op::Lower | Op::Upper | Op::Toggle => {
@@ -1525,20 +1515,22 @@ fn case(s: &str, op: Op) -> String {
     }
 }
 
-fn shift(ctx: &mut Ctx, a: usize, b: usize, right: bool, width: usize) {
+/// Shifts lines `a..=b` by `levels` indent levels.
+fn shift(ctx: &mut Ctx, a: usize, b: usize, right: bool, options: Options, levels: usize) {
+    let width = options.shift_width * levels;
     for l in (a..=b).rev() {
         let t = &ctx.text;
         let s = t.line_start(l);
         if right {
             if !t.is_empty_line(l) {
-                ctx.edit(s..s, &" ".repeat(width));
+                ctx.edit(s..s, &indent_unit(options).repeat(levels));
             }
         } else {
             let (mut e, mut cols) = (s, 0);
             while cols < width {
                 match t.at(e) {
                     ' ' => cols += 1,
-                    '\t' => cols += width,
+                    '\t' => cols += options.shift_width,
                     _ => break,
                 }
                 e = t.next(e);
@@ -1611,16 +1603,25 @@ fn open_line(ctx: &mut Ctx, below: bool) {
 
 /// Types one Insert-mode key into the scratch text, as the editor would have, for `.` and
 /// counted inserts.
-pub(crate) fn type_key(ctx: &mut Ctx, k: Key, shift_width: usize) {
+/// One level of indent: `shift_width` spaces, or a tab without `expand_tab`.
+fn indent_unit(options: Options) -> String {
+    if options.expand_tab {
+        " ".repeat(options.shift_width)
+    } else {
+        "\t".into()
+    }
+}
+
+pub(crate) fn type_key(ctx: &mut Ctx, k: Key, options: Options) {
     let cur = ctx.cursor;
     let t = &ctx.text;
     if let Key::Ctrl(c @ ('t' | 'd')) = k {
         let l = t.line_of(cur);
         let (start, old_indent) = (t.line_start(l), t.indent_end(l));
         if c == 't' && t.is_empty_line(l) {
-            ctx.edit(start..start, &" ".repeat(shift_width));
+            ctx.edit(start..start, &indent_unit(options));
         } else {
-            shift(ctx, l, l, c == 't', shift_width);
+            shift(ctx, l, l, c == 't', options, 1);
         }
         let new_indent = ctx.text.indent_end(l);
         ctx.cursor = if cur >= old_indent {
@@ -1633,7 +1634,7 @@ pub(crate) fn type_key(ctx: &mut Ctx, k: Key, shift_width: usize) {
     let (range, text) = match k {
         Key::Char(c) => (cur..cur, c.to_string()),
         Key::Enter => (cur..cur, "\n".into()),
-        Key::Tab => (cur..cur, "\t".into()),
+        Key::Tab => (cur..cur, indent_unit(options)),
         Key::Backspace => (t.prev(cur)..cur, String::new()),
         Key::Ctrl('u') => (t.line_start(t.line_of(cur))..cur, String::new()),
         Key::Ctrl('w') => {
