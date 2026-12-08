@@ -97,6 +97,35 @@ defmodule Beamarium.TopologyTest.ToyMix do
     assert %{from: min(sup, text), to: max(sup, text), kind: :link} in edges
   end
 
+  test "a neighborhood leaves out the agent's own read of the process", %{
+    project: project,
+    node: node
+  } do
+    name = String.to_atom(node)
+    pid = :erpc.call(name, Process, :whereis, [ToyMix.Counter])
+    text = List.to_string(:erpc.call(name, :erlang, :pid_to_list, [pid]))
+
+    # A suspended counter cannot answer, so the read of its state monitors it for a second.
+    held =
+      Task.async(fn ->
+        :erpc.call(name, Code, :eval_string, [
+          ":erlang.suspend_process(Process.whereis(ToyMix.Counter)); Process.sleep(1_500)"
+        ])
+      end)
+
+    read = Task.async(fn -> Beamarium.Agent.proc_detail(name, text) end)
+    Process.sleep(300)
+
+    subscribe(5, project, node, %{view: :neighborhood, pid: text, depth: 1})
+    %{graph: %{vertices: vertices, edges: edges}} = snapshot(5)
+    Topology.unsubscribe(5)
+    Task.await(read)
+    Task.await(held)
+
+    assert Enum.map(vertices, & &1.label) == ["ToyMix.Counter", "ToyMix.Supervisor"]
+    assert Enum.map(edges, & &1.kind) == [:link]
+  end
+
   test "a view of a node that is not the project's ends", %{project: project} do
     subscribe(3, project, "someone_else@localhost", tree())
     assert_receive {:topology, %Ended{sub: 3, reason: "The node is not up"}}, 5_000

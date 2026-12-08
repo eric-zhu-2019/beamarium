@@ -486,12 +486,25 @@ ties(Pid) ->
             {[], []};
         [{links, Links0}, {monitors, Monitors0}, {monitored_by, By0}] ->
             Links = [P || P <- Links0, is_pid(P)],
-            Monitors = [P || {process, M} <- Monitors0, P <- [monitored(M)], is_pid(P)],
-            By = [P || P <- By0, is_pid(P)],
+            Monitors = [P || {process, M} <- Monitors0, P <- [monitored(M)], is_pid(P),
+                             not probe(P)],
+            By = [P || P <- By0, is_pid(P), not probe(P)],
             Ties = [{link, Pid, P} || P <- Links] ++ [{monitor, Pid, P} || P <- Monitors]
                 ++ [{monitor, P, Pid} || P <- By],
             {lists:usort(Links ++ Monitors ++ By) -- [Pid], Ties}
     end.
+
+%% Whether `Pid` is one of this agent's own calls. Reading a process's state monitors it
+%% until it answers, and that is the tool's doing, not the application's.
+probe(Pid) when Pid =:= self() ->
+    true;
+probe(Pid) when node(Pid) =:= node() ->
+    case erlang:process_info(Pid, current_stacktrace) of
+        {current_stacktrace, Stack} -> lists:keymember(beamarium_agent, 1, Stack);
+        undefined -> false
+    end;
+probe(_Remote) ->
+    false.
 
 monitored({Name, Node}) when Node =:= node() -> whereis(Name);
 monitored(Target) -> Target.

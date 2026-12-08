@@ -23,6 +23,8 @@ pub enum Sample {
     },
     /// A card with the border of a mailbox at least this long.
     Mailbox(u64),
+    /// The magnifying glass that shows on a card while its process is read.
+    Glass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,7 @@ pub fn entries(view: &View) -> Vec<Entry> {
         ],
     };
     entries.extend(MAILBOXES);
+    entries.push(entry(Sample::Glass, "Being read by Beamarium"));
     entries
 }
 

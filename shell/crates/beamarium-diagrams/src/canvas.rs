@@ -58,6 +58,10 @@ pub enum DiagramEvent {
 }
 
 const FLASH: Duration = Duration::from_millis(1500);
+/// How long the magnifying glass stays on a card after its process is read.
+const GLASS: Duration = Duration::from_millis(900);
+/// A read whose card does not show within this long gets no glass.
+const GLASS_WAIT: Duration = Duration::from_secs(5);
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.;
 /// How much one press of a zoom button zooms.
@@ -118,6 +122,8 @@ pub struct DiagramView {
     drag: Option<Drag>,
     dragged: bool,
     flashes: HashMap<String, Instant>,
+    /// The process the app last read, when it asked, and when its card first showed.
+    inspect: Option<(String, Instant, Option<Instant>)>,
     /// Restarts seen under each supervisor since this view first saw the node.
     restarts: BTreeMap<String, u32>,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -146,6 +152,7 @@ impl DiagramView {
             drag: None,
             dragged: false,
             flashes: HashMap::new(),
+            inspect: None,
             restarts: BTreeMap::new(),
             bounds: Rc::default(),
             bench: None,
@@ -248,6 +255,13 @@ impl DiagramView {
             .map(|e| e.from.clone())
     }
 
+    /// The app is reading process `pid`: its card, if this view has one, shows a magnifying
+    /// glass for a moment.
+    pub fn inspect(&mut self, pid: String, cx: &mut Context<Self>) {
+        self.inspect = Some((pid, Instant::now(), None));
+        cx.notify();
+    }
+
     pub fn toggle_dir(&mut self, cx: &mut Context<Self>) {
         self.dir = match self.dir {
             Dir::LeftRight => Dir::TopDown,
@@ -324,6 +338,7 @@ impl DiagramView {
                 *m.entry(format!("{:?}", e.kind)).or_default() += 1;
                 m
             }),
+            "inspecting": self.inspect.as_ref().filter(|(_, _, seen)| seen.is_some_and(|at| now - at < GLASS)).map(|(pid, _, _)| pid),
             "flashing": self.flashes.iter().filter(|(_, t)| **t > now).map(|(id, _)| id).collect::<Vec<_>>(),
             "restarts": self.restarts,
             "zoom": self.camera.zoom,
@@ -784,6 +799,23 @@ fn card_lines(v: &Vertex, restarts: u32) -> Vec<(String, Option<Hsla>)> {
 
 /// The bar under a full diagram: the key to its cards and lines, then `footer`. It sits
 /// outside the drawing, so it never covers a card.
+/// The magnifying glass badge, `size` pixels across.
+fn glass(pal: &Palette, size: f32) -> gpui::Div {
+    div()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(pal.accent)
+        .child(
+            svg()
+                .path("icons/glass.svg")
+                .size(px(size * 0.62))
+                .text_color(pal.card),
+        )
+}
+
 fn legend_bar(view: &View, pal: &Palette, footer: String) -> gpui::Div {
     let card = |border: Hsla, bg: Hsla| {
         div()
@@ -827,6 +859,11 @@ fn legend_bar(view: &View, pal: &Palette, footer: String) -> gpui::Div {
                 }))
             }
             Sample::Mailbox(n) => card(mailbox_color(n).unwrap_or(pal.border), pal.card),
+            Sample::Glass => div()
+                .w(px(18.))
+                .flex()
+                .justify_center()
+                .child(glass(pal, 13.)),
         };
         div()
             .flex()
@@ -1026,6 +1063,8 @@ impl Render for DiagramView {
         let graph = self.feed.graph();
         let mut hits = vec![];
         let mut drawn = 0;
+        let mut inspect = self.inspect.take();
+        let mut badge = None;
         for (i, rect) in placement.cards.iter().enumerate() {
             if !shown(rect) {
                 continue;
@@ -1043,6 +1082,27 @@ impl Render for DiagramView {
                 ),
             ));
             let flashing = self.flashes.contains_key(&v.id);
+            if let Some((pid, _, seen)) = &mut inspect
+                && v.pid.as_ref() == Some(pid)
+            {
+                let since = now - *seen.get_or_insert(now);
+                if since < GLASS {
+                    // Two small circles over the card's corner, fading out at the end.
+                    const BADGE: f32 = 20.;
+                    let t = since.as_secs_f32();
+                    let turn = t / 0.45 * std::f32::consts::TAU;
+                    let left = left + rect.w * z - BADGE / 2. + 4. * turn.cos();
+                    let top = top - BADGE / 2. + 4. * turn.sin();
+                    let fade = ((GLASS.as_secs_f32() - t) / 0.25).min(1.);
+                    badge = Some(
+                        glass(&pal, BADGE)
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .opacity(fade),
+                    );
+                }
+            }
             let supervisor = matches!(
                 v.info,
                 VertexInfo::Supervisor { .. } | VertexInfo::Node { .. }
@@ -1114,6 +1174,15 @@ impl Render for DiagramView {
                     .on_click(cx.listener(move |this, _, _, cx| this.clicked(&id, cx)));
             }
             root = root.child(card);
+        }
+        let reading = badge.is_some();
+        root = root.children(badge);
+        self.inspect = inspect.filter(|(_, asked, seen)| match seen {
+            Some(_) => reading,
+            None => now - *asked < GLASS_WAIT,
+        });
+        if reading {
+            window.request_animation_frame();
         }
         self.perf.drawn_cards = drawn;
         self.hits = hits;

@@ -519,6 +519,10 @@ impl RuntimePanel {
                 },
             });
             self.model.sent(&ask, id, Instant::now());
+            if let (Ask::Detail { pid, .. }, Some(diagrams)) = (ask, self.diagrams.clone()) {
+                // Deferred: a tap on a card gets here from inside the diagrams' own update.
+                cx.defer(move |cx| diagrams.update(cx, |d, cx| d.inspect(pid, cx)));
+            }
         }
         cx.notify();
     }

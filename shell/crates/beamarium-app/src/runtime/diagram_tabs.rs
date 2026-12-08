@@ -240,6 +240,13 @@ impl DiagramTabs {
         self.show(shown, cx);
     }
 
+    /// The app is reading process `pid`; the diagram that is shown marks its card.
+    pub fn inspect(&mut self, pid: String, cx: &mut Context<Self>) {
+        if let Some(view) = self.shown_view() {
+            view.update(cx, |v, cx| v.inspect(pid, cx));
+        }
+    }
+
     pub fn shown_view(&self) -> Option<Entity<DiagramView>> {
         self.shown().map(|(_, view)| view)
     }
