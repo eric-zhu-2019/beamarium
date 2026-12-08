@@ -763,6 +763,7 @@ fn main() {
         appearance::init(&data_dir, cx);
         cx.bind_keys(shortcuts::bindings(cx));
         cx.set_menus(shortcuts::menus());
+        set_dock_icon();
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let (tx, mut updates) = futures::channel::mpsc::unbounded();
@@ -1129,3 +1130,29 @@ fn name_fonts_before_init(cx: &mut App) {
 
 #[cfg(not(target_os = "macos"))]
 fn name_fonts_before_init(_cx: &mut App) {}
+
+/// Shows the app icon in the Dock. A bare binary has no bundle to take one from, so the
+/// icon is built in.
+fn set_dock_icon() {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    static ICON: &[u8] = include_bytes!("../assets/AppIcon.icns");
+    // SAFETY: plain AppKit calls on the main thread. `NSData` copies the static bytes,
+    // and the application retains the image it is given.
+    unsafe {
+        let data: *mut AnyObject = msg_send![
+            class!(NSData),
+            dataWithBytes: ICON.as_ptr().cast::<std::ffi::c_void>(),
+            length: ICON.len(),
+        ];
+        let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let image: *mut AnyObject = msg_send![image, initWithData: data];
+        if image.is_null() {
+            return;
+        }
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![app, setApplicationIconImage: image];
+        let _: () = msg_send![image, release];
+    }
+}
