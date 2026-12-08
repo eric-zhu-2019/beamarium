@@ -749,7 +749,8 @@ fn legend_panel(view: &View, pal: &Palette) -> gpui::Div {
                 .child("+"),
             Sample::FlashCard => card(pal.border, pal.flash),
             Sample::Line { dashed, arrow } => {
-                let bit = |w: f32| div().w(px(w)).h(px(1.)).bg(pal.edge);
+                let color = if dashed { pal.accent } else { pal.edge };
+                let bit = |w: f32| div().w(px(w)).h(px(1.)).bg(color);
                 let line = div().flex().items_center().gap(px(2.));
                 let line = if dashed {
                     line.children([bit(3.), bit(3.), bit(3.)])
@@ -760,7 +761,7 @@ fn legend_panel(view: &View, pal: &Palette) -> gpui::Div {
                     div()
                         .text_size(px(7.))
                         .line_height(px(11.))
-                        .text_color(pal.edge)
+                        .text_color(color)
                         .child("\u{25B6}")
                 }))
             }
@@ -849,7 +850,6 @@ impl Render for DiagramView {
                 let o = b.origin;
                 let tp = |p: Pt| point(o.x + px(pan.x + p.x * z), o.y + px(pan.y + p.y * z));
                 let width = px((1.5 * z).max(1.));
-                let color = pal.edge;
                 let mut solid = PathBuilder::stroke(width);
                 let mut dashed = PathBuilder::stroke(width).dash_array(&[px(6. * z), px(4. * z)]);
                 let mut heads = PathBuilder::fill();
@@ -894,7 +894,12 @@ impl Render for DiagramView {
                         any_head = true;
                     }
                 }
-                for (any, path) in [(any_solid, solid), (any_dashed, dashed), (any_head, heads)] {
+                // Only a monitor is dashed or has a head, and it takes the accent color.
+                for (any, path, color) in [
+                    (any_solid, solid, pal.edge),
+                    (any_dashed, dashed, pal.accent),
+                    (any_head, heads, pal.accent),
+                ] {
                     if any && let Ok(path) = path.build() {
                         window.paint_path(path, color);
                     }
