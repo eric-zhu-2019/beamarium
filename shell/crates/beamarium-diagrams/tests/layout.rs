@@ -154,3 +154,37 @@ fn cluster_and_neighborhood_cards_never_overlap() {
         );
     }
 }
+
+#[test]
+fn a_process_with_fifty_neighbors_fits_a_window_at_a_readable_size() {
+    let sizes = vec![Size { w: 200., h: 56. }; 51];
+    let ring: Vec<usize> = (0..51).map(|v| usize::from(v > 0)).collect();
+    let lines: Vec<radial::Line> = (1..51)
+        .map(|v| radial::Line {
+            from: 0,
+            to: v,
+            monitor: false,
+        })
+        .collect();
+    let p = radial::layout(&ring, &sizes, &lines);
+    assert_no_overlap(&p, "fifty neighbors");
+    assert!(p.extent.w <= 1300. && p.extent.h <= 1300., "{:?}", p.extent);
+    let center = p.cards[0].center();
+    assert!((center.x - p.extent.w / 2.).abs() < 1. && (center.y - p.extent.h / 2.).abs() < 1.);
+
+    let few = radial::layout(&ring[..9], &sizes[..9], &lines[..8]);
+    let radius = |c: &Rect| {
+        let (dx, dy) = (
+            c.center().x - few.extent.w / 2.,
+            c.center().y - few.extent.h / 2.,
+        );
+        (dx * dx + dy * dy).sqrt()
+    };
+    let first = radius(&few.cards[1]);
+    assert!(
+        few.cards[1..]
+            .iter()
+            .all(|c| (radius(c) - first).abs() < 1.),
+        "a few stay on a ring"
+    );
+}

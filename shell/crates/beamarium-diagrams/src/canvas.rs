@@ -869,7 +869,10 @@ impl Render for DiagramView {
 
         let bounds = self.bounds.get();
         if let Some(b) = bounds
-            && (self.fit_pending || self.mode == Mode::Miniature)
+            // A fit waits for the view's own data. After a jump to another process the old
+            // diagram is still here, and fitting that would leave the new one off center.
+            && (self.mode == Mode::Miniature
+                || (self.fit_pending && self.feed.seq().is_some_and(|seq| seq > 0)))
             && !placement.cards.is_empty()
         {
             self.fit(b, &placement);
