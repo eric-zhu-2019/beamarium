@@ -8,6 +8,7 @@
 
 mod canvas;
 pub mod circle;
+pub mod legend;
 mod model;
 pub mod radial;
 pub mod tidy_tree;

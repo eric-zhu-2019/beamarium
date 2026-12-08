@@ -18,6 +18,7 @@ use gpui::{
 };
 use serde_json::json;
 
+use crate::legend::{self, Sample};
 use crate::model::{Accepted, Ask, Feed};
 use crate::tidy_tree::{self, Dir};
 use crate::{Placement, Pt, Rect, Size, Stroke, circle, radial};
@@ -303,6 +304,7 @@ impl DiagramView {
             "ended": self.feed.ended(),
             "vertices": graph.len(),
             "edges": graph.edges().count(),
+            "legend": legend::entries(self.feed.view()).iter().map(|e| e.text).collect::<Vec<_>>(),
             "labels": graph.vertices().take(400).map(|v| &v.label).collect::<Vec<_>>(),
             "groups": graph.vertices().filter_map(|v| match &v.info {
                 VertexInfo::Group { supervisor, shown, hidden } => Some(json!({
@@ -721,6 +723,79 @@ fn card_lines(v: &Vertex, restarts: u32) -> Vec<(String, Option<Hsla>)> {
     }
 }
 
+/// The key in the corner of a full diagram.
+fn legend_panel(view: &View, pal: &Palette) -> gpui::Div {
+    let card = |border: Hsla, bg: Hsla| {
+        div()
+            .w(px(18.))
+            .h(px(11.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+    };
+    let rows = legend::entries(view).into_iter().map(|e| {
+        let sample = match e.sample {
+            Sample::AccentCard { thick: false } => card(pal.accent, pal.card),
+            Sample::AccentCard { thick: true } => card(pal.accent, pal.card).border_2(),
+            Sample::PlainCard => card(pal.border, pal.card),
+            Sample::GroupCard => card(pal.border, pal.group)
+                .border_dashed()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.))
+                .line_height(px(9.))
+                .child("+"),
+            Sample::FlashCard => card(pal.border, pal.flash),
+            Sample::Line { dashed, arrow } => {
+                let bit = |w: f32| div().w(px(w)).h(px(1.)).bg(pal.edge);
+                let line = div().flex().items_center().gap(px(2.));
+                let line = if dashed {
+                    line.children([bit(3.), bit(3.), bit(3.)])
+                } else {
+                    line.child(bit(18.))
+                };
+                line.w(px(18.)).h(px(11.)).children(arrow.then(|| {
+                    div()
+                        .text_size(px(7.))
+                        .line_height(px(11.))
+                        .text_color(pal.edge)
+                        .child("\u{25B6}")
+                }))
+            }
+            Sample::Mailbox(n) => div().w(px(18.)).flex().justify_center().child(
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(mailbox_color(n).unwrap_or(pal.muted)),
+            ),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(sample)
+            .child(e.text)
+    });
+    div()
+        .absolute()
+        .bottom_2()
+        .right_2()
+        .px_2()
+        .py_1()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(pal.border)
+        .bg(pal.background)
+        .text_xs()
+        .text_color(pal.muted)
+        .children(rows)
+}
+
 impl Render for DiagramView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = cx.try_global::<Palette>().copied().unwrap_or_default();
@@ -1013,6 +1088,9 @@ impl Render for DiagramView {
                     .text_color(pal.muted)
                     .child(footer),
             );
+        }
+        if self.mode == Mode::Full {
+            root = root.child(legend_panel(self.feed.view(), &pal));
         }
         if let Some(status) = status {
             root = root.child(
