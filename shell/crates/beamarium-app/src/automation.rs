@@ -601,6 +601,22 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                 "error": tree.error,
             })
         }
+        "palette" => match &ws.palette {
+            Some(palette) => {
+                let palette = palette.read(cx);
+                json!({
+                    "text": palette.text(cx),
+                    "mode": format!("{:?}", palette.mode(cx)),
+                    "selected": palette.selected,
+                    "rows": palette
+                        .rows
+                        .iter()
+                        .map(|r| json!({"label": r.label, "detail": r.detail}))
+                        .collect::<Vec<_>>(),
+                })
+            }
+            None => json!(null),
+        },
         "socket_dir" => return Ok(ws.core.socket_dir().display().to_string()),
         "core_pid" => core_pid,
         "regions" => regions(),

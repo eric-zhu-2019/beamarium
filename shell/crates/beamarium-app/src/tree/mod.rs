@@ -403,6 +403,21 @@ impl FileTree {
         self.regroup(cx);
     }
 
+    /// Every file the walk found, in tree order.
+    pub fn files(&self) -> Vec<PathBuf> {
+        fn collect(node: &Node, into: &mut Vec<PathBuf>) {
+            match node.kind {
+                Kind::File => into.push(node.path.clone()),
+                _ => node.children.iter().for_each(|c| collect(c, into)),
+            }
+        }
+        let mut files = vec![];
+        if let Some(root) = &self.walked {
+            collect(root, &mut files);
+        }
+        files
+    }
+
     /// Walks the folder again off the UI thread. A call during a walk runs one more after.
     pub fn rewalk(&mut self, cx: &mut Context<Self>) {
         if self.walking.is_some() {

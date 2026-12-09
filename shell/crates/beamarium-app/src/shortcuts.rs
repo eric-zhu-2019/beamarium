@@ -24,6 +24,8 @@ actions!(
         OpenSettings,
         Save,
         CloseTab,
+        GoToFile,
+        CommandPalette,
         ShowShortcuts
     ]
 );
@@ -124,6 +126,16 @@ const COMMANDS: &[Command] = &[
     edit("Select to line end", "Cursor", None, false, || {
         Box::new(input::SelectToEndOfLine)
     }),
+    app("Go to File…", "Go", false, Some("cmd-p"), || {
+        Box::new(GoToFile)
+    }),
+    app(
+        "Command Palette…",
+        "Go",
+        false,
+        Some("cmd-shift-p"),
+        || Box::new(CommandPalette),
+    ),
     app(
         "Keyboard Shortcuts",
         "Help",
@@ -230,6 +242,31 @@ fn key_text(action: &dyn Action, cx: &App) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" "),
     )
+}
+
+/// A command as the palette lists it.
+pub struct PaletteCommand {
+    /// The heading and the name, such as `File: Close Tab`.
+    pub label: SharedString,
+    /// Its key, or empty when it has none.
+    pub keys: SharedString,
+    pub action: Box<dyn Action>,
+}
+
+/// Every command the palette can run: the table, less the two that open the palette.
+pub fn palette_commands(cx: &App) -> Vec<PaletteCommand> {
+    COMMANDS
+        .iter()
+        .filter(|c| c.category != "Go")
+        .map(|c| {
+            let action = (c.action)();
+            PaletteCommand {
+                label: format!("{}: {}", c.category, c.label.trim_end_matches('…')).into(),
+                keys: key_text(&*action, cx).unwrap_or_default().into(),
+                action,
+            }
+        })
+        .collect()
 }
 
 struct Row {
@@ -490,7 +527,7 @@ mod tests {
     fn menus_keep_table_order_and_separators() {
         let menus = menus();
         let names: Vec<_> = menus.iter().map(|m| m.name.to_string()).collect();
-        assert_eq!(names, ["Beamarium", "File", "Edit", "Help"]);
+        assert_eq!(names, ["Beamarium", "File", "Edit", "Go", "Help"]);
         let app: Vec<_> = menus[0]
             .items
             .iter()

@@ -3,6 +3,7 @@ mod appearance;
 mod assets;
 mod automation;
 mod editor;
+mod palette;
 mod problems;
 mod runtime;
 mod servers_view;
@@ -40,7 +41,8 @@ use gpui_component::{ActiveTheme as _, Root, Sizable as _};
 use runtime::RuntimePanel;
 use runtime::diagram_tabs::DiagramTabs;
 use shortcuts::{
-    CloseTab, OpenSettings, Quit, RestartCore, Save, ShortcutsList, ShortcutsView, ShowShortcuts,
+    CloseTab, CommandPalette, GoToFile, OpenSettings, Quit, RestartCore, Save, ShortcutsList,
+    ShortcutsView, ShowShortcuts,
 };
 use tree::FileTree;
 
@@ -101,6 +103,8 @@ pub struct Workspace {
     pub settings_open: bool,
     /// The keyboard shortcuts screen, while it is open.
     pub shortcuts: Option<Entity<ShortcutsView>>,
+    /// The file and command palette, while it is open.
+    pub palette: Option<Entity<palette::Palette>>,
     pub settings_page: settings_view::SettingsPage,
     /// Holds focus while Settings is open, so Escape reaches it.
     pub settings_focus: FocusHandle,
@@ -692,6 +696,11 @@ impl Render for Workspace {
                     .clone()
                     .map(|view| self.region("shortcuts").absolute().inset_0().child(view)),
             )
+            .children(
+                self.palette
+                    .clone()
+                    .map(|view| self.region("palette").absolute().inset_0().child(view)),
+            )
             .child(
                 canvas(
                     |_, _, _| {},
@@ -885,6 +894,7 @@ fn main() {
                             diagnostics,
                             settings_open: false,
                             shortcuts: None,
+                            palette: None,
                             settings_shortcuts: None,
                             settings_page: Default::default(),
                             settings_focus: cx.focus_handle(),
@@ -1099,6 +1109,37 @@ fn main() {
                     });
                 });
             });
+
+            // The key for the mode the palette already shows closes it. The other key
+            // switches its mode.
+            let ws = workspace.clone();
+            let open_palette = move |mode: palette::Mode, cx: &mut App| {
+                let ws = ws.clone();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        if let Some(open) = ws.read(cx).palette.clone() {
+                            open.update(cx, |palette, cx| {
+                                if palette.mode(cx) == mode {
+                                    palette.close(window, cx);
+                                } else {
+                                    palette.set_mode(mode, window, cx);
+                                }
+                            });
+                            return;
+                        }
+                        let weak = ws.downgrade();
+                        let view = cx.new(|cx| palette::Palette::new(mode, weak, window, cx));
+                        ws.update(cx, |ws, cx| {
+                            ws.palette = Some(view);
+                            cx.notify();
+                        });
+                    });
+                });
+            };
+            let open = open_palette.clone();
+            cx.on_action(move |_: &GoToFile, cx| open(palette::Mode::Files, cx));
+            let open = open_palette.clone();
+            cx.on_action(move |_: &CommandPalette, cx| open(palette::Mode::Commands, cx));
 
             #[cfg(debug_assertions)]
             if let Some(path) = args.automation
