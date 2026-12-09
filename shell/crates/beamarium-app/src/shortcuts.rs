@@ -28,6 +28,7 @@ actions!(
         CommandPalette,
         SelectTheme,
         ShowDocs,
+        ExpandMacro,
         ToggleDocsPanel,
         ToggleDocsFollow,
         ToggleDocsWindow,
@@ -215,6 +216,9 @@ const COMMANDS: &[Command] = &[
         Some("cmd-shift-d"),
         || Box::new(ShowDocs),
     ),
+    app("Expand Macro", "Help", false, Some("cmd-shift-m"), || {
+        Box::new(ExpandMacro)
+    }),
     app(
         "Keyboard Shortcuts",
         "Help",

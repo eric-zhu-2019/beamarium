@@ -17,6 +17,7 @@ defmodule Beamarium.ProtocolServer do
     ProcDetail,
     Eval,
     EvalStop,
+    Expand,
     Procs,
     Saved,
     Subscribe,
@@ -69,6 +70,10 @@ defmodule Beamarium.ProtocolServer do
 
       # An evaluation runs as long as its code does.
       {:ok, %Eval{} = request} ->
+        Task.start(fn -> :gen_tcp.send(socket, Protocol.encode(handle(request))) end)
+
+      # A macro runs the project's own code, which can take long.
+      {:ok, %Expand{} = request} ->
         Task.start(fn -> :gen_tcp.send(socket, Protocol.encode(handle(request))) end)
 
       {:ok, %EvalStop{project: project, node: node}} ->
@@ -150,6 +155,25 @@ defmodule Beamarium.ProtocolServer do
 
     case on_node(project, node, &Agent.proc_detail(&1, pid)) do
       {:ok, detail} -> %{reply | detail: detail}
+      {:error, message} -> %{reply | error: message}
+    end
+  end
+
+  defp handle(%Expand{id: id, project: project, node: node} = request) do
+    reply = %Protocol.Expanded{
+      id: id,
+      project: project,
+      node: node,
+      name: "",
+      once: "",
+      full: "",
+      error: nil
+    }
+
+    %{text: text, line: line, column: column} = request
+
+    case on_node(project, node, &Agent.expand(&1, text, line, column)) do
+      {:ok, result} -> struct!(reply, result)
       {:error, message} -> %{reply | error: message}
     end
   end

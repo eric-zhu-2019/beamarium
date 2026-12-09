@@ -22,6 +22,7 @@ fn to_core_name(m: &ToCore) -> &'static str {
         ToCore::ProcDetail { .. } => "proc_detail",
         ToCore::Eval { .. } => "eval",
         ToCore::EvalStop { .. } => "eval_stop",
+        ToCore::Expand { .. } => "expand",
         ToCore::Subscribe { view, .. } => match view {
             View::Cluster => "subscribe_cluster",
             View::Tree { .. } => "subscribe_tree",
@@ -52,6 +53,7 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         ToShell::ProcList { .. } => "proc_list",
         ToShell::ProcView { .. } => "proc_view",
         ToShell::Evaluated { .. } => "evaluated",
+        ToShell::Expanded { .. } => "expanded",
         ToShell::Snapshot { graph, .. } => match graph.vertices.first().map(|v| &v.info) {
             Some(VertexInfo::Node { .. }) => "snapshot_cluster",
             Some(VertexInfo::Process { .. }) => "snapshot_neighborhood",
@@ -111,6 +113,14 @@ fn to_core_examples() -> Vec<ToCore> {
         ToCore::EvalStop {
             project: "/work/toy_mix".into(),
             node: "beamarium_toy_mix_k3x9@localhost".into(),
+        },
+        ToCore::Expand {
+            id: 13,
+            project: "/work/toy_mix".into(),
+            node: "beamarium_toy_mix_k3x9@localhost".into(),
+            text: "unless x, do: :low\n".into(),
+            line: 1,
+            column: 3,
         },
         ToCore::ProcDetail {
             id: 7,
@@ -469,6 +479,15 @@ fn to_shell_examples() -> Vec<ToShell> {
             node: NODE.into(),
             output: "hi\n".into(),
             value: Some("3".into()),
+            error: None,
+        },
+        ToShell::Expanded {
+            id: 13,
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            name: "unless".into(),
+            once: "if x do\n  nil\nelse\n  :low\nend".into(),
+            full: "case x do\n  x when x in [false, nil] -> :low\n  _ -> nil\nend".into(),
             error: None,
         },
         ToShell::ProcView {

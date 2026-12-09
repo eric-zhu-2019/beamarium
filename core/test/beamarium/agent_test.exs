@@ -128,6 +128,43 @@ defmodule Beamarium.AgentTest do
            ])
   end
 
+  test "the macro call at a place expands once and in full", %{node: node} do
+    text = """
+    defmodule Sample do
+      require Logger
+      import Bitwise, only: [band: 2]
+
+      def run(x) do
+        unless x > 1 do
+          Logger.info("low")
+        end
+
+        x |> band(3)
+      end
+    end
+    """
+
+    # On `unless`: once leaves the call inside it, in full that is expanded too.
+    assert {:ok, %{name: "unless", once: once, full: full}} = Agent.expand(node, text, 6, 7)
+    assert once =~ "case x > 1 do" and once =~ ~s|Logger.info("low")|
+    assert full =~ "case x > 1 do" and full =~ "__should_log__" and not (full =~ "Logger.info(")
+
+    # Inside the body, on the macro of a module the file requires.
+    assert {:ok, %{name: "info", once: once}} = Agent.expand(node, text, 7, 9)
+    assert once =~ "Logger" and once =~ "low" and not (once =~ "Logger.info(")
+
+    # After a pipe, the pipe is the innermost macro. A `def` and a `defmodule` are not expanded.
+    assert {:ok, %{name: "|>", once: "band(x, 3)"}} = Agent.expand(node, text, 10, 12)
+    assert {:error, "No macro call at the cursor"} = Agent.expand(node, text, 5, 7)
+    assert {:error, "No macro call at the cursor"} = Agent.expand(node, text, 1, 3)
+
+    assert {:error, "No macro call at the cursor"} = Agent.expand(node, "x = 1 + 2\n", 1, 5)
+    assert {:error, error} = Agent.expand(node, "def run( do\n", 1, 1)
+
+    assert error =~ "SyntaxError" or error =~ "TokenMissingError" or
+             error =~ "MismatchedDelimiter"
+  end
+
   test "a huge value is cut and a flood of output is bounded", %{node: node} do
     assert {:ok, %{value: value}} =
              Agent.eval(node, :elixir, ~s|String.duplicate("a", 1_000_000)|)

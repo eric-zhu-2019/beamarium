@@ -6,7 +6,7 @@
 -module(beamarium_agent).
 
 -export([info/0, procs/1, proc_detail/2, cluster/1, tree/2, tree_page/3, neighborhood/2,
-         sync_code/1, kill_old_code/2, eval/1, eval_stop/0, upgraded/0, repl_keeper/0,
+         sync_code/1, kill_old_code/2, expand/1, eval/1, eval_stop/0, upgraded/0, repl_keeper/0,
          repl_keep/1, repl_worker/0, repl_io/2]).
 
 info() ->
@@ -717,6 +717,126 @@ is_elixir(M) ->
 %% `self()` stays the same from one evaluation to the next, as in a shell. Its group leader
 %% collects what the code prints. A worker that an evaluation killed, or that `eval_stop`
 %% ended, is replaced and the bindings from before that evaluation stay.
+
+%% Expands the Elixir macro call at `line` and `column` of a file's `text`, both counted
+%% from 1. The call is the innermost one that starts at or before that place, reaches its
+%% line, and is a macro. The reply is its `name`, the call expanded `once`, and expanded
+%% `full`, with every call inside it expanded too, each cut at `limit` characters; or an
+%% `error`.
+expand(#{text := Text, line := Line, column := Column, limit := Limit})
+  when is_binary(Text), is_integer(Line), is_integer(Column), is_integer(Limit) ->
+    None = #{name => <<>>, once => <<>>, full => <<>>, error => nil},
+    try
+        File = 'Elixir.Code':'string_to_quoted!'(
+                 Text, [{columns, true}, {token_metadata, true}, {file, <<"expand">>}]),
+        Env = expand_env(File, Line),
+        At = {Line, Column},
+        {_, Calls} = 'Elixir.Macro':prewalk(File, [], fun(Node, Calls) ->
+            case expand_span(Node) of
+                {Start, End} when Start =< At, Line =< End -> {Node, [{Start, Node} | Calls]};
+                _ -> {Node, Calls}
+            end
+        end),
+        Inner = lists:reverse(lists:keysort(1, Calls)),
+        case expand_first([Node || {_, Node} <- Inner], Env) of
+            none ->
+                None#{error => <<"No macro call at the cursor">>};
+            {Node, Once} ->
+                %% `__ENV__` stays a name: expanded, it is the whole environment as a map.
+                Full = 'Elixir.Macro':prewalk(Node, fun
+                    ({'__ENV__', _, _} = Part) -> Part;
+                    (Part) -> try 'Elixir.Macro':expand(Part, Env) catch _:_ -> Part end
+                end),
+                Shown = fun(Ast) -> cut('Elixir.Macro':to_string(Ast), Limit) end,
+                None#{name => expand_name(Node), once => Shown(Once), full => Shown(Full)}
+        end
+    catch
+        Class:Reason:Stack ->
+            None#{error => cut('Elixir.Exception':format_banner(Class, Reason, Stack), Limit)}
+    end.
+
+%% Where a call starts, as `{Line, Column}`, and the line it ends on. A call through a
+%% module starts at the module's name. The macros that define a module or a function are
+%% no calls here: they expand to calls into the compiler, which show nothing of the code.
+expand_span({Name, _, _}) when Name =:= '__block__'; Name =:= '__aliases__';
+                               Name =:= defmodule; Name =:= def; Name =:= defp;
+                               Name =:= defmacro; Name =:= defmacrop ->
+    none;
+expand_span({Name, Meta, Args}) when is_list(Meta), is_list(Args) ->
+    From = case Name of
+        {'.', _, [{_, Left, _} | _]} when is_list(Left) -> Left;
+        _ -> Meta
+    end,
+    case {lists:keyfind(line, 1, From), lists:keyfind(column, 1, From)} of
+        {{line, Line}, {column, Column}} ->
+            Ends = [L || Key <- ['end', closing, end_of_expression],
+                         {_, Where} <- [lists:keyfind(Key, 1, Meta)], is_list(Where),
+                         {line, L} <- [lists:keyfind(line, 1, Where)]],
+            {{Line, Column}, lists:max([Line | Ends])};
+        _ ->
+            none
+    end;
+expand_span(_) ->
+    none.
+
+%% The first of `Nodes` that a macro changes, with what it becomes.
+expand_first([], _) ->
+    none;
+expand_first([Node | Rest], Env) ->
+    try 'Elixir.Macro':expand_once(Node, Env) of
+        Node -> expand_first(Rest, Env);
+        Once -> {Node, Once}
+    catch
+        _:_ -> expand_first(Rest, Env)
+    end.
+
+expand_name({{'.', _, [_, Name]}, _, _}) when is_atom(Name) -> atom_to_binary(Name, utf8);
+expand_name({Name, _, _}) when is_atom(Name) -> atom_to_binary(Name, utf8);
+expand_name(_) -> <<"macro">>.
+
+%% The environment a macro at `Line` of `File` expands in: the modules the file aliases,
+%% imports and requires above that line, inside the module that holds the line. A `use`
+%% counts as a `require`, since what it adds can only be made inside a module's body.
+expand_env(File, Line) ->
+    {_, {Modules, Directives}} = 'Elixir.Macro':prewalk(File, {[], []}, fun
+        ({defmodule, Meta, [{'__aliases__', _, Parts} | _]} = Node, {Modules, Directives} = Acc)
+          when is_list(Meta) ->
+            Holds = case {lists:keyfind(line, 1, Meta), lists:keyfind('end', 1, Meta)} of
+                {{line, Start}, {'end', End}} ->
+                    Start =< Line andalso {line, Line} =< lists:keyfind(line, 1, End);
+                _ ->
+                    false
+            end,
+            case Holds andalso lists:all(fun erlang:is_atom/1, Parts) of
+                true -> {Node, {Modules ++ Parts, Directives}};
+                false -> {Node, Acc}
+            end;
+        ({Kind, Meta, [First | Rest]} = Node, {Modules, Directives} = Acc)
+          when is_list(Meta), (Kind =:= alias orelse Kind =:= import orelse
+                               Kind =:= require orelse Kind =:= use) ->
+            Directive = case Kind of
+                use -> {require, Meta, [First]};
+                _ -> {Kind, Meta, [First | Rest]}
+            end,
+            case lists:keyfind(line, 1, Meta) of
+                {line, Above} when Above < Line -> {Node, {Modules, [Directive | Directives]}};
+                _ -> {Node, Acc}
+            end;
+        (Node, Acc) ->
+            {Node, Acc}
+    end),
+    Base = 'Elixir.Code':env_for_eval([{file, <<"expand">>}, {line, Line}]),
+    Env = lists:foldl(fun(Directive, Env) ->
+        try 'Elixir.Code':eval_quoted_with_env(Directive, [], Env) of
+            {_, _, Next} -> Next
+        catch
+            _:_ -> Env
+        end
+    end, Base, lists:reverse(Directives)),
+    case Modules of
+        [] -> Env;
+        _ -> Env#{module => 'Elixir.Module':concat(Modules)}
+    end.
 
 %% Evaluates `code` and waits for it. The reply is `output`, what the code printed; then
 %% `value`, the result rendered and cut at `limit` characters, or `error`.

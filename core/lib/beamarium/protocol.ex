@@ -187,6 +187,20 @@ defmodule Beamarium.Protocol do
     "eval" =>
       {Eval, [id: :int, project: :string, node: :string, lang: {:enum, @langs}, code: :string]},
     "eval_stop" => {EvalStop, [project: :string, node: :string]},
+    "expand" =>
+      {Expand,
+       [id: :int, project: :string, node: :string, text: :string, line: :int, column: :int]},
+    "expanded" =>
+      {Expanded,
+       [
+         id: :int,
+         project: :string,
+         node: :string,
+         name: :string,
+         once: :string,
+         full: :string,
+         error: {:nullable, :string}
+       ]},
     "evaluated" =>
       {Evaluated,
        [

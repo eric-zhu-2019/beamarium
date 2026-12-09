@@ -63,6 +63,16 @@ pub enum ToCore {
         lang: Lang,
         code: String,
     },
+    /// Expands the Elixir macro call at `line` and `column` of `text`, both counted from 1,
+    /// on `node`, which has the project's macros loaded. The reply is `expanded`.
+    Expand {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        text: String,
+        line: u32,
+        column: u32,
+    },
     /// Ends the evaluation running in `node`'s REPL, which then answers with an error.
     EvalStop {
         project: PathBuf,
@@ -149,6 +159,17 @@ pub enum ToShell {
         node: String,
         output: String,
         value: Option<String>,
+        error: Option<String>,
+    },
+    /// The reply to `expand`: the macro's `name`, its call expanded `once`, and expanded in
+    /// `full`, with the calls inside it expanded too. Or `error` says why there is none.
+    Expanded {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        name: String,
+        once: String,
+        full: String,
         error: Option<String>,
     },
     /// The first message of subscription `sub`. `cost_us` is the poll's time on the node.

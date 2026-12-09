@@ -260,6 +260,43 @@ impl Workspace {
         }
     }
 
+    /// Expands the macro call under the cursor on the project's node, and shows what it
+    /// becomes in the Docs panel.
+    pub fn expand_macro(&mut self, cx: &mut Context<Self>) {
+        if self.docs_window.is_none() {
+            self.show_right(RightPane::Docs, cx);
+        }
+        let place = self.editor.read(cx).cursor_place(cx);
+        let target = {
+            let model = &self.runtime.read(cx).model;
+            model
+                .project
+                .clone()
+                .zip(model.up_node().map(str::to_string))
+        };
+        let asked = match (place, target) {
+            (None, _) => Err("Open a file to expand a macro in."),
+            (Some(place), _) if editor::languages::for_path(&place.path) != "elixir" => {
+                Err("Macros expand in Elixir files only so far.")
+            }
+            (_, None) => {
+                Err("No node is up. A macro expands on the project's node, which has its code.")
+            }
+            (Some(place), Some((project, node))) => {
+                let at = gpui_component::RopeExt::offset_to_position(&place.text, place.offset);
+                Ok(self.core.request(|id| beamarium_protocol::ToCore::Expand {
+                    id,
+                    project,
+                    node,
+                    text: place.text.to_string(),
+                    line: at.line + 1,
+                    column: at.character + 1,
+                }))
+            }
+        };
+        self.docs.update(cx, |docs, cx| docs.expanding(asked, cx));
+    }
+
     fn apply(&mut self, update: CoreUpdate, cx: &mut Context<Self>) {
         match update {
             CoreUpdate::Status(status) => {
@@ -362,6 +399,19 @@ impl Workspace {
             }) => {
                 self.console.update(cx, |c, cx| {
                     c.answer(id, &output, value.as_deref(), error.as_deref(), cx)
+                });
+                return;
+            }
+            CoreUpdate::Runtime(ToShell::Expanded {
+                id,
+                name,
+                once,
+                full,
+                error,
+                ..
+            }) => {
+                self.docs.update(cx, |docs, cx| {
+                    docs.expanded(id, &name, &once, &full, error.as_deref(), cx)
                 });
                 return;
             }

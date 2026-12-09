@@ -8,9 +8,9 @@ use crate::runtime::PanelButton;
 use crate::runtime::diagram_tabs::{Kind, PAGE_SIZE};
 use crate::shortcuts::{
     AttachNode, ClearConsole, DetachNode, DiagramFit, DiagramFlip, DiagramZoomIn, DiagramZoomOut,
-    DocsBack, InterruptEvaluation, RefreshProcesses, ShowConsole, ShowDocs, ShowProblems,
-    ShowSupervisionTree, SortByMailbox, SortByMemory, SortByReductions, StartNode, StopNode,
-    ToggleConsoleLanguage, ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow,
+    DocsBack, ExpandMacro, InterruptEvaluation, RefreshProcesses, ShowConsole, ShowDocs,
+    ShowProblems, ShowSupervisionTree, SortByMailbox, SortByMemory, SortByReductions, StartNode,
+    StopNode, ToggleConsoleLanguage, ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow,
 };
 use crate::{BottomTab, RightPane, Workspace};
 
@@ -33,6 +33,7 @@ pub enum Target {
     ConsoleClear,
     ConsoleStop,
     ConsoleLang,
+    ExpandMacro,
 }
 
 macro_rules! targets {
@@ -85,6 +86,7 @@ targets! {
     ClearConsole => Target::ConsoleClear,
     InterruptEvaluation => Target::ConsoleStop,
     ToggleConsoleLanguage => Target::ConsoleLang,
+    ExpandMacro => Target::ExpandMacro,
 }
 
 /// Whether the command's button shows right now.
@@ -96,7 +98,7 @@ pub fn available(target: Target, ws: &Workspace, cx: &App) -> bool {
         Target::Refresh | Target::Sort(_) | Target::Tree => model.up_node().is_some(),
         Target::Zoom(_) | Target::Fit => shown.is_some(),
         Target::Flip => shown == Some(Kind::Tree),
-        Target::ShowDocs => ws.editor.read(cx).active_path().is_some(),
+        Target::ShowDocs | Target::ExpandMacro => ws.editor.read(cx).active_path().is_some(),
         Target::DocsPanel | Target::DocsFollow | Target::DocsWindow => true,
         Target::Console | Target::Problems | Target::ConsoleLang => true,
         Target::ConsoleClear => true,
@@ -129,6 +131,7 @@ fn run(target: Target, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App
         Target::DocsWindow => {
             return ws.update(cx, |ws, cx| ws.toggle_docs_window(window, cx));
         }
+        Target::ExpandMacro => return ws.update(cx, |ws, cx| ws.expand_macro(cx)),
         Target::ShowDocs => {
             ws.update(cx, |ws, cx| {
                 if ws.docs_window.is_none() {

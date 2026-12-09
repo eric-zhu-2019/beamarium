@@ -86,6 +86,8 @@ pub struct DocsPanel {
     asked: Option<Spot>,
     /// Why the last lookup the user asked for shows nothing.
     pub notice: Option<SharedString>,
+    /// The macro expansion that an answer is due for.
+    expanding: Option<u64>,
     lookup: Option<Task<()>>,
     _follow: Task<()>,
 }
@@ -108,6 +110,7 @@ impl DocsPanel {
             seen: None,
             asked: None,
             notice: None,
+            expanding: None,
             lookup: None,
             _follow,
         }
@@ -132,6 +135,41 @@ impl DocsPanel {
         if rested && self.seen != self.asked {
             self.look_up(place, false, cx);
         }
+    }
+
+    /// A macro expansion was asked for as request `asked`, or could not be and why.
+    pub fn expanding(&mut self, asked: Result<u64, &'static str>, cx: &mut Context<Self>) {
+        (self.expanding, self.notice) = match asked {
+            Ok(id) => (Some(id), Some("Expanding…".into())),
+            Err(why) => (None, Some(why.into())),
+        };
+        cx.notify();
+    }
+
+    /// The node answered macro expansion `id`. An answer nothing waits for is dropped.
+    pub fn expanded(
+        &mut self,
+        id: u64,
+        name: &str,
+        once: &str,
+        full: &str,
+        error: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanding != Some(id) {
+            return;
+        }
+        self.expanding = None;
+        // Follow must not look the name up over this answer while the cursor stays.
+        self.asked = self.place(cx).map(|place| place.spot());
+        match error {
+            Some(error) => self.notice = Some(error.to_string().into()),
+            None => {
+                self.notice = None;
+                self.model.show(expansion(name, once, full));
+            }
+        }
+        cx.notify();
     }
 
     /// Shows the documentation for the name under the cursor, saying so when there is none.
@@ -241,16 +279,22 @@ impl Render for DocsPanel {
                     .font_family(theme.mono_font_family.clone())
                     .children(self.model.topic.as_ref().map(|t| t.title.clone())),
             )
-            .children(self.model.topic.as_ref().map(|topic| {
-                let url = topic.online.clone();
-                icon(
-                    "docs-online",
-                    "icons/online.svg",
-                    "Search the online docs for this name",
-                    false,
-                )
-                .on_click(move |_, _, cx| cx.open_url(&url))
-            }))
+            .children(
+                self.model
+                    .topic
+                    .as_ref()
+                    .filter(|t| !t.online.is_empty())
+                    .map(|topic| {
+                        let url = topic.online.clone();
+                        icon(
+                            "docs-online",
+                            "icons/online.svg",
+                            "Search the online docs for this name",
+                            false,
+                        )
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                    }),
+            )
             .child(
                 icon("docs-window", window_icon, window_tip, false).on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(ToggleDocsWindow), cx)
@@ -300,6 +344,25 @@ impl Render for DocsPanel {
                     .overflow_y_scroll()
                     .child(body),
             )
+    }
+}
+
+/// The topic that shows what a macro call becomes. One code block when a single step
+/// expands all of it.
+fn expansion(name: &str, once: &str, full: &str) -> Topic {
+    let code = |text: &str| format!("```elixir\n{text}\n```");
+    let markdown = match once == full {
+        true => format!("What the call becomes.\n\n{}", code(once)),
+        false => format!(
+            "**Expanded once**\n\n{}\n\n**Expanded in full**\n\n{}",
+            code(once),
+            code(full)
+        ),
+    };
+    Topic {
+        title: format!("{name} expanded").into(),
+        markdown: markdown.into(),
+        online: "".into(),
     }
 }
 

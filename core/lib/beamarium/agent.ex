@@ -19,6 +19,8 @@ defmodule Beamarium.Agent do
   @max_limit 1_000
   # The most characters of a value the REPL shows.
   @eval_limit 20_000
+  # A macro is the project's own code, so expanding gets longer than other calls.
+  @expand_timeout 15_000
 
   @doc "Loads the agent on `node` unless this version is already loaded."
   @spec inject(node()) :: {:ok, :compiled | :skipped} | {:error, term()}
@@ -94,6 +96,32 @@ defmodule Beamarium.Agent do
       when is_binary(output) and (is_binary(value) or is_nil(value)) and
              (is_binary(error) or is_nil(error)) ->
         {:ok, Map.take(reply, [:output, :value, :error])}
+
+      {:ok, other} ->
+        {:error, {:bad_reply, other}}
+
+      error ->
+        error
+    end
+  end
+
+  @doc """
+  Expands the Elixir macro call at `line` and `column` of `text`, both counted from 1. The
+  reply has the macro's `name`, the call expanded `once`, and expanded in `full`.
+  """
+  @spec expand(node(), String.t(), pos_integer(), pos_integer()) ::
+          {:ok, %{name: String.t(), once: String.t(), full: String.t()}} | {:error, term()}
+  def expand(node, text, line, column)
+      when is_binary(text) and is_integer(line) and is_integer(column) do
+    request = %{text: text, line: line, column: column, limit: @eval_limit}
+
+    case call(node, :expand, [request], @expand_timeout) do
+      {:ok, %{error: error}} when is_binary(error) ->
+        {:error, error}
+
+      {:ok, %{name: name, once: once, full: full}}
+      when is_binary(name) and is_binary(once) and is_binary(full) ->
+        {:ok, %{name: name, once: once, full: full}}
 
       {:ok, other} ->
         {:error, {:bad_reply, other}}
