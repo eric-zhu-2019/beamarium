@@ -2,6 +2,7 @@
 mod appearance;
 mod assets;
 mod automation;
+mod docs;
 mod editor;
 mod palette;
 mod panel_commands;
@@ -12,6 +13,8 @@ mod settings_view;
 mod shortcuts;
 mod tree;
 
+use gpui::StatefulInteractiveElement as _;
+use gpui::prelude::FluentBuilder as _;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -130,6 +133,9 @@ pub struct Workspace {
     pub editor: Entity<EditorPane>,
     pub tree: Entity<FileTree>,
     pub runtime: Entity<RuntimePanel>,
+    pub docs: Entity<docs::DocsPanel>,
+    /// Which panel the right-hand pane shows.
+    pub right: RightPane,
     pub diagrams: Entity<DiagramTabs>,
     /// Watches the workspace folder until the window closes. `None` if watching failed.
     watch: Option<Rc<Watch>>,
@@ -492,6 +498,21 @@ impl Workspace {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightPane {
+    Runtime,
+    Docs,
+}
+
+impl Workspace {
+    pub fn show_right(&mut self, pane: RightPane, cx: &mut Context<Self>) {
+        self.right = pane;
+        self.docs
+            .update(cx, |docs, _| docs.visible = pane == RightPane::Docs);
+        cx.notify();
+    }
+}
+
 /// A client's host: the server item's, plus a way for diagnostics to reach the UI.
 struct ClientHost {
     server: ServerHost,
@@ -627,8 +648,18 @@ impl Render for Workspace {
             .bg(theme.sidebar)
             .border_l_1()
             .border_color(theme.border)
-            .child(heading("Runtime"))
-            .child(div().flex_1().min_h_0().child(self.runtime.clone()));
+            .child(div().flex().children(
+                [("Runtime", RightPane::Runtime), ("Docs", RightPane::Docs)].map(|(name, pane)| {
+                    heading(name)
+                        .id(name)
+                        .when(self.right == pane, |d| d.text_color(theme.foreground))
+                        .on_click(cx.listener(move |ws, _, _, cx| ws.show_right(pane, cx)))
+                }),
+            ))
+            .child(div().flex_1().min_h_0().map(|d| match self.right {
+                RightPane::Runtime => d.child(self.runtime.clone()),
+                RightPane::Docs => d.child(self.docs.clone()),
+            }));
         let bottom = self
             .region("bottom")
             .h(px(160.))
@@ -848,6 +879,7 @@ fn main() {
                             pane
                         });
                         let runtime = cx.new(|cx| RuntimePanel::new(core.clone(), cx));
+                        let docs = cx.new(|cx| docs::DocsPanel::new(editor.downgrade(), cx));
                         let diagrams =
                             cx.new(|_| DiagramTabs::new(core.clone(), runtime.downgrade()));
                         runtime.update(cx, |panel, _| panel.diagrams = Some(diagrams.clone()));
@@ -896,6 +928,8 @@ fn main() {
                             settings_open: false,
                             shortcuts: None,
                             palette: None,
+                            docs,
+                            right: RightPane::Runtime,
                             settings_shortcuts: None,
                             settings_page: Default::default(),
                             settings_focus: cx.focus_handle(),

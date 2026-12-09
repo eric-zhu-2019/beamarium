@@ -601,6 +601,18 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                 "error": tree.error,
             })
         }
+        "docs" => {
+            let docs = ws.docs.read(cx);
+            json!({
+                "shown": ws.right == crate::RightPane::Docs,
+                "follow": docs.model.follow,
+                "title": docs.model.topic.as_ref().map(|t| &t.title),
+                "markdown": docs.model.topic.as_ref().map(|t| &t.markdown),
+                "online": docs.model.topic.as_ref().map(|t| &t.online),
+                "history": docs.model.history(),
+                "notice": docs.notice,
+            })
+        }
         "palette" => match &ws.palette {
             Some(palette) => {
                 let palette = palette.read(cx);

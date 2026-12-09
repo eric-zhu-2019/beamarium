@@ -4,14 +4,14 @@
 use beamarium_protocol::ProcSort;
 use gpui::{Action, AnyWindowHandle, App, Entity, Window};
 
-use crate::Workspace;
 use crate::runtime::PanelButton;
 use crate::runtime::diagram_tabs::{Kind, PAGE_SIZE};
 use crate::shortcuts::{
-    AttachNode, DetachNode, DiagramFit, DiagramFlip, DiagramZoomIn, DiagramZoomOut,
-    RefreshProcesses, ShowSupervisionTree, SortByMailbox, SortByMemory, SortByReductions,
-    StartNode, StopNode,
+    AttachNode, DetachNode, DiagramFit, DiagramFlip, DiagramZoomIn, DiagramZoomOut, DocsBack,
+    RefreshProcesses, ShowDocs, ShowSupervisionTree, SortByMailbox, SortByMemory, SortByReductions,
+    StartNode, StopNode, ToggleDocsFollow, ToggleDocsPanel,
 };
+use crate::{RightPane, Workspace};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Target {
@@ -22,6 +22,10 @@ pub enum Target {
     Zoom(f32),
     Fit,
     Flip,
+    ShowDocs,
+    DocsPanel,
+    DocsFollow,
+    DocsBack,
 }
 
 macro_rules! targets {
@@ -64,6 +68,10 @@ targets! {
     DiagramZoomOut => Target::Zoom(1. / beamarium_diagrams::ZOOM_STEP),
     DiagramFit => Target::Fit,
     DiagramFlip => Target::Flip,
+    ShowDocs => Target::ShowDocs,
+    ToggleDocsPanel => Target::DocsPanel,
+    ToggleDocsFollow => Target::DocsFollow,
+    DocsBack => Target::DocsBack,
 }
 
 /// Whether the command's button shows right now.
@@ -75,6 +83,9 @@ pub fn available(target: Target, ws: &Workspace, cx: &App) -> bool {
         Target::Refresh | Target::Sort(_) | Target::Tree => model.up_node().is_some(),
         Target::Zoom(_) | Target::Fit => shown.is_some(),
         Target::Flip => shown == Some(Kind::Tree),
+        Target::ShowDocs => ws.editor.read(cx).active_path().is_some(),
+        Target::DocsPanel | Target::DocsFollow => true,
+        Target::DocsBack => ws.docs.read(cx).model.history() > 0,
     }
 }
 
@@ -86,6 +97,25 @@ fn run(target: Target, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App
         }
         (ws.runtime.clone(), ws.diagrams.clone())
     };
+    let docs = ws.read(cx).docs.clone();
+    match target {
+        Target::ShowDocs => {
+            ws.update(cx, |ws, cx| ws.show_right(RightPane::Docs, cx));
+            return docs.update(cx, |d, cx| d.show_at_cursor(cx));
+        }
+        Target::DocsPanel => {
+            return ws.update(cx, |ws, cx| {
+                let next = match ws.right {
+                    RightPane::Docs => RightPane::Runtime,
+                    RightPane::Runtime => RightPane::Docs,
+                };
+                ws.show_right(next, cx)
+            });
+        }
+        Target::DocsFollow => return docs.update(cx, |d, cx| d.toggle_follow(cx)),
+        Target::DocsBack => return docs.update(cx, |d, cx| d.back(cx)),
+        _ => {}
+    }
     let view = diagrams.read(cx).shown_view();
     match (target, view) {
         (Target::Node(button), _) => runtime.update(cx, |p, cx| p.press(button, window, cx)),
@@ -95,6 +125,6 @@ fn run(target: Target, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App
         (Target::Zoom(factor), Some(view)) => view.update(cx, |v, cx| v.zoom_by(factor, cx)),
         (Target::Fit, Some(view)) => view.update(cx, |v, cx| v.fit_whole(cx)),
         (Target::Flip, Some(view)) => view.update(cx, |v, cx| v.toggle_dir(cx)),
-        (Target::Zoom(_) | Target::Fit | Target::Flip, None) => {}
+        _ => {}
     }
 }

@@ -27,6 +27,10 @@ actions!(
         GoToFile,
         CommandPalette,
         SelectTheme,
+        ShowDocs,
+        ToggleDocsPanel,
+        ToggleDocsFollow,
+        DocsBack,
         StartNode,
         AttachNode,
         StopNode,
@@ -174,6 +178,18 @@ const COMMANDS: &[Command] = &[
     panel("Fit the Whole Diagram", "Diagram", || Box::new(DiagramFit)),
     panel("Flip the Layout", "Diagram", || Box::new(DiagramFlip)),
     panel("Color Theme…", "Preferences", || Box::new(SelectTheme)),
+    panel("Show or Hide the Panel", "Docs", || {
+        Box::new(ToggleDocsPanel)
+    }),
+    panel("Follow the Cursor", "Docs", || Box::new(ToggleDocsFollow)),
+    panel("Back", "Docs", || Box::new(DocsBack)),
+    app(
+        "Show Documentation",
+        "Help",
+        false,
+        Some("cmd-shift-d"),
+        || Box::new(ShowDocs),
+    ),
     app(
         "Keyboard Shortcuts",
         "Help",

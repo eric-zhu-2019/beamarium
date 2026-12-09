@@ -98,6 +98,21 @@ impl Ask {
     }
 }
 
+/// A cursor position in a file, with the text it is in.
+pub struct Place {
+    pub path: PathBuf,
+    pub version: i32,
+    pub offset: usize,
+    pub text: Rope,
+}
+
+impl Place {
+    /// What tells two positions apart.
+    pub fn spot(&self) -> (PathBuf, i32, usize) {
+        (self.path.clone(), self.version, self.offset)
+    }
+}
+
 /// The server's version for a buffer version.
 fn lsp_version(version: Version) -> i32 {
     i32::try_from(version).unwrap_or(i32::MAX)
@@ -346,6 +361,18 @@ impl EditorPane {
 
     pub fn tab_paths(&self) -> impl Iterator<Item = &Path> {
         self.tabs.iter().map(|t| t.path.as_path())
+    }
+
+    /// Where the cursor is in the active file, with the text it is in.
+    pub fn cursor_place(&self, cx: &gpui::App) -> Option<Place> {
+        let tab = &self.tabs[self.active?];
+        let state = tab.state.read(cx);
+        Some(Place {
+            path: tab.path.clone(),
+            version: lsp_version(self.store.get(&tab.path)?.version()),
+            offset: state.cursor(),
+            text: state.text().clone(),
+        })
     }
 
     pub fn active_state(&self) -> Option<&Entity<EditorState>> {
