@@ -10,6 +10,7 @@
 //! diagnostic store maps what servers publish forward to the text on screen.
 
 pub mod completion;
+pub mod expand;
 pub mod goto;
 pub mod hover;
 pub mod languages;

@@ -274,10 +274,24 @@ impl Workspace {
                 .clone()
                 .zip(model.up_node().map(str::to_string))
         };
+        let language = place
+            .as_ref()
+            .map(|place| editor::languages::for_path(&place.path));
+        if let (Some(place), Some("erlang")) = (place.as_ref(), language) {
+            let place = editor::Place {
+                path: place.path.clone(),
+                version: place.version,
+                offset: place.offset,
+                text: place.text.clone(),
+            };
+            return self
+                .docs
+                .update(cx, |docs, cx| docs.expand_erlang(place, cx));
+        }
         let asked = match (place, target) {
             (None, _) => Err("Open a file to expand a macro in."),
-            (Some(place), _) if editor::languages::for_path(&place.path) != "elixir" => {
-                Err("Macros expand in Elixir files only so far.")
+            (Some(_), _) if language != Some("elixir") => {
+                Err("Macros expand in Elixir and Erlang files.")
             }
             (_, None) => {
                 Err("No node is up. A macro expands on the project's node, which has its code.")

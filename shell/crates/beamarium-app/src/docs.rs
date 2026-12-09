@@ -146,6 +146,35 @@ impl DocsPanel {
         cx.notify();
     }
 
+    /// Shows what the Erlang macro call at `place` becomes, which the language server
+    /// works out. A newer request, or a lookup, takes its place.
+    pub fn expand_erlang(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.expanding = None;
+        self.notice = Some("Expanding…".into());
+        self.asked = Some(place.spot());
+        let editor = self.editor.clone();
+        self.lookup = Some(cx.spawn(async move |this, cx| {
+            let found =
+                crate::editor::expand::at(&editor, &place.path, &place.text, place.offset, cx)
+                    .await;
+            let _ = this.update(cx, |panel, cx| {
+                // On no macro call the server answers with a name and no expansion.
+                match found.filter(|found| !found.expansion.trim().is_empty()) {
+                    Some(found) => {
+                        panel.notice = None;
+                        let text = found.expansion.trim();
+                        panel
+                            .model
+                            .show(expansion("erlang", &found.name, text, text));
+                    }
+                    None => panel.notice = Some("No macro call at the cursor".into()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// The node answered macro expansion `id`. An answer nothing waits for is dropped.
     pub fn expanded(
         &mut self,
@@ -166,7 +195,7 @@ impl DocsPanel {
             Some(error) => self.notice = Some(error.to_string().into()),
             None => {
                 self.notice = None;
-                self.model.show(expansion(name, once, full));
+                self.model.show(expansion("elixir", name, once, full));
             }
         }
         cx.notify();
@@ -349,8 +378,8 @@ impl Render for DocsPanel {
 
 /// The topic that shows what a macro call becomes. One code block when a single step
 /// expands all of it.
-fn expansion(name: &str, once: &str, full: &str) -> Topic {
-    let code = |text: &str| format!("```elixir\n{text}\n```");
+fn expansion(language: &str, name: &str, once: &str, full: &str) -> Topic {
+    let code = |text: &str| format!("```{language}\n{text}\n```");
     let markdown = match once == full {
         true => format!("What the call becomes.\n\n{}", code(once)),
         false => format!(
