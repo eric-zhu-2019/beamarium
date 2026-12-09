@@ -50,6 +50,83 @@ defmodule Beamarium.AgentTest do
              Agent.proc_detail(node, pid)
   end
 
+  test "the REPL keeps what Elixir code bound, imported and printed", %{node: node} do
+    assert {:ok, %{value: "3", error: nil, output: ""}} = Agent.eval(node, :elixir, "x = 1 + 2")
+    assert {:ok, %{value: "6"}} = Agent.eval(node, :elixir, "x * 2")
+
+    assert {:ok, %{value: ":ok", output: "hi 3\n"}} =
+             Agent.eval(node, :elixir, ~s|IO.puts("hi \#{x}")|)
+
+    assert {:ok, %{error: nil}} = Agent.eval(node, :elixir, "import Bitwise")
+    assert {:ok, %{value: "8"}} = Agent.eval(node, :elixir, "1 <<< x")
+
+    assert {:ok, %{value: "0"}} = Agent.eval(node, :elixir, "ToyMix.Counter |> :sys.get_state()")
+  end
+
+  test "an Elixir error is reported and keeps the bindings", %{node: node} do
+    assert {:ok, %{value: "1"}} = Agent.eval(node, :elixir, "kept = 1")
+
+    assert {:ok, %{value: nil, error: "** (ArithmeticError) " <> _}} =
+             Agent.eval(node, :elixir, "1 / 0")
+
+    assert {:ok, %{value: nil, error: "** (TokenMissingError) " <> _}} =
+             Agent.eval(node, :elixir, "if true do")
+
+    assert {:ok, %{value: nil, error: error}} = Agent.eval(node, :elixir, "no_such_name")
+    assert error =~ "CompileError" and error =~ ~s|undefined variable "no_such_name"|
+
+    assert {:ok, %{value: "1"}} = Agent.eval(node, :elixir, "kept")
+  end
+
+  test "the REPL evaluates Erlang with its own bindings", %{node: node} do
+    assert {:ok, %{value: "[2,4,6]", error: nil}} =
+             Agent.eval(node, :erlang, "L = lists:map(fun(X) -> X * 2 end, [1, 2, 3])")
+
+    assert {:ok, %{value: "12"}} = Agent.eval(node, :erlang, "lists:sum(L).")
+
+    assert {:ok, %{value: "ok", output: "n=3\n"}} =
+             Agent.eval(node, :erlang, ~s|io:format("n=~p~n", [length(L)])|)
+
+    assert {:ok, %{value: nil, error: "** exception error: badarith" <> _}} =
+             Agent.eval(node, :erlang, "1 / 0")
+
+    assert {:ok, %{value: nil, error: "* syntax error" <> _}} = Agent.eval(node, :erlang, "1 +")
+
+    assert {:ok, %{error: "** exception error: {unbound_var,'X'}" <> _}} =
+             Agent.eval(node, :erlang, "X")
+  end
+
+  test "the shell process stays the same until an evaluation is stopped", %{node: node} do
+    assert {:ok, %{value: pid}} = Agent.eval(node, :elixir, "kept = self()")
+    assert {:ok, %{value: ^pid}} = Agent.eval(node, :elixir, "self()")
+
+    running = Task.async(fn -> Agent.eval(node, :elixir, "Process.sleep(:infinity)") end)
+    Process.sleep(300)
+    assert {:ok, %{error: "An evaluation is still running"}} = Agent.eval(node, :elixir, "1")
+    assert Agent.eval_stop(node) == :ok
+    assert {:ok, %{value: nil, error: "Interrupted"}} = Task.await(running)
+
+    assert {:ok, %{value: ^pid}} = Agent.eval(node, :elixir, "kept")
+    assert {:ok, %{value: other}} = Agent.eval(node, :elixir, "self()")
+    assert other != pid
+  end
+
+  test "a huge value is cut and a flood of output is bounded", %{node: node} do
+    assert {:ok, %{value: value}} =
+             Agent.eval(node, :elixir, ~s|String.duplicate("a", 1_000_000)|)
+
+    assert String.length(value) < 21_000 and value =~ "cut at"
+
+    assert {:ok, %{output: output}} =
+             Agent.eval(
+               node,
+               :elixir,
+               ~s|for _ <- 1..5000, do: IO.puts(String.duplicate("b", 100))|
+             )
+
+    assert byte_size(output) < 300_000 and output =~ "more output was dropped"
+  end
+
   test "a process outside an OTP loop is not sent a system message", %{node: node} do
     pid = :erpc.call(node, :erlang, :spawn, [:timer, :sleep, [:infinity]])
     text = List.to_string(:erpc.call(node, :erlang, :pid_to_list, [pid]))

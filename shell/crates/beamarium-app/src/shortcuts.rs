@@ -31,6 +31,11 @@ actions!(
         ToggleDocsPanel,
         ToggleDocsFollow,
         ToggleDocsWindow,
+        ShowConsole,
+        ShowProblems,
+        ClearConsole,
+        InterruptEvaluation,
+        ToggleConsoleLanguage,
         DocsBack,
         StartNode,
         AttachNode,
@@ -187,6 +192,22 @@ const COMMANDS: &[Command] = &[
     panel("Move to its Own Window or Back", "Docs", || {
         Box::new(ToggleDocsWindow)
     }),
+    Command {
+        label: "Show the Console",
+        category: "Console",
+        menu: None,
+        separated: false,
+        key: Some("ctrl-`"),
+        action: || Box::new(ShowConsole),
+    },
+    panel("Clear", "Console", || Box::new(ClearConsole)),
+    panel("Interrupt the Evaluation", "Console", || {
+        Box::new(InterruptEvaluation)
+    }),
+    panel("Switch between Elixir and Erlang", "Console", || {
+        Box::new(ToggleConsoleLanguage)
+    }),
+    panel("Show the Problems", "Problems", || Box::new(ShowProblems)),
     app(
         "Show Documentation",
         "Help",

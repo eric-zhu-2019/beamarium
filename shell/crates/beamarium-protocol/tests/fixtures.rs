@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use beamarium_protocol::{
-    BuildDiagnostic, BuildState, Edge, EdgeKind, Graph, GraphDiff, ModuleReload, NodeRole,
+    BuildDiagnostic, BuildState, Edge, EdgeKind, Graph, GraphDiff, Lang, ModuleReload, NodeRole,
     NodeState, OldCodeProc, ProcInfo, ProcRow, ProcSort, Project, ProjectKind, SavedFile, Severity,
     Shown, ToCore, ToShell, Vertex, VertexInfo, View, decode, encode, read_frame, write_frame,
 };
@@ -20,6 +20,8 @@ fn to_core_name(m: &ToCore) -> &'static str {
         ToCore::NodeStop { .. } => "node_stop",
         ToCore::Procs { .. } => "procs",
         ToCore::ProcDetail { .. } => "proc_detail",
+        ToCore::Eval { .. } => "eval",
+        ToCore::EvalStop { .. } => "eval_stop",
         ToCore::Subscribe { view, .. } => match view {
             View::Cluster => "subscribe_cluster",
             View::Tree { .. } => "subscribe_tree",
@@ -49,6 +51,7 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         },
         ToShell::ProcList { .. } => "proc_list",
         ToShell::ProcView { .. } => "proc_view",
+        ToShell::Evaluated { .. } => "evaluated",
         ToShell::Snapshot { graph, .. } => match graph.vertices.first().map(|v| &v.info) {
             Some(VertexInfo::Node { .. }) => "snapshot_cluster",
             Some(VertexInfo::Process { .. }) => "snapshot_neighborhood",
@@ -97,6 +100,17 @@ fn to_core_examples() -> Vec<ToCore> {
             node: "beamarium_toy_mix_k3x9@localhost".into(),
             sort: ProcSort::Memory,
             limit: 100,
+        },
+        ToCore::Eval {
+            id: 12,
+            project: "/work/toy_mix".into(),
+            node: "beamarium_toy_mix_k3x9@localhost".into(),
+            lang: Lang::Elixir,
+            code: "IO.puts(\"hi\"); 1 + 2".into(),
+        },
+        ToCore::EvalStop {
+            project: "/work/toy_mix".into(),
+            node: "beamarium_toy_mix_k3x9@localhost".into(),
         },
         ToCore::ProcDetail {
             id: 7,
@@ -447,6 +461,14 @@ fn to_shell_examples() -> Vec<ToShell> {
                 mailbox: 0,
                 reductions: 61,
             }],
+            error: None,
+        },
+        ToShell::Evaluated {
+            id: 12,
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            output: "hi\n".into(),
+            value: Some("3".into()),
             error: None,
         },
         ToShell::ProcView {

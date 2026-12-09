@@ -6,7 +6,8 @@
 -module(beamarium_agent).
 
 -export([info/0, procs/1, proc_detail/2, cluster/1, tree/2, tree_page/3, neighborhood/2,
-         sync_code/1, kill_old_code/2]).
+         sync_code/1, kill_old_code/2, eval/1, eval_stop/0, repl_keeper/0, repl_worker/0,
+         repl_io/2]).
 
 info() ->
     #{otp_release => list_to_binary(erlang:system_info(otp_release)),
@@ -709,4 +710,268 @@ is_elixir(M) ->
     case atom_to_binary(M, utf8) of
         <<"Elixir.", _/binary>> -> true;
         _ -> false
+    end.
+
+%% The REPL. One keeper process per node, named `beamarium_repl`, holds what the
+%% evaluations so far bound, for Erlang and for Elixir apart. A worker runs the code, so
+%% `self()` stays the same from one evaluation to the next, as in a shell. Its group leader
+%% collects what the code prints. A worker that an evaluation killed, or that `eval_stop`
+%% ended, is replaced and the bindings from before that evaluation stay.
+
+%% Evaluates `code` and waits for it. The reply is `output`, what the code printed; then
+%% `value`, the result rendered and cut at `limit` characters, or `error`.
+eval(#{lang := Lang, code := Code, limit := Limit})
+  when (Lang =:= erlang orelse Lang =:= elixir), is_binary(Code), is_integer(Limit) ->
+    Keeper = repl(),
+    Ref = erlang:monitor(process, Keeper),
+    Keeper ! {eval, self(), Ref, Lang, Code, Limit},
+    receive
+        {Ref, Reply} ->
+            erlang:demonitor(Ref, [flush]),
+            Reply;
+        {'DOWN', Ref, process, _, _} ->
+            #{output => <<>>, value => nil, error => <<"The REPL stopped">>}
+    end.
+
+%% Ends the evaluation that is running, if one is.
+eval_stop() ->
+    case erlang:whereis(beamarium_repl) of
+        undefined -> ok;
+        Keeper -> Keeper ! stop, ok
+    end.
+
+repl() ->
+    case erlang:whereis(beamarium_repl) of
+        undefined ->
+            Pid = erlang:spawn(beamarium_agent, repl_keeper, []),
+            try erlang:register(beamarium_repl, Pid) of
+                true -> Pid
+            catch
+                %% Another call registered its keeper first.
+                error:badarg -> erlang:exit(Pid, kill), repl()
+            end;
+        Pid ->
+            Pid
+    end.
+
+repl_keeper() ->
+    Io = erlang:spawn_link(beamarium_agent, repl_io, [[], 0]),
+    keeper(#{io => Io, worker => undefined, running => undefined,
+             erlang => erl_eval:new_bindings(), elixir => undefined}).
+
+%% `running` is `{From, Ref, Monitor}` while the worker evaluates.
+keeper(#{io := Io, worker := Worker, running := Running} = State) ->
+    receive
+        {eval, From, Ref, _Lang, _Code, _Limit} when Running =/= undefined ->
+            From ! {Ref, #{output => <<>>, value => nil,
+                           error => <<"An evaluation is still running">>}},
+            keeper(State);
+        {eval, From, Ref, Lang, Code, Limit} ->
+            Pid = case is_pid(Worker) andalso erlang:is_process_alive(Worker) of
+                true -> Worker;
+                false -> erlang:spawn(beamarium_agent, repl_worker, [])
+            end,
+            erlang:group_leader(Io, Pid),
+            Monitor = erlang:monitor(process, Pid),
+            Pid ! {run, self(), Lang, Code, Limit, maps:get(Lang, State)},
+            keeper(State#{worker := Pid, running := {From, Ref, Monitor}});
+        {done, Worker, Result, Bound} when Running =/= undefined ->
+            {From, Ref, Monitor} = Running,
+            erlang:demonitor(Monitor, [flush]),
+            From ! {Ref, Result#{output => printed(Io)}},
+            keeper(maps:merge(State#{running := undefined}, Bound));
+        {'DOWN', Monitor, process, _, Reason} when Running =/= undefined,
+                                                   Monitor =:= element(3, Running) ->
+            {From, Ref, _} = Running,
+            Error = case Reason of
+                beamarium_stop -> <<"Interrupted">>;
+                _ -> text("** the shell process exited: ~tP", [Reason, 20])
+            end,
+            From ! {Ref, #{output => printed(Io), value => nil, error => Error}},
+            keeper(State#{worker := undefined, running := undefined});
+        stop when Running =/= undefined ->
+            erlang:exit(Worker, beamarium_stop),
+            %% A worker that traps exits needs more.
+            erlang:send_after(500, self(), {kill, Worker}),
+            keeper(State);
+        {kill, Pid} when Pid =:= Worker, Running =/= undefined ->
+            erlang:exit(Pid, kill),
+            keeper(State);
+        _ ->
+            keeper(State)
+    end.
+
+printed(Io) ->
+    Ref = erlang:make_ref(),
+    Io ! {take, self(), Ref},
+    receive
+        {Ref, Text} -> Text
+    after 2000 ->
+        <<>>
+    end.
+
+repl_worker() ->
+    receive
+        {run, Keeper, Lang, Code, Limit, Bound} ->
+            {Result, Bound1} = evaluate(Lang, Code, Limit, Bound),
+            Keeper ! {done, self(), Result, #{Lang => Bound1}},
+            beamarium_agent:repl_worker()
+    end.
+
+evaluate(erlang, Code, Limit, Bindings) ->
+    try
+        Exprs = erlang_exprs(Code),
+        {value, Value, Bindings1} = erl_eval:exprs(Exprs, Bindings),
+        {#{value => erlang_text(Value, Limit), error => nil}, Bindings1}
+    catch
+        throw:{beamarium_syntax, Message} ->
+            {#{value => nil, error => Message}, Bindings};
+        Class:Reason:Stack ->
+            {#{value => nil, error => erlang_error(Class, Reason, Stack)}, Bindings}
+    end;
+evaluate(elixir, Code, Limit, Bound) ->
+    case erlang:function_exported('Elixir.Code', module_info, 0) orelse
+         code:ensure_loaded('Elixir.Code') =:= {module, 'Elixir.Code'} of
+        false ->
+            {#{value => nil, error => <<"Elixir is not loaded on this node">>}, Bound};
+        true ->
+            {Binding, Env} = case Bound of
+                undefined -> {[], 'Elixir.Code':env_for_eval([{file, <<"repl">>}])};
+                _ -> Bound
+            end,
+            Run = fun() ->
+                try
+                    Quoted = 'Elixir.Code':'string_to_quoted!'(Code, [{file, <<"repl">>}]),
+                    {ok, 'Elixir.Code':eval_quoted_with_env(Quoted, Binding, Env)}
+                catch
+                    Class:Reason:Stack ->
+                        {error, 'Elixir.Exception':format_banner(Class, Reason, Stack)}
+                end
+            end,
+            %% The compiler says what is wrong with the code in diagnostics, which it
+            %% would else write to the node's own output.
+            {Ran, Notes} = case erlang:function_exported('Elixir.Code', with_diagnostics, 1) of
+                true -> 'Elixir.Code':with_diagnostics(Run);
+                false -> {Run(), []}
+            end,
+            Said = [iolist_to_binary([atom_to_binary(Severity, utf8), <<": ">>, Message])
+                    || #{severity := Severity, message := Message} <- Notes,
+                       is_binary(Message)],
+            case Ran of
+                {ok, {Value, Binding1, Env1}} ->
+                    [io:put_chars([Note, $\n]) || Note <- Said],
+                    Text = 'Elixir.Kernel':inspect(Value, [{limit, 50}, {printable_limit, Limit},
+                                                           {pretty, true}, {width, 80}]),
+                    {#{value => cut(Text, Limit), error => nil}, {Binding1, Env1}};
+                {error, Banner} ->
+                    Whole = iolist_to_binary(lists:join($\n, [Banner | Said])),
+                    {#{value => nil, error => cut(Whole, Limit)}, {Binding, Env}}
+            end
+    end.
+
+%% The expressions in `Code`, which need no full stop at the end.
+erlang_exprs(Code) ->
+    Chars = case unicode:characters_to_list(Code) of
+        List when is_list(List) -> List;
+        _ -> erlang:throw({beamarium_syntax, <<"The code is not valid UTF-8">>})
+    end,
+    Tokens = case erl_scan:string(Chars) of
+        {ok, Scanned, _} -> Scanned;
+        {error, {_, Scanner, Why}, _} -> erlang:throw({beamarium_syntax, syntax(Scanner, Why)})
+    end,
+    Ended = case lists:reverse(Tokens) of
+        [{dot, _} | _] -> Tokens;
+        _ -> Tokens ++ [{dot, 1}]
+    end,
+    case erl_parse:parse_exprs(Ended) of
+        {ok, Exprs} -> Exprs;
+        {error, {_, Parser, Why1}} -> erlang:throw({beamarium_syntax, syntax(Parser, Why1)})
+    end.
+
+syntax(Module, Why) ->
+    text("* ~ts", [Module:format_error(Why)]).
+
+erlang_text(Value, Limit) ->
+    cut(unicode:characters_to_binary(io_lib:format("~tP", [Value, 50], [{chars_limit, Limit}])),
+        Limit).
+
+%% The error without the frames of the evaluator and of this module under it.
+erlang_error(Class, Reason, Stack) ->
+    Own = fun({M, _, _, _}) -> M =:= erl_eval orelse M =:= beamarium_agent end,
+    Shown = lists:takewhile(fun(Frame) -> not Own(Frame) end, Stack),
+    Frames = [text("~n    in ~ts", [mfa_text({M, F, arity(A)})]) || {M, F, A, _} <- Shown],
+    iolist_to_binary([text("** exception ~ts: ~tP", [Class, Reason, 30]) | Frames]).
+
+arity(Args) when is_list(Args) -> length(Args);
+arity(Arity) -> Arity.
+
+text(Format, Args) ->
+    unicode:characters_to_binary(io_lib:format(Format, Args)).
+
+cut(Text, Limit) ->
+    case string:length(Text) > Limit of
+        true ->
+            Kept = unicode:characters_to_binary(string:slice(Text, 0, Limit)),
+            <<Kept/binary, "\n... cut at ", (integer_to_binary(Limit))/binary, " characters">>;
+        false ->
+            Text
+    end.
+
+%% The group leader of the code a REPL runs: it keeps what is written, up to a size, until
+%% the keeper takes it. It has nothing to read.
+repl_io(Kept, Size) ->
+    receive
+        {io_request, From, ReplyAs, Request} ->
+            {Reply, Chars} = io_request(Request),
+            From ! {io_reply, ReplyAs, Reply},
+            Bytes = erlang:iolist_size(Chars),
+            case Size > 200000 of
+                true -> beamarium_agent:repl_io(Kept, Size);
+                false -> beamarium_agent:repl_io([Chars | Kept], Size + Bytes)
+            end;
+        {take, From, Ref} ->
+            Text = iolist_to_binary(lists:reverse(Kept)),
+            Note = case Size > 200000 of
+                true -> <<"\n... more output was dropped">>;
+                false -> <<>>
+            end,
+            From ! {Ref, <<Text/binary, Note/binary>>},
+            beamarium_agent:repl_io([], 0);
+        _ ->
+            beamarium_agent:repl_io(Kept, Size)
+    end.
+
+io_request({put_chars, Chars}) ->
+    {ok, written(Chars)};
+io_request({put_chars, Module, Function, Args}) ->
+    io_request({put_chars, unicode, Module, Function, Args});
+io_request({put_chars, _Encoding, Chars}) ->
+    {ok, written(Chars)};
+io_request({put_chars, _Encoding, Module, Function, Args}) ->
+    try {ok, written(erlang:apply(Module, Function, Args))}
+    catch _:_ -> {{error, Function}, <<>>}
+    end;
+io_request({requests, Requests}) ->
+    lists:foldl(fun(Request, {_, Chars}) ->
+                    {Reply, More} = io_request(Request),
+                    {Reply, [Chars, More]}
+                end, {ok, <<>>}, Requests);
+io_request(getopts) ->
+    {[{binary, true}, {encoding, unicode}], <<>>};
+io_request({get_geometry, _}) ->
+    {{error, enotsup}, <<>>};
+io_request({setopts, _}) ->
+    {ok, <<>>};
+io_request(Request) when is_tuple(Request), tuple_size(Request) > 0 ->
+    case erlang:atom_to_list(element(1, Request)) of
+        "get_" ++ _ -> {eof, <<>>};
+        _ -> {{error, request}, <<>>}
+    end;
+io_request(_) ->
+    {{error, request}, <<>>}.
+
+written(Chars) ->
+    case unicode:characters_to_binary(Chars) of
+        Text when is_binary(Text) -> Text;
+        _ -> <<>>
     end.

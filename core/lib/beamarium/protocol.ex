@@ -87,6 +87,7 @@ defmodule Beamarium.Protocol do
                  state_note: {:nullable, :string}
                ]
 
+  @langs %{"elixir" => :elixir, "erlang" => :erlang}
   @sorts %{"memory" => :memory, "mailbox" => :mailbox, "reductions" => :reductions}
 
   @views %{
@@ -183,6 +184,19 @@ defmodule Beamarium.Protocol do
     "node_stop" => {NodeStop, [id: :int, project: :string]},
     "procs" =>
       {Procs, [id: :int, project: :string, node: :string, sort: {:enum, @sorts}, limit: :int]},
+    "eval" =>
+      {Eval, [id: :int, project: :string, node: :string, lang: {:enum, @langs}, code: :string]},
+    "eval_stop" => {EvalStop, [project: :string, node: :string]},
+    "evaluated" =>
+      {Evaluated,
+       [
+         id: :int,
+         project: :string,
+         node: :string,
+         output: :string,
+         value: {:nullable, :string},
+         error: {:nullable, :string}
+       ]},
     "proc_detail" => {ProcDetail, [id: :int, project: :string, node: :string, pid: :string]},
     "node" => {Node, [project: :string, state: {:tagged, :state, @node_states}]},
     "proc_list" =>

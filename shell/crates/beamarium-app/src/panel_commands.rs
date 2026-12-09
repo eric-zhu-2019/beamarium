@@ -7,11 +7,12 @@ use gpui::{Action, AnyWindowHandle, App, Entity, Window};
 use crate::runtime::PanelButton;
 use crate::runtime::diagram_tabs::{Kind, PAGE_SIZE};
 use crate::shortcuts::{
-    AttachNode, DetachNode, DiagramFit, DiagramFlip, DiagramZoomIn, DiagramZoomOut, DocsBack,
-    RefreshProcesses, ShowDocs, ShowSupervisionTree, SortByMailbox, SortByMemory, SortByReductions,
-    StartNode, StopNode, ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow,
+    AttachNode, ClearConsole, DetachNode, DiagramFit, DiagramFlip, DiagramZoomIn, DiagramZoomOut,
+    DocsBack, InterruptEvaluation, RefreshProcesses, ShowConsole, ShowDocs, ShowProblems,
+    ShowSupervisionTree, SortByMailbox, SortByMemory, SortByReductions, StartNode, StopNode,
+    ToggleConsoleLanguage, ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow,
 };
-use crate::{RightPane, Workspace};
+use crate::{BottomTab, RightPane, Workspace};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Target {
@@ -27,6 +28,11 @@ pub enum Target {
     DocsFollow,
     DocsBack,
     DocsWindow,
+    Console,
+    Problems,
+    ConsoleClear,
+    ConsoleStop,
+    ConsoleLang,
 }
 
 macro_rules! targets {
@@ -74,6 +80,11 @@ targets! {
     ToggleDocsFollow => Target::DocsFollow,
     DocsBack => Target::DocsBack,
     ToggleDocsWindow => Target::DocsWindow,
+    ShowConsole => Target::Console,
+    ShowProblems => Target::Problems,
+    ClearConsole => Target::ConsoleClear,
+    InterruptEvaluation => Target::ConsoleStop,
+    ToggleConsoleLanguage => Target::ConsoleLang,
 }
 
 /// Whether the command's button shows right now.
@@ -87,6 +98,9 @@ pub fn available(target: Target, ws: &Workspace, cx: &App) -> bool {
         Target::Flip => shown == Some(Kind::Tree),
         Target::ShowDocs => ws.editor.read(cx).active_path().is_some(),
         Target::DocsPanel | Target::DocsFollow | Target::DocsWindow => true,
+        Target::Console | Target::Problems | Target::ConsoleLang => true,
+        Target::ConsoleClear => !ws.console.read(cx).model.evaluations.is_empty(),
+        Target::ConsoleStop => ws.console.read(cx).model.running().is_some(),
         Target::DocsBack => ws.docs.read(cx).model.history() > 0,
     }
 }
@@ -100,7 +114,18 @@ fn run(target: Target, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App
         (ws.runtime.clone(), ws.diagrams.clone())
     };
     let docs = ws.read(cx).docs.clone();
+    let console = ws.read(cx).console.clone();
     match target {
+        Target::Console => {
+            ws.update(cx, |ws, cx| ws.show_bottom(BottomTab::Console, cx));
+            return console.update(cx, |c, cx| c.focus(window, cx));
+        }
+        Target::Problems => {
+            return ws.update(cx, |ws, cx| ws.show_bottom(BottomTab::Problems, cx));
+        }
+        Target::ConsoleClear => return console.update(cx, |c, cx| c.clear(cx)),
+        Target::ConsoleStop => return console.update(cx, |c, cx| c.interrupt(cx)),
+        Target::ConsoleLang => return console.update(cx, |c, cx| c.toggle_lang(cx)),
         Target::DocsWindow => {
             return ws.update(cx, |ws, cx| ws.toggle_docs_window(window, cx));
         }

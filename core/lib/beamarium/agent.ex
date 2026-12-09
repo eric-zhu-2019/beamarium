@@ -17,6 +17,8 @@ defmodule Beamarium.Agent do
   @timeout 5_000
   @state_limit 4_096
   @max_limit 1_000
+  # The most characters of a value the REPL shows.
+  @eval_limit 20_000
 
   @doc "Loads the agent on `node` unless this version is already loaded."
   @spec inject(node()) :: {:ok, :compiled | :skipped} | {:error, term()}
@@ -69,6 +71,34 @@ defmodule Beamarium.Agent do
       {:ok, other} -> {:error, {:bad_reply, other}}
       {:error, _} = error -> error
     end
+  end
+
+  @doc """
+  Evaluates `code` in the node's REPL and waits for it, however long it runs. The reply's
+  `output` is what the code printed. Then it has a `value` or an `error`.
+  """
+  @spec eval(node(), :elixir | :erlang, String.t()) ::
+          {:ok, %{output: String.t(), value: String.t() | nil, error: String.t() | nil}}
+          | {:error, term()}
+  def eval(node, lang, code) when lang in [:elixir, :erlang] and is_binary(code) do
+    case call(node, :eval, [%{lang: lang, code: code, limit: @eval_limit}], :infinity) do
+      {:ok, %{output: output, value: value, error: error} = reply}
+      when is_binary(output) and (is_binary(value) or is_nil(value)) and
+             (is_binary(error) or is_nil(error)) ->
+        {:ok, Map.take(reply, [:output, :value, :error])}
+
+      {:ok, other} ->
+        {:error, {:bad_reply, other}}
+
+      error ->
+        error
+    end
+  end
+
+  @doc "Ends the evaluation running in the node's REPL, if one is."
+  @spec eval_stop(node()) :: :ok | {:error, term()}
+  def eval_stop(node) do
+    with {:ok, _} <- call(node, :eval_stop, []), do: :ok
   end
 
   @doc "One process in detail, its state rendered on the node and cut to a size limit."

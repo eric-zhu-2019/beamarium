@@ -54,6 +54,20 @@ pub enum ToCore {
         node: String,
         pid: String,
     },
+    /// Evaluates `code` in the REPL of `node`, which must still be `project`'s node that is
+    /// up. The reply is `evaluated`, when the code ends. The node runs one at a time.
+    Eval {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        lang: Lang,
+        code: String,
+    },
+    /// Ends the evaluation running in `node`'s REPL, which then answers with an error.
+    EvalStop {
+        project: PathBuf,
+        node: String,
+    },
     /// Starts diagram subscription `sub` on `node`, which must still be `project`'s node that
     /// is up. The core sends a `snapshot`, then a `diff` after every poll, until `unsubscribe`
     /// or `ended`. A subscription never changes: expanding or recentering subscribes anew.
@@ -125,6 +139,16 @@ pub enum ToShell {
         node: String,
         pid: String,
         detail: Option<Box<ProcInfo>>,
+        error: Option<String>,
+    },
+    /// The reply to `eval`. `output` is what the code printed. Then `value` is its result
+    /// as text, or `error` says why there is none.
+    Evaluated {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        output: String,
+        value: Option<String>,
         error: Option<String>,
     },
     /// The first message of subscription `sub`. `cost_us` is the poll's time on the node.
@@ -302,6 +326,14 @@ pub enum ModuleReload {
 pub struct OldCodeProc {
     pub pid: String,
     pub name: String,
+}
+
+/// A language the REPL evaluates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lang {
+    Elixir,
+    Erlang,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

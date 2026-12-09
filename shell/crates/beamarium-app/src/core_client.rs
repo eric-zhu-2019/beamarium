@@ -178,6 +178,11 @@ impl CoreClient {
         id
     }
 
+    /// Sends a message that has no reply.
+    pub fn send(&self, message: ToCore) {
+        let _ = self.events.send(Event::Send(message));
+    }
+
     /// Kills the core and removes the socket directory. Safe to call more than once.
     pub fn shutdown(&self) {
         let _ = self.events.send(Event::Shutdown);
@@ -527,6 +532,7 @@ impl Supervisor {
                     msg @ (ToShell::Node { .. }
                     | ToShell::ProcList { .. }
                     | ToShell::ProcView { .. }
+                    | ToShell::Evaluated { .. }
                     | ToShell::Snapshot { .. }
                     | ToShell::Diff { .. }
                     | ToShell::Ended { .. }

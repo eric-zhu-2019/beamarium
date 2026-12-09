@@ -2,6 +2,7 @@
 mod appearance;
 mod assets;
 mod automation;
+mod console;
 mod docs;
 mod docs_window;
 mod editor;
@@ -151,6 +152,9 @@ pub struct Workspace {
     pub docs_width: f32,
     /// The pane whose edge is being dragged.
     resizing: Option<pane_sizes::Drag>,
+    pub console: Entity<console::Console>,
+    /// Which panel the bottom pane shows.
+    pub bottom: BottomTab,
     /// Which panel the right-hand pane shows.
     pub right: RightPane,
     /// The docs window, while the Docs panel is in a window of its own.
@@ -267,6 +271,10 @@ impl Workspace {
                     .update(cx, |panel, cx| panel.core_status(connected, cx));
                 self.diagrams
                     .update(cx, |d, cx| d.core_status(connected, cx));
+                if !connected {
+                    self.console
+                        .update(cx, |c, cx| c.lost("The core stopped", cx));
+                }
                 self.status = status;
             }
             CoreUpdate::Workspace(projects) => {
@@ -278,6 +286,15 @@ impl Workspace {
                 }
                 self.tree
                     .update(cx, |tree, cx| tree.set_projects(projects.clone(), cx));
+                if let Some(project) = projects.first() {
+                    let lang = match project.kind {
+                        ProjectKind::Rebar3 => beamarium_protocol::Lang::Erlang,
+                        ProjectKind::Mix | ProjectKind::Umbrella => {
+                            beamarium_protocol::Lang::Elixir
+                        }
+                    };
+                    self.console.update(cx, |c, cx| c.project_lang(lang, cx));
+                }
                 // The panel shows the first project's node until the window can pick one.
                 let first = projects.first().map(|p| p.path.clone());
                 self.runtime
@@ -334,6 +351,17 @@ impl Workspace {
                 msg @ (ToShell::Snapshot { .. } | ToShell::Diff { .. } | ToShell::Ended { .. }),
             ) => {
                 self.diagrams.update(cx, |d, cx| d.message(&msg, cx));
+                return;
+            }
+            CoreUpdate::Runtime(ToShell::Evaluated {
+                id,
+                output,
+                value,
+                error,
+                ..
+            }) => {
+                self.console
+                    .update(cx, |c, cx| c.answer(id, output, value, error, cx));
                 return;
             }
             CoreUpdate::Runtime(msg) => {
@@ -529,7 +557,18 @@ pub enum RightPane {
     Docs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomTab {
+    Console,
+    Problems,
+}
+
 impl Workspace {
+    pub fn show_bottom(&mut self, tab: BottomTab, cx: &mut Context<Self>) {
+        self.bottom = tab;
+        cx.notify();
+    }
+
     /// Shows `pane` on the right. Choosing Docs brings the panel back from its window.
     pub fn show_right(&mut self, pane: RightPane, cx: &mut Context<Self>) {
         if pane == RightPane::Docs
@@ -609,6 +648,7 @@ impl Workspace {
             }),
             mode,
             panes: self.sizes,
+            console_tab: self.bottom == BottomTab::Console,
             docs_tab: self.right == RightPane::Docs,
             docs_window: self.docs_window.is_some(),
             docs_width: Some(docs_width.unwrap_or(self.docs_width)),
@@ -832,11 +872,32 @@ impl Render for Workspace {
                 div()
                     .flex()
                     .gap_1()
-                    .child(heading("Console"))
-                    .child(problems_heading)
+                    .child(
+                        heading("Console")
+                            .id("bottom-console")
+                            .when(self.bottom == BottomTab::Console, |d| {
+                                d.text_color(theme.foreground)
+                            })
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.show_bottom(BottomTab::Console, cx);
+                                ws.console.update(cx, |c, cx| c.focus(window, cx));
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("bottom-problems")
+                            .when(self.bottom != BottomTab::Problems, |d| d.opacity(0.6))
+                            .on_click(
+                                cx.listener(|ws, _, _, cx| ws.show_bottom(BottomTab::Problems, cx)),
+                            )
+                            .child(problems_heading),
+                    )
                     .children(["Tests", "Trace"].map(&heading)),
             )
-            .child(problems_list)
+            .map(|d| match self.bottom {
+                BottomTab::Console => d.child(div().flex_1().min_h_0().child(self.console.clone())),
+                BottomTab::Problems => d.child(problems_list),
+            })
             .child(grip(Pane::Bottom));
         let restart = (self.status == CoreStatus::Stopped).then(|| {
             self.region("restart_button").child(
@@ -1093,6 +1154,9 @@ fn main() {
                             pane
                         });
                         let runtime = cx.new(|cx| RuntimePanel::new(core.clone(), cx));
+                        let console = cx.new(|cx| {
+                            console::Console::new(core.clone(), runtime.clone(), window, cx)
+                        });
                         let docs = cx.new(|cx| docs::DocsPanel::new(editor.downgrade(), cx));
                         let diagrams =
                             cx.new(|_| DiagramTabs::new(core.clone(), runtime.downgrade()));
@@ -1143,6 +1207,11 @@ fn main() {
                             shortcuts: None,
                             palette: None,
                             docs,
+                            console,
+                            bottom: match saved.console_tab {
+                                true => BottomTab::Console,
+                                false => BottomTab::Problems,
+                            },
                             right: RightPane::Runtime,
                             sizes: saved.panes,
                             bounds: window.window_bounds(),

@@ -34,6 +34,8 @@ pub struct WindowState {
     pub main: Option<Rect>,
     pub mode: Mode,
     pub panes: Sizes,
+    /// Whether the bottom pane showed the Console.
+    pub console_tab: bool,
     /// Whether the right-hand pane showed Docs.
     pub docs_tab: bool,
     /// Whether the Docs panel was in its own window.

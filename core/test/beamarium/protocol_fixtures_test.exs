@@ -10,7 +10,7 @@ defmodule Beamarium.ProtocolFixturesTest do
 
     assert Enum.map(files, &Path.basename/1) ==
              ~w(build_failed.json build_ok.json build_running.json diff.json ended.json
-                hello.json kill_old_code.json node_attach.json node_booting.json
+                eval.json eval_stop.json evaluated.json hello.json kill_old_code.json node_attach.json node_booting.json
                 node_build_failed.json node_building.json node_exited.json node_lost.json
                 node_refused.json node_start.json node_stop.json node_stopped.json
                 node_stopping.json node_up.json open_workspace.json proc_detail.json
