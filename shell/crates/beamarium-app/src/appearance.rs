@@ -45,6 +45,19 @@ impl Prefs {
         Ok(())
     }
 
+    /// Applies `name = value` without saving it, to preview a choice. `restore` undoes it.
+    pub fn preview(name: &str, value: serde_json::Value, cx: &mut App) -> Result<(), String> {
+        let mut next = Prefs::get(cx).clone();
+        next.set(name, value)?;
+        apply(next, Vec::new(), cx);
+        Ok(())
+    }
+
+    /// Puts back the preferences a preview replaced.
+    pub fn restore(prefs: Preferences, cx: &mut App) {
+        apply(prefs, Vec::new(), cx);
+    }
+
     /// Lists the installed font families once, off the UI thread: listing them takes about
     /// 290 ms on macOS.
     pub fn request_fonts(cx: &mut App) {

@@ -26,6 +26,7 @@ actions!(
         CloseTab,
         GoToFile,
         CommandPalette,
+        SelectTheme,
         StartNode,
         AttachNode,
         StopNode,
@@ -172,6 +173,7 @@ const COMMANDS: &[Command] = &[
     panel("Zoom Out", "Diagram", || Box::new(DiagramZoomOut)),
     panel("Fit the Whole Diagram", "Diagram", || Box::new(DiagramFit)),
     panel("Flip the Layout", "Diagram", || Box::new(DiagramFlip)),
+    panel("Color Theme…", "Preferences", || Box::new(SelectTheme)),
     app(
         "Keyboard Shortcuts",
         "Help",

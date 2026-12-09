@@ -1,9 +1,11 @@
 //! The palette: one box over the window. Plain text finds a file by name (⌘P). Text after
 //! `>` finds a command (⇧⌘P), so either key reaches both by typing or deleting the `>`.
+//! The Color Theme command turns it into a list of themes, each previewed as it is selected.
 
 use std::ops::Range;
 use std::path::PathBuf;
 
+use beamarium_app::preferences::Preferences;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Action, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -13,8 +15,10 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState, Position};
 use gpui_component::{ActiveTheme as _, Sizable as _};
+use serde_json::json;
 
 use crate::Workspace;
+use crate::appearance::Prefs;
 use crate::editor::OpenFocus;
 use crate::{panel_commands, shortcuts};
 
@@ -27,12 +31,13 @@ const LIST_HEIGHT: f32 = ROW_HEIGHT * 12.;
 pub enum Mode {
     Files,
     Commands,
+    Themes,
 }
 
 impl Mode {
     fn prefix(self) -> &'static str {
         match self {
-            Mode::Files => "",
+            Mode::Files | Mode::Themes => "",
             Mode::Commands => ">",
         }
     }
@@ -114,6 +119,11 @@ pub struct Palette {
     /// Every file in the folder, relative to it.
     files: Vec<String>,
     commands: Vec<shortcuts::PaletteCommand>,
+    /// Every theme and whether it is a dark one, by name.
+    themes: Vec<(SharedString, bool)>,
+    /// While the palette lists themes: the preferences to put back if none is chosen, and
+    /// whether the app was dark when the list opened.
+    choosing_theme: Option<(Preferences, bool)>,
     pub rows: Vec<Row>,
     pub selected: usize,
     scroll: UniformListScrollHandle,
@@ -133,7 +143,10 @@ impl Palette {
         let previous = window.focused(cx);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Find a file by name, or type > for a command")
+                .placeholder(match mode {
+                    Mode::Themes => "Pick a color theme",
+                    _ => "Find a file by name, or type > for a command",
+                })
                 .default_value(mode.prefix())
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -165,6 +178,8 @@ impl Palette {
             root,
             files,
             commands,
+            themes: vec![],
+            choosing_theme: None,
             rows: vec![],
             selected: 0,
             scroll: UniformListScrollHandle::new(),
@@ -172,8 +187,47 @@ impl Palette {
             workspace,
             _input_changed,
         };
-        palette.refresh(cx);
+        if mode == Mode::Themes {
+            palette.list_themes(cx);
+        } else {
+            palette.refresh(cx);
+        }
         palette
+    }
+
+    /// Turns the palette into the theme list, with the theme in use selected.
+    fn list_themes(&mut self, cx: &mut Context<Self>) {
+        let mut themes: Vec<(SharedString, bool)> = [true, false]
+            .into_iter()
+            .flat_map(|dark| {
+                Prefs::theme_names(dark, cx)
+                    .into_iter()
+                    .map(move |n| (n, dark))
+            })
+            .collect();
+        themes.sort();
+        self.themes = themes;
+        let theme = cx.theme();
+        let (current, dark) = (theme.theme_name().clone(), theme.mode.is_dark());
+        self.choosing_theme = Some((Prefs::get(cx).clone(), dark));
+        self.refresh(cx);
+        let at = self.rows.iter().position(|r| r.label == current);
+        self.select(at.unwrap_or(0), cx);
+    }
+
+    /// Leaves the theme list, putting back the theme a preview replaced.
+    fn stop_choosing_theme(&mut self, cx: &mut App) {
+        if let Some((saved, _)) = self.choosing_theme.take() {
+            Prefs::restore(saved, cx);
+        }
+    }
+
+    /// The preference changes that show theme `ix`: its name, then its mode.
+    fn theme_changes(&self, ix: usize) -> [(&'static str, serde_json::Value); 2] {
+        let (name, dark) = &self.themes[ix];
+        let mode = if *dark { "dark" } else { "light" };
+        let slot = if *dark { "theme.dark" } else { "theme.light" };
+        [(slot, json!(name)), ("theme.mode", json!(mode))]
     }
 
     /// Puts the cursor after the mode's prefix, so typing goes after the `>`.
@@ -189,21 +243,40 @@ impl Palette {
     }
 
     pub fn mode(&self, cx: &App) -> Mode {
-        parse(&self.text(cx)).0
+        match self.choosing_theme {
+            Some(_) => Mode::Themes,
+            None => parse(&self.text(cx)).0,
+        }
     }
 
     /// Switches to `mode`, keeping the palette open.
     pub fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_choosing_theme(cx);
         self.input
             .update(cx, |input, cx| input.set_value(mode.prefix(), window, cx));
         Self::cursor_to_end(&self.input, mode, window, cx);
-        self.refresh(cx);
+        if mode == Mode::Themes {
+            self.list_themes(cx);
+        } else {
+            self.refresh(cx);
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let text = self.text(cx);
-        let (mode, query) = parse(&text);
+        let (mode, query) = match self.choosing_theme {
+            Some(_) => (Mode::Themes, text.trim()),
+            None => parse(&text),
+        };
         self.rows = match mode {
+            Mode::Themes => rank(query, self.themes.iter().map(|t| t.0.as_ref()), subsequence)
+                .into_iter()
+                .map(|ix| Row {
+                    label: self.themes[ix].0.clone(),
+                    detail: if self.themes[ix].1 { "Dark" } else { "Light" }.into(),
+                    target: ix,
+                })
+                .collect(),
             Mode::Files => rank(query, self.files.iter().map(String::as_str), file_score)
                 .into_iter()
                 .map(|ix| {
@@ -239,6 +312,11 @@ impl Palette {
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.selected = ix;
         self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
+        if let (Some(_), Some(row)) = (&self.choosing_theme, self.rows.get(ix)) {
+            for (name, value) in self.theme_changes(row.target) {
+                let _ = Prefs::preview(name, value, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -250,6 +328,7 @@ impl Palette {
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut App) {
+        self.stop_choosing_theme(cx);
         if let Some(previous) = self.previous.take() {
             window.focus(&previous, cx);
         }
@@ -267,8 +346,21 @@ impl Palette {
         };
         let mode = self.mode(cx);
         let target = row.target;
+        let was_dark = self.choosing_theme.as_ref().map(|c| c.1);
         self.close(window, cx);
         match mode {
+            Mode::Themes => {
+                // The mode setting changes only when the theme is of the other mode, so a
+                // window that follows the system keeps following it.
+                let [theme, mode] = self.theme_changes(target);
+                let keeps_mode = was_dark == Some(self.themes[target].1);
+                for (name, value) in [Some(theme), (!keeps_mode).then_some(mode)]
+                    .into_iter()
+                    .flatten()
+                {
+                    let _ = Prefs::set(name, value, cx);
+                }
+            }
             Mode::Files => {
                 let path = self.root.join(&self.files[target]);
                 let _ = self.workspace.update(cx, |ws, cx| {
@@ -345,6 +437,7 @@ impl Render for Palette {
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(match self.mode(cx) {
+                    Mode::Themes => "No theme matches.",
                     Mode::Files => "No file matches.",
                     Mode::Commands => "No command matches.",
                 })

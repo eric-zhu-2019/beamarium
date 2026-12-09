@@ -42,8 +42,8 @@ use gpui_component::{ActiveTheme as _, Root, Sizable as _};
 use runtime::RuntimePanel;
 use runtime::diagram_tabs::DiagramTabs;
 use shortcuts::{
-    CloseTab, CommandPalette, GoToFile, OpenSettings, Quit, RestartCore, Save, ShortcutsList,
-    ShortcutsView, ShowShortcuts,
+    CloseTab, CommandPalette, GoToFile, OpenSettings, Quit, RestartCore, Save, SelectTheme,
+    ShortcutsList, ShortcutsView, ShowShortcuts,
 };
 use tree::FileTree;
 
@@ -1143,6 +1143,8 @@ fn main() {
             cx.on_action(move |_: &GoToFile, cx| open(palette::Mode::Files, cx));
             let open = open_palette.clone();
             cx.on_action(move |_: &CommandPalette, cx| open(palette::Mode::Commands, cx));
+            let open = open_palette.clone();
+            cx.on_action(move |_: &SelectTheme, cx| open(palette::Mode::Themes, cx));
 
             #[cfg(debug_assertions)]
             if let Some(path) = args.automation
