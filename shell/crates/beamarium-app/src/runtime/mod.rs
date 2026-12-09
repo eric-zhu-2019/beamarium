@@ -519,10 +519,6 @@ impl RuntimePanel {
                 },
             });
             self.model.sent(&ask, id, Instant::now());
-            if let (Ask::Detail { pid, .. }, Some(diagrams)) = (ask, self.diagrams.clone()) {
-                // Deferred: a tap on a card gets here from inside the diagrams' own update.
-                cx.defer(move |cx| diagrams.update(cx, |d, cx| d.inspect(pid, cx)));
-            }
         }
         cx.notify();
     }
@@ -622,7 +618,12 @@ impl RuntimePanel {
     }
 
     pub fn select(&mut self, pid: String, cx: &mut Context<Self>) {
-        let asks = self.model.select(pid);
+        let asks = self.model.select(pid.clone());
+        // The glass marks this first read only. The refreshes that follow stay quiet.
+        if let (false, Some(diagrams)) = (asks.is_empty(), self.diagrams.clone()) {
+            // Deferred: a tap on a card gets here from inside the diagrams' own update.
+            cx.defer(move |cx| diagrams.update(cx, |d, cx| d.inspect(pid, cx)));
+        }
         self.send(asks, cx);
     }
 
