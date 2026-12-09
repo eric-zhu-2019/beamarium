@@ -30,6 +30,7 @@ actions!(
         ShowDocs,
         ToggleDocsPanel,
         ToggleDocsFollow,
+        ToggleDocsWindow,
         DocsBack,
         StartNode,
         AttachNode,
@@ -183,6 +184,9 @@ const COMMANDS: &[Command] = &[
     }),
     panel("Follow the Cursor", "Docs", || Box::new(ToggleDocsFollow)),
     panel("Back", "Docs", || Box::new(DocsBack)),
+    panel("Move to its Own Window or Back", "Docs", || {
+        Box::new(ToggleDocsWindow)
+    }),
     app(
         "Show Documentation",
         "Help",

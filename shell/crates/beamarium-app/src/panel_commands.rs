@@ -9,7 +9,7 @@ use crate::runtime::diagram_tabs::{Kind, PAGE_SIZE};
 use crate::shortcuts::{
     AttachNode, DetachNode, DiagramFit, DiagramFlip, DiagramZoomIn, DiagramZoomOut, DocsBack,
     RefreshProcesses, ShowDocs, ShowSupervisionTree, SortByMailbox, SortByMemory, SortByReductions,
-    StartNode, StopNode, ToggleDocsFollow, ToggleDocsPanel,
+    StartNode, StopNode, ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow,
 };
 use crate::{RightPane, Workspace};
 
@@ -26,6 +26,7 @@ pub enum Target {
     DocsPanel,
     DocsFollow,
     DocsBack,
+    DocsWindow,
 }
 
 macro_rules! targets {
@@ -72,6 +73,7 @@ targets! {
     ToggleDocsPanel => Target::DocsPanel,
     ToggleDocsFollow => Target::DocsFollow,
     DocsBack => Target::DocsBack,
+    ToggleDocsWindow => Target::DocsWindow,
 }
 
 /// Whether the command's button shows right now.
@@ -84,7 +86,7 @@ pub fn available(target: Target, ws: &Workspace, cx: &App) -> bool {
         Target::Zoom(_) | Target::Fit => shown.is_some(),
         Target::Flip => shown == Some(Kind::Tree),
         Target::ShowDocs => ws.editor.read(cx).active_path().is_some(),
-        Target::DocsPanel | Target::DocsFollow => true,
+        Target::DocsPanel | Target::DocsFollow | Target::DocsWindow => true,
         Target::DocsBack => ws.docs.read(cx).model.history() > 0,
     }
 }
@@ -99,8 +101,15 @@ fn run(target: Target, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App
     };
     let docs = ws.read(cx).docs.clone();
     match target {
+        Target::DocsWindow => {
+            return ws.update(cx, |ws, cx| ws.toggle_docs_window(window, cx));
+        }
         Target::ShowDocs => {
-            ws.update(cx, |ws, cx| ws.show_right(RightPane::Docs, cx));
+            ws.update(cx, |ws, cx| {
+                if ws.docs_window.is_none() {
+                    ws.show_right(RightPane::Docs, cx)
+                }
+            });
             return docs.update(cx, |d, cx| d.show_at_cursor(cx));
         }
         Target::DocsPanel => {

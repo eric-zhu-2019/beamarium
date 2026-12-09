@@ -88,6 +88,8 @@ commands:
   diagram click <id|label|pid>    click a painted card of the shown diagram
   diagram center <id|label|pid>   window coordinates of a painted card's center
   diagram panbench <secs>         pan the shown diagram in a circle, timing each frame
+  nudge main|docs <dx> <dy>       move the main or the docs window by an offset, as a drag
+                                  would; y grows upward
   wheel <x> <y> <dy>              a scroll wheel event at window coordinates
   drag <x0> <y0> <x1> <y1>        press, move with the button held, and release
   wait-diagram <what> [secs]      wait until the shown diagram has `vertices>=N`,
@@ -209,7 +211,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
             | "window-id" | "press" | "set-source" | "set-channel" | "frames" | "mark-paint"
             | "minimize" | "activate" | "click-tree" | "open" | "type" | "goto" | "keylat" | "move"
             | "point" | "lang" | "runtime" | "diagram" | "wheel" | "drag" | "replace" | "hotload"
-            | "pref",
+            | "nudge" | "pref",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),

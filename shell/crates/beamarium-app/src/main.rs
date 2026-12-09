@@ -3,6 +3,7 @@ mod appearance;
 mod assets;
 mod automation;
 mod docs;
+mod docs_window;
 mod editor;
 mod palette;
 mod panel_commands;
@@ -136,6 +137,8 @@ pub struct Workspace {
     pub docs: Entity<docs::DocsPanel>,
     /// Which panel the right-hand pane shows.
     pub right: RightPane,
+    /// The docs window, while the Docs panel is in a window of its own.
+    pub docs_window: Option<(gpui::AnyWindowHandle, Entity<docs_window::DocsWindow>)>,
     pub diagrams: Entity<DiagramTabs>,
     /// Watches the workspace folder until the window closes. `None` if watching failed.
     watch: Option<Rc<Watch>>,
@@ -505,11 +508,61 @@ pub enum RightPane {
 }
 
 impl Workspace {
+    /// Shows `pane` on the right. Choosing Docs brings the panel back from its window.
     pub fn show_right(&mut self, pane: RightPane, cx: &mut Context<Self>) {
+        if pane == RightPane::Docs
+            && let Some((window, _)) = self.docs_window.take()
+        {
+            let _ = window.update(cx, |_, window, _| {
+                docs_window::DocsWindow::let_go(window);
+                window.remove_window()
+            });
+        }
         self.right = pane;
-        self.docs
-            .update(cx, |docs, _| docs.visible = pane == RightPane::Docs);
+        self.sync_docs(cx);
+    }
+
+    /// Tells the Docs panel whether it is on screen and where.
+    fn sync_docs(&mut self, cx: &mut Context<Self>) {
+        let in_window = self.docs_window.is_some();
+        let visible = in_window || self.right == RightPane::Docs;
+        self.docs.update(cx, |docs, cx| {
+            (docs.visible, docs.in_window) = (visible, in_window);
+            cx.notify();
+        });
         cx.notify();
+    }
+
+    /// Moves the Docs panel to a window of its own, or back into the right-hand pane.
+    pub fn toggle_docs_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.docs_window.is_some() {
+            return self.show_right(RightPane::Docs, cx);
+        }
+        let opened = docs_window::DocsWindow::open(self.docs.clone(), cx.entity(), window, cx);
+        if opened.is_some() {
+            self.docs_window = opened;
+            self.right = RightPane::Runtime;
+        }
+        self.sync_docs(cx);
+    }
+
+    /// The user closed the docs window: the panel is off screen until it is asked for.
+    pub fn docs_window_closed(&mut self, cx: &mut Context<Self>) {
+        self.docs_window = None;
+        self.sync_docs(cx);
+    }
+
+    /// The main window moved or changed size, so a stuck docs window goes with it.
+    fn main_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((handle, view)), Some(frame)) = (
+            self.docs_window.clone(),
+            docs_window::DocsWindow::frame(window),
+        ) else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.main_changed(frame, window, cx))
+        });
     }
 }
 
@@ -827,7 +880,6 @@ fn main() {
             let core_for_quit = core.clone();
             let restart_core = core.clone();
             cx.on_action(move |_: &RestartCore, _| restart_core.restart());
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
 
             eprintln!("beamarium: data_dir {}", data_dir.display());
             let (servers_tx, mut servers_changed) = futures::channel::mpsc::unbounded();
@@ -930,6 +982,7 @@ fn main() {
                             palette: None,
                             docs,
                             right: RightPane::Runtime,
+                            docs_window: None,
                             settings_shortcuts: None,
                             settings_page: Default::default(),
                             settings_focus: cx.focus_handle(),
@@ -948,12 +1001,24 @@ fn main() {
                             diagrams,
                             watch,
                         });
+                        ws.update(cx, |_, cx| {
+                            cx.observe_window_bounds(window, Workspace::main_bounds_changed)
+                                .detach()
+                        });
                         workspace = Some(ws.clone());
                         cx.new(|cx| Root::new(ws, window, cx))
                     },
                 )
                 .expect("open the workspace window");
             let workspace = workspace.expect("the window builder ran");
+            // Closing the docs window leaves the app running. Closing the main one quits.
+            let main_id = window.window_id();
+            cx.on_window_closed(move |cx, closed| {
+                if closed == main_id {
+                    cx.quit();
+                }
+            })
+            .detach();
             let editor = workspace.read(cx).editor.clone();
             let _ = window.update(cx, |_, window, cx| {
                 appearance::sync_window(window, cx);

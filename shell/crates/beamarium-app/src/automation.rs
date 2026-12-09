@@ -180,6 +180,27 @@ fn execute(
             });
             Ok(hotload_state(workspace.read(cx), build).to_string())
         }
+        // `nudge main|docs <dx> <dy>` moves a window by an offset, as a drag would.
+        ["nudge", which, dx, dy] => {
+            let (dx, dy) = (f64::from(number(dx)?), f64::from(number(dy)?));
+            match *which {
+                "main" => crate::docs_window::DocsWindow::nudge(window, dx, dy, cx),
+                "docs" => {
+                    let (handle, _) = workspace
+                        .read(cx)
+                        .docs_window
+                        .clone()
+                        .ok_or("no docs window")?;
+                    handle
+                        .update(cx, |_, w, cx| {
+                            crate::docs_window::DocsWindow::nudge(w, dx, dy, cx)
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+                _ => return Err("nudge wants main or docs".into()),
+            }
+            Ok("ok".into())
+        }
         ["dispatch", name] => {
             let action = cx.build_action(name, None).map_err(|e| e.to_string())?;
             window.dispatch_action(action, cx);
@@ -611,6 +632,16 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                 "online": docs.model.topic.as_ref().map(|t| &t.online),
                 "history": docs.model.history(),
                 "notice": docs.notice,
+                "window": ws.docs_window.as_ref().map(|(_, view)| {
+                    let frame = |f: Option<crate::docs_window::Frame>| {
+                        f.map(|f| [f.x, f.y, f.width, f.height])
+                    };
+                    json!({
+                        "attached": view.read(cx).attached,
+                        "frame": frame(view.read(cx).last),
+                        "main": frame(crate::docs_window::DocsWindow::frame(window)),
+                    })
+                }),
             })
         }
         "palette" => match &ws.palette {

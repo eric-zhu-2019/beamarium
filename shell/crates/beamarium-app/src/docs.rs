@@ -13,6 +13,7 @@ use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _};
 
 use crate::editor::{EditorPane, Place, hover};
+use crate::shortcuts::ToggleDocsWindow;
 
 /// How long the cursor rests on a name before Follow shows it.
 const REST: Duration = Duration::from_millis(350);
@@ -78,6 +79,8 @@ pub struct DocsPanel {
     editor: WeakEntity<EditorPane>,
     /// Whether the panel is on screen. Follow asks the server only while it is.
     pub visible: bool,
+    /// Whether the panel is in a window of its own.
+    pub in_window: bool,
     /// Where the cursor was at the last tick, and where the last lookup was made.
     seen: Option<Spot>,
     asked: Option<Spot>,
@@ -101,6 +104,7 @@ impl DocsPanel {
             model: Model::default(),
             editor,
             visible: false,
+            in_window: false,
             seen: None,
             asked: None,
             notice: None,
@@ -217,6 +221,19 @@ impl Render for DocsPanel {
                     .tooltip("Search the online docs for this name")
                     .on_click(move |_, _, cx| cx.open_url(&url))
             }))
+            .child(
+                Button::new("docs-window")
+                    .label(if self.in_window { "Dock" } else { "Window" })
+                    .xsmall()
+                    .ghost()
+                    .tooltip(match self.in_window {
+                        true => "Move the panel back into the main window",
+                        false => "Move the panel to its own window",
+                    })
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleDocsWindow), cx)
+                    }),
+            )
             .child(
                 Button::new("docs-follow")
                     .label("Follow")
