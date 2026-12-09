@@ -25,7 +25,28 @@ impl HoverProvider for Hover {
         cx: &mut App,
     ) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
         let (pane, path, text) = (self.pane.clone(), self.path.clone(), text.clone());
-        cx.spawn(async move |cx| Ok(at(&pane, &path, &text, offset, cx).await))
+        // One place shows a name's documentation. While the Docs panel follows, it is
+        // the panel, and the popup stays shut.
+        let docs = pane
+            .upgrade()
+            .and_then(|pane| pane.read(cx).docs.clone())
+            .and_then(|docs| docs.upgrade())
+            .filter(|docs| docs.read(cx).follows());
+        cx.spawn(async move |cx| {
+            let found = at(&pane, &path, &text, offset, cx).await;
+            match docs {
+                Some(docs) => {
+                    if let Some(found) = found {
+                        docs.update(cx, |docs, cx| {
+                            docs.found(&path, &text.to_string(), offset, &found);
+                            cx.notify();
+                        });
+                    }
+                    Ok(None)
+                }
+                None => Ok(found),
+            }
+        })
     }
 }
 

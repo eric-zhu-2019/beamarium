@@ -267,6 +267,9 @@ pub struct EditorPane {
     open_error: Option<SharedString>,
     /// Watches the folders of open files that live outside the workspace folder.
     pub watch: Option<Rc<watch::Watch>>,
+    /// The Docs panel. While it follows, it shows what the pointer rests on, in place of
+    /// the popup over the code.
+    pub docs: Option<WeakEntity<crate::docs::DocsPanel>>,
     /// The workspace folder. Files outside it, or in its dependencies and build output, open
     /// read-only, so a definition in the toolchain or a dependency is never saved over.
     pub root: Option<PathBuf>,
@@ -334,6 +337,7 @@ impl EditorPane {
             reveal: None,
             open_error: None,
             watch: None,
+            docs: None,
             root: None,
             locked: BTreeSet::new(),
             completion: None,

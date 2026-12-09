@@ -1383,6 +1383,7 @@ fn main() {
                             console::Console::new(core.clone(), runtime.clone(), window, cx)
                         });
                         let docs = cx.new(|cx| docs::DocsPanel::new(editor.downgrade(), cx));
+                        editor.update(cx, |pane, _| pane.docs = Some(docs.downgrade()));
                         let diagrams =
                             cx.new(|_| DiagramTabs::new(core.clone(), runtime.downgrade()));
                         runtime.update(cx, |panel, _| panel.diagrams = Some(diagrams.clone()));

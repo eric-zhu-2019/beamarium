@@ -218,24 +218,11 @@ impl DocsPanel {
         self.lookup = Some(cx.spawn(async move |this, cx| {
             let text = place.text.to_string();
             let found = hover::at(&editor, &place.path, &place.text, place.offset, cx).await;
-            let title = found
-                .as_ref()
-                .and_then(|h| hover::ranged(h, &text))
-                .unwrap_or_else(|| hover::word_at(&text, place.offset));
-            let markdown = found.map(|h| hover::markdown(&h)).unwrap_or_default();
-            let markdown = match crate::editor::languages::for_path(&place.path) {
-                "text" => markdown,
-                language => hover::in_language(&markdown, language),
-            };
             let _ = this.update(cx, |panel, cx| {
-                if !markdown.trim().is_empty() {
-                    panel.notice = None;
-                    panel.model.show(Topic {
-                        online: hover::online(&title, &place.path).into(),
-                        title: title.into(),
-                        markdown: markdown.into(),
-                    });
-                } else if asked {
+                let shown = found
+                    .is_some_and(|found| panel.found(&place.path, &text, place.offset, &found));
+                if asked && !shown {
+                    let title = hover::word_at(&text, place.offset);
                     panel.notice = Some(match title.is_empty() {
                         true => "The cursor is not on a name.".into(),
                         false => format!("No documentation for {title}.").into(),
@@ -244,6 +231,38 @@ impl DocsPanel {
                 cx.notify();
             });
         }));
+    }
+
+    /// Whether the panel is in view and shows what the cursor or the pointer is on.
+    pub fn follows(&self) -> bool {
+        self.visible && self.model.follow
+    }
+
+    /// Shows the documentation the server gave for `offset` of `text` in `path`. False
+    /// when it gave none.
+    pub fn found(
+        &mut self,
+        path: &std::path::Path,
+        text: &str,
+        offset: usize,
+        found: &beamarium_lsp::lsp_types::Hover,
+    ) -> bool {
+        let markdown = hover::markdown(found);
+        if markdown.trim().is_empty() {
+            return false;
+        }
+        let markdown = match crate::editor::languages::for_path(path) {
+            "text" => markdown,
+            language => hover::in_language(&markdown, language),
+        };
+        let title = hover::ranged(found, text).unwrap_or_else(|| hover::word_at(text, offset));
+        self.notice = None;
+        self.model.show(Topic {
+            online: hover::online(&title, path).into(),
+            title: title.into(),
+            markdown: markdown.into(),
+        });
+        true
     }
 
     pub fn toggle_follow(&mut self, cx: &mut Context<Self>) {
