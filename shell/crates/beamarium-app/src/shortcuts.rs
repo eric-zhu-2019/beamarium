@@ -20,6 +20,9 @@ actions!(
     beamarium,
     [
         Quit,
+        NewProject,
+        OpenProject,
+        CloseProject,
         RestartCore,
         OpenSettings,
         Save,
@@ -81,7 +84,16 @@ const COMMANDS: &[Command] = &[
     app("Quit Beamarium", APP_MENU, true, Some("cmd-q"), || {
         Box::new(Quit)
     }),
-    app("Save", "File", false, Some("cmd-s"), || Box::new(Save)),
+    app("New Project…", "File", false, Some("cmd-shift-n"), || {
+        Box::new(NewProject)
+    }),
+    app("Open Project…", "File", false, Some("cmd-o"), || {
+        Box::new(OpenProject)
+    }),
+    app("Close Project", "File", false, None, || {
+        Box::new(CloseProject)
+    }),
+    app("Save", "File", true, Some("cmd-s"), || Box::new(Save)),
     app("Close Tab", "File", false, Some("cmd-w"), || {
         Box::new(CloseTab)
     }),

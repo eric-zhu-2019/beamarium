@@ -84,6 +84,157 @@ pub fn serve(
     Ok(())
 }
 
+/// Serves the Welcome window: keys, clicks and actions go to the New Project window while
+/// it is open, and to the Welcome window otherwise.
+pub fn serve_welcome(
+    path: PathBuf,
+    window: AnyWindowHandle,
+    welcome: Entity<crate::projects::Welcome>,
+    cx: &mut App,
+) -> io::Result<()> {
+    let (listener, bound) = bind(&path)?;
+    cx.on_app_quit(move |_| {
+        remove_if_bound(&path, bound);
+        async {}
+    })
+    .detach();
+    let (tx, mut requests) = futures::channel::mpsc::unbounded::<Request>();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if !peer_is_us(&stream) {
+                continue;
+            }
+            let tx = tx.clone();
+            thread::spawn(move || serve_client(stream, tx));
+        }
+    });
+    cx.spawn(async move |cx| {
+        while let Some((line, reply)) = requests.next().await {
+            let target = cx.update(|cx| cx.global::<crate::projects::Launch>().new_project);
+            let run = |window: &mut Window, cx: &mut App| {
+                let out = execute_welcome(&line, window, &welcome, cx);
+                window.refresh();
+                out
+            };
+            let out = match target.map(|target| target.update(cx, |_, window, cx| run(window, cx)))
+            {
+                Some(Ok(out)) => out,
+                _ => window
+                    .update(cx, |_, window, cx| run(window, cx))
+                    .unwrap_or_else(|e| Err(e.to_string())),
+            };
+            let _ = reply.send(out.unwrap_or_else(|e| format!("error {e}")));
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+fn execute_welcome(
+    line: &str,
+    window: &mut Window,
+    welcome: &Entity<crate::projects::Welcome>,
+    cx: &mut App,
+) -> Result<String, String> {
+    if let Some(text) = line.strip_prefix("type ") {
+        for ch in text.chars() {
+            let keystroke = Keystroke {
+                modifiers: Modifiers::default(),
+                key: ch.to_string(),
+                key_char: Some(ch.to_string()),
+            };
+            window.dispatch_keystroke(keystroke, cx);
+        }
+        return Ok("ok".into());
+    }
+    if let Some(folder) = line.strip_prefix("go ") {
+        crate::projects::go(Some(PathBuf::from(folder)), None, cx);
+        return Ok("ok".into());
+    }
+    if let Some(folder) = line.strip_prefix("recent ") {
+        welcome.update(cx, |welcome, cx| {
+            welcome.open_recent(PathBuf::from(folder), cx)
+        });
+        return Ok("ok".into());
+    }
+    if let Some(folder) = line.strip_prefix("location ") {
+        let view = window
+            .root::<gpui_component::Root>()
+            .flatten()
+            .and_then(|root| {
+                root.read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<crate::projects::NewProject>()
+                    .ok()
+            })
+            .ok_or("the New Project window is not open")?;
+        view.update(cx, |view, cx| {
+            view.location = PathBuf::from(folder);
+            cx.notify();
+        });
+        return Ok("ok".into());
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    match words.as_slice() {
+        ["dispatch", name] => {
+            let action = cx.build_action(name, None).map_err(|e| e.to_string())?;
+            window.dispatch_action(action, cx);
+            Ok("ok".into())
+        }
+        ["key", keystroke] => {
+            let source: &'static str = Box::leak(keystroke.to_string().into_boxed_str());
+            let keystroke = Keystroke::parse(source).map_err(|e| e.to_string())?;
+            window.dispatch_keystroke(keystroke, cx);
+            Ok("ok".into())
+        }
+        ["click", x, y] => {
+            click(
+                window,
+                point(px(number(x)?), px(number(y)?)),
+                Modifiers::default(),
+                cx,
+            );
+            Ok("ok".into())
+        }
+        ["window-id"] => window_number(window).map(|n| n.to_string()),
+        ["activate"] => {
+            window.activate_window();
+            Ok("ok".into())
+        }
+        ["query", "status"] => Ok("Welcome".into()),
+        ["query", "welcome"] => {
+            let new_project = window
+                .root::<gpui_component::Root>()
+                .flatten()
+                .and_then(|root| {
+                    root.read(cx)
+                        .view()
+                        .clone()
+                        .downcast::<crate::projects::NewProject>()
+                        .ok()
+                })
+                .map(|view| {
+                    let view = view.read(cx);
+                    json!({
+                        "template": view.template.label(),
+                        "name": view.name.read(cx).value(),
+                        "location": view.location,
+                        "error": view.error(cx),
+                    })
+                });
+            let welcome = welcome.read(cx);
+            Ok(json!({
+                "recent": welcome.recent,
+                "notice": welcome.notice,
+                "new_project": new_project,
+            })
+            .to_string())
+        }
+        _ => Err(format!("the Welcome window does not know {line:?}")),
+    }
+}
+
 /// The device and inode of the socket file we bound.
 type Bound = (u64, u64);
 
@@ -199,6 +350,14 @@ fn execute(
                 }
                 _ => return Err("nudge wants main or docs".into()),
             }
+            Ok("ok".into())
+        }
+        ["go", "none"] => {
+            crate::projects::go(None, None, cx);
+            Ok("ok".into())
+        }
+        ["go", folder] => {
+            crate::projects::go(Some(PathBuf::from(folder)), None, cx);
             Ok("ok".into())
         }
         ["dispatch", name] => {

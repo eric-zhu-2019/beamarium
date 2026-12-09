@@ -6,10 +6,13 @@ mod console;
 mod docs;
 mod docs_window;
 mod editor;
+mod new_project;
 mod palette;
 mod pane_sizes;
 mod panel_commands;
 mod problems;
+mod projects;
+mod recent;
 mod runtime;
 mod servers_view;
 mod settings_view;
@@ -56,10 +59,13 @@ use shortcuts::{
 };
 use tree::FileTree;
 
-const USAGE: &str = "usage: beamarium [--core-dev <core-dir>] <folder>";
+const USAGE: &str = "usage: beamarium [--core-dev <core-dir>] [--open <file>] [<folder>]";
 
 struct Args {
-    folder: PathBuf,
+    /// The project to open. With none the app shows its Welcome window.
+    folder: Option<PathBuf>,
+    /// A file to show once the project is open.
+    open: Option<PathBuf>,
     core_dev: Option<PathBuf>,
     #[cfg(debug_assertions)]
     automation: Option<PathBuf>,
@@ -67,6 +73,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut folder = None;
+    let mut open = None;
     let mut core_dev = None;
     #[cfg(debug_assertions)]
     let mut automation = None;
@@ -75,6 +82,7 @@ fn parse_args() -> Result<Args, String> {
         let mut value = || args.next().map(PathBuf::from).ok_or(USAGE.to_string());
         match arg.to_str() {
             Some("--core-dev") => core_dev = Some(value()?),
+            Some("--open") => open = Some(value()?),
             #[cfg(debug_assertions)]
             Some("--automation") => automation = Some(value()?),
             Some(flag) if flag.starts_with("--") => {
@@ -84,12 +92,17 @@ fn parse_args() -> Result<Args, String> {
             _ => return Err(USAGE.to_string()),
         }
     }
-    let folder = folder.ok_or(USAGE.to_string())?;
-    let folder = folder
-        .canonicalize()
-        .map_err(|e| format!("cannot open {}: {e}", folder.display()))?;
+    let folder = match folder {
+        Some(folder) => Some(
+            folder
+                .canonicalize()
+                .map_err(|e| format!("cannot open {}: {e}", folder.display()))?,
+        ),
+        None => None,
+    };
     Ok(Args {
         folder,
+        open,
         core_dev,
         #[cfg(debug_assertions)]
         automation,
@@ -309,6 +322,38 @@ impl Workspace {
             }
         };
         self.docs.update(cx, |docs, cx| docs.expanding(asked, cx));
+    }
+
+    /// Goes to the project in `folder`, or to none, and shows `open` there. It asks first
+    /// when a file of this project has changes that are not saved.
+    pub fn leave(
+        &mut self,
+        folder: Option<PathBuf>,
+        open: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = folder.map(|folder| folder.canonicalize().unwrap_or(folder));
+        if folder.as_deref() == Some(self.root.as_path()) {
+            return;
+        }
+        let Some(unsaved) = self.editor.read(cx).unsaved_under(&self.root) else {
+            return projects::relaunch(folder.as_deref(), open.as_deref(), cx);
+        };
+        let name = unsaved.file_name().unwrap_or_default().to_string_lossy();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("{name} has changes that are not saved."),
+            Some("Closing the project loses them. Cancel to go back and save."),
+            &["Close Without Saving", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            if let Ok(0) = answer.await {
+                cx.update(|cx| projects::relaunch(folder.as_deref(), open.as_deref(), cx));
+            }
+        })
+        .detach();
     }
 
     fn apply(&mut self, update: CoreUpdate, cx: &mut Context<Self>) {
@@ -1068,6 +1113,92 @@ impl Render for Workspace {
     }
 }
 
+/// What a launch on a project has.
+struct WorkspaceArgs {
+    folder: PathBuf,
+    open: Option<PathBuf>,
+    core_dev: Option<PathBuf>,
+    #[cfg(debug_assertions)]
+    automation: Option<PathBuf>,
+}
+
+/// The File menu's project commands, which every window of the app answers.
+fn project_actions(cx: &mut App) {
+    cx.on_action(|_: &shortcuts::OpenProject, cx| projects::open_project(cx));
+    cx.on_action(|_: &shortcuts::NewProject, cx| projects::new_project(cx));
+    cx.on_action(|_: &shortcuts::CloseProject, cx| projects::go(None, None, cx));
+}
+
+/// Runs the app with no project: the Welcome window, which opens or makes one.
+fn welcome(args: Args, flags: Vec<std::ffi::OsString>, data_dir: PathBuf) {
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            name_fonts_before_init(cx);
+            gpui_component::init(cx);
+            appearance::init(&data_dir, cx);
+            cx.bind_keys(shortcuts::bindings(cx));
+            cx.set_menus(shortcuts::menus());
+            set_dock_icon();
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.set_global(projects::Launch {
+                flags,
+                data_dir: data_dir.clone(),
+                // With no project open there is nothing to close.
+                go: Rc::new(|folder, open, cx| {
+                    if folder.is_some() {
+                        projects::relaunch(folder.as_deref(), open.as_deref(), cx)
+                    }
+                }),
+                new_project: None,
+            });
+            project_actions(cx);
+            let mut view = None;
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                            None,
+                            size(px(720.), px(540.)),
+                            cx,
+                        ))),
+                        window_min_size: Some(size(px(520.), px(400.))),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("Beamarium".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        window
+                            .observe_window_appearance(|_, cx| appearance::appearance_changed(cx))
+                            .detach();
+                        appearance::sync_window(window, cx);
+                        let welcome = cx.new(projects::Welcome::new);
+                        view = Some(welcome.clone());
+                        cx.new(|cx| Root::new(welcome, window, cx))
+                    },
+                )
+                .expect("open the Welcome window");
+            let welcome_id = window.window_id();
+            cx.on_window_closed(move |cx, closed| {
+                if closed == welcome_id {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+            let _ = (&args, &view);
+            #[cfg(debug_assertions)]
+            if let (Some(path), Some(view)) = (args.automation, view)
+                && let Err(e) = automation::serve_welcome(path, window.into(), view, cx)
+            {
+                eprintln!("beamarium: automation socket: {e}");
+                cx.quit();
+            }
+        });
+}
+
 fn main() {
     log_milestone("launched");
     let args = match parse_args() {
@@ -1078,6 +1209,25 @@ fn main() {
         }
     };
     let data_dir = beamarium_servers::data_dir();
+    let mut flags: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(core_dev) = &args.core_dev {
+        flags.extend(["--core-dev".into(), core_dev.clone().into_os_string()]);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(automation) = &args.automation {
+        flags.extend(["--automation".into(), automation.clone().into_os_string()]);
+    }
+    let Some(project) = args.folder.clone() else {
+        return welcome(args, flags, data_dir);
+    };
+    let args = WorkspaceArgs {
+        folder: project,
+        open: args.open,
+        core_dev: args.core_dev,
+        #[cfg(debug_assertions)]
+        automation: args.automation,
+    };
+    recent::opened(&data_dir, &args.folder);
     let mut holder = match workspace_lock::claim(&data_dir.join("windows"), &args.folder) {
         Ok(Claim::Holder(holder)) => holder,
         Ok(Claim::Forwarded) => {
@@ -1118,6 +1268,16 @@ fn main() {
             cx.set_menus(shortcuts::menus());
             set_dock_icon();
             cx.on_action(|_: &Quit, cx| cx.quit());
+            // Until the window is up, going elsewhere has nothing to ask about.
+            cx.set_global(projects::Launch {
+                flags,
+                data_dir: data_dir.clone(),
+                go: Rc::new(|folder, open, cx| {
+                    projects::relaunch(folder.as_deref(), open.as_deref(), cx)
+                }),
+                new_project: None,
+            });
+            project_actions(cx);
 
             let (tx, mut updates) = futures::channel::mpsc::unbounded();
             let core = CoreClient::start(
@@ -1312,6 +1472,26 @@ fn main() {
                 )
                 .expect("open the workspace window");
             let workspace = workspace.expect("the window builder ran");
+            cx.global_mut::<projects::Launch>().go = Rc::new({
+                let workspace = workspace.clone();
+                // Deferred, since the call can come from inside this window's own update.
+                move |folder, open, cx| {
+                    let workspace = workspace.clone();
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            workspace.update(cx, |ws, cx| ws.leave(folder, open, window, cx))
+                        });
+                    });
+                }
+            });
+            if let Some(file) = args.open.clone().filter(|file| file.is_file()) {
+                let editor = workspace.read(cx).editor.clone();
+                let _ = window.update(cx, |_, window, cx| {
+                    editor.update(cx, |pane, cx| {
+                        pane.open_with(file, editor::OpenFocus::Editor, window, cx)
+                    })
+                });
+            }
             // Closing the docs window leaves the app running. Closing the main one quits.
             let main_id = window.window_id();
             cx.on_window_closed(move |cx, closed| {
