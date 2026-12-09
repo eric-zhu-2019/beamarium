@@ -646,21 +646,14 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
         }
         "window" => json!(ws.window_state(cx)),
         "console" => {
-            use crate::console::Outcome;
             let console = ws.console.read(cx);
             json!({
                 "shown": ws.bottom == crate::BottomTab::Console,
-                "lang": console.lang,
-                "input": console.input.read(cx).value(),
-                "running": console.model.running().is_some(),
-                "evaluations": console.model.evaluations.iter().map(|e| {
-                    let (state, text) = match &e.outcome {
-                        Outcome::Running { .. } => ("running", "".into()),
-                        Outcome::Value(v) => ("value", v.clone()),
-                        Outcome::Error(e) => ("error", e.clone()),
-                    };
-                    json!({"lang": e.lang, "code": e.code, "output": e.output, state: text})
-                }).collect::<Vec<_>>(),
+                "lang": console.model.lang,
+                "text": console.editor.read(cx).value(),
+                "input": console.model.input,
+                "running": console.model.running.is_some(),
+                "cursor": console.editor.read(cx).cursor(),
             })
         }
         "palette" => match &ws.palette {

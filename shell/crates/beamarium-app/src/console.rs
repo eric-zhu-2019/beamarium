@@ -1,6 +1,7 @@
-//! The Console: a REPL for the project's node. A line typed here is evaluated on the node
-//! that is up, in Elixir or in Erlang, and what it printed and returned is listed under
-//! it. The node keeps the bindings, so they last while the node does.
+//! The Console: a REPL for the project's node, in one buffer. The buffer holds what was
+//! evaluated so far, then a prompt, then what is being typed. Enter evaluates the input on
+//! the node that is up, in Elixir or in Erlang, and what the code printed and returned is
+//! written under it, with a new prompt. The node keeps the bindings while it runs.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,46 +10,37 @@ use beamarium_app::core_client::CoreClient;
 use beamarium_protocol::{Lang, ToCore};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, div, px,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px,
 };
 use gpui_component::ActiveTheme as _;
-use gpui_component::input::{InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
-use gpui_component::text::{TextView, TextViewStyle};
+use gpui_component::input::{Editor, EditorState, InputEvent, MoveDown, MoveUp, Position};
 use gpui_component::tooltip::Tooltip;
 
 use crate::runtime::RuntimePanel;
 
-/// The most evaluations the Console lists. Older ones drop off the top.
-const KEPT: usize = 200;
 /// The most inputs Up goes back through.
 const HISTORY: usize = 500;
+/// The most text the buffer keeps above the prompt. Older lines drop off the top.
+const KEPT: usize = 400_000;
 
-/// What became of an evaluation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// Sent as request `id`, not answered yet.
-    Running {
-        id: u64,
-    },
-    Value(SharedString),
-    Error(SharedString),
+pub fn prompt(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Elixir => "iex> ",
+        Lang::Erlang => "erl> ",
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Evaluation {
+/// The REPL's text without its editor. `frozen` is everything up to and with the prompt,
+/// which typing cannot change. `input` is what follows it.
+#[derive(Debug)]
+pub struct Transcript {
+    pub frozen: String,
+    pub input: String,
     pub lang: Lang,
-    pub code: SharedString,
-    /// What the code printed.
-    pub output: SharedString,
-    pub outcome: Outcome,
-}
-
-/// The Console without its window: the evaluations listed, and the inputs to go back to.
-#[derive(Debug, Default)]
-pub struct Model {
-    pub evaluations: Vec<Evaluation>,
+    /// The request that an answer is due for. There is no prompt while one is.
+    pub running: Option<u64>,
     history: Vec<String>,
     /// How far back Up has gone: 0 is the draft, 1 the last input.
     back: usize,
@@ -56,106 +48,168 @@ pub struct Model {
     draft: String,
 }
 
-impl Model {
-    /// Whether an evaluation is still running. The node runs one at a time.
-    pub fn running(&self) -> Option<u64> {
-        self.evaluations.iter().find_map(|e| match e.outcome {
-            Outcome::Running { id } => Some(id),
-            _ => None,
-        })
+impl Transcript {
+    pub fn new(lang: Lang) -> Self {
+        Transcript {
+            frozen: prompt(lang).to_string(),
+            input: String::new(),
+            lang,
+            running: None,
+            history: Vec::new(),
+            back: 0,
+            draft: String::new(),
+        }
     }
 
-    /// Lists `code`, with what became of it, and remembers it as an input.
-    pub fn submit(&mut self, lang: Lang, code: &str, outcome: Outcome) {
-        if self.history.last().map(String::as_str) != Some(code) {
-            self.history.push(code.to_string());
+    /// The whole buffer.
+    pub fn text(&self) -> String {
+        format!("{}{}", self.frozen, self.input)
+    }
+
+    /// The editor's text became `value`. An edit after the prompt is the new input. One
+    /// that reached above it, or came while an evaluation runs, is refused: false says the
+    /// editor must take `text()` back.
+    pub fn edited(&mut self, value: &str) -> bool {
+        match value.strip_prefix(self.frozen.as_str()) {
+            Some(input) if self.running.is_none() || input.is_empty() => {
+                self.input = input.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the input to evaluate, and moves it above the line the answer goes on. `None`
+    /// while an evaluation runs. An empty input gives a new prompt, as a shell does.
+    pub fn submit(&mut self) -> Option<String> {
+        if self.running.is_some() {
+            return None;
+        }
+        let code = std::mem::take(&mut self.input);
+        self.frozen.push_str(&code);
+        self.frozen.push('\n');
+        if code.trim().is_empty() {
+            self.frozen.push_str(prompt(self.lang));
+            return None;
+        }
+        if self.history.last() != Some(&code) {
+            self.history.push(code.clone());
         }
         let extra = self.history.len().saturating_sub(HISTORY);
         self.history.drain(..extra);
         (self.back, self.draft) = (0, String::new());
-        self.evaluations.push(Evaluation {
-            lang,
-            code: code.to_string().into(),
-            output: "".into(),
-            outcome,
-        });
-        let extra = self.evaluations.len().saturating_sub(KEPT);
-        self.evaluations.drain(..extra);
+        Some(code)
     }
 
-    /// The node answered request `id`. False if nothing was waiting for it.
+    /// The input went to the node as request `id`.
+    pub fn sent(&mut self, id: u64) {
+        self.running = Some(id);
+    }
+
+    /// Writes what came of the input, then a new prompt.
+    pub fn wrote(&mut self, output: &str, result: &str) {
+        self.running = None;
+        self.frozen.push_str(output);
+        if !output.is_empty() && !output.ends_with('\n') {
+            self.frozen.push('\n');
+        }
+        self.frozen.push_str(result);
+        if !result.is_empty() {
+            self.frozen.push('\n');
+        }
+        self.frozen.push_str(prompt(self.lang));
+        self.trim();
+    }
+
+    /// The node answered request `id`. False if nothing waited for it.
     pub fn answer(
         &mut self,
         id: u64,
-        output: String,
-        value: Option<String>,
-        error: Option<String>,
+        output: &str,
+        value: Option<&str>,
+        error: Option<&str>,
     ) -> bool {
-        let waiting = |e: &&mut Evaluation| e.outcome == Outcome::Running { id };
-        let Some(evaluation) = self.evaluations.iter_mut().find(waiting) else {
+        if self.running != Some(id) {
             return false;
-        };
-        evaluation.output = output.into();
-        evaluation.outcome = match (value, error) {
-            (_, Some(error)) => Outcome::Error(error.into()),
-            (Some(value), None) => Outcome::Value(value.into()),
-            (None, None) => Outcome::Value("".into()),
-        };
+        }
+        self.wrote(output, error.or(value).unwrap_or_default());
         true
     }
 
-    /// Ends the evaluation that waits, with `why`, because its answer will not come.
-    pub fn give_up(&mut self, why: &str) {
-        for evaluation in &mut self.evaluations {
-            if matches!(evaluation.outcome, Outcome::Running { .. }) {
-                evaluation.outcome = Outcome::Error(why.to_string().into());
-            }
+    /// Drops whole lines from the top once the text above the prompt is past its size.
+    fn trim(&mut self) {
+        if self.frozen.len() > KEPT {
+            let from = self.frozen.len() - KEPT / 2;
+            let cut = self.frozen[..from].rfind('\n').map_or(0, |at| at + 1);
+            let cut = (0..=cut).rev().find(|&at| self.frozen.is_char_boundary(at));
+            self.frozen.drain(..cut.unwrap_or(0));
         }
     }
 
-    /// The input one step back from `typed`, or `None` at the oldest.
-    pub fn older(&mut self, typed: &str) -> Option<&str> {
+    /// Empties the buffer down to the prompt, or to nothing while an evaluation runs.
+    pub fn clear(&mut self) {
+        self.frozen = match self.running {
+            Some(_) => String::new(),
+            None => prompt(self.lang).to_string(),
+        };
+    }
+
+    /// Changes the language of the next input, and the prompt that waits for it.
+    pub fn set_lang(&mut self, lang: Lang) {
+        if self.running.is_none()
+            && let Some(above) = self.frozen.strip_suffix(prompt(self.lang))
+        {
+            self.frozen = format!("{above}{}", prompt(lang));
+        }
+        self.lang = lang;
+    }
+
+    /// Puts the input one step back in the box. False at the oldest.
+    pub fn older(&mut self) -> bool {
         if self.back >= self.history.len() {
-            return None;
+            return false;
         }
         if self.back == 0 {
-            self.draft = typed.to_string();
+            self.draft = std::mem::take(&mut self.input);
         }
         self.back += 1;
-        Some(&self.history[self.history.len() - self.back])
+        self.input = self.history[self.history.len() - self.back].clone();
+        true
     }
 
-    /// The input one step forward, which at the end is what was typed before Up.
-    pub fn newer(&mut self) -> Option<&str> {
+    /// Puts the input one step forward in the box, which at the end is what was typed
+    /// before Up. False when Up has not been used.
+    pub fn newer(&mut self) -> bool {
         match self.back {
-            0 => None,
-            1 => {
-                self.back = 0;
-                Some(&self.draft)
-            }
-            _ => {
-                self.back -= 1;
-                Some(&self.history[self.history.len() - self.back])
-            }
+            0 => return false,
+            1 => self.input = std::mem::take(&mut self.draft),
+            _ => self.input = self.history[self.history.len() - self.back + 1].clone(),
         }
-    }
-
-    pub fn clear(&mut self) {
-        self.evaluations
-            .retain(|e| matches!(e.outcome, Outcome::Running { .. }));
+        self.back -= 1;
+        true
     }
 }
 
 pub struct Console {
-    pub model: Model,
-    pub lang: Lang,
+    pub model: Transcript,
     /// Whether the user chose the language. Until then it follows the project's kind.
     chose_lang: bool,
-    pub input: Entity<TextareaState>,
+    pub editor: Entity<EditorState>,
+    /// Set while the console itself writes the editor's text, which is not an edit.
+    writing: bool,
+    /// The window the console is in, for a change that comes with no window at hand, as
+    /// when the node answers.
+    window: gpui::AnyWindowHandle,
     core: Arc<CoreClient>,
     runtime: Entity<RuntimePanel>,
-    scroll: ScrollHandle,
-    _input: Subscription,
+    _editor: Subscription,
+}
+
+fn language(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Elixir => "elixir",
+        Lang::Erlang => "erlang",
+    }
 }
 
 impl Console {
@@ -165,52 +219,108 @@ impl Console {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+        let model = Transcript::new(Lang::Elixir);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(language(model.lang))
+                .line_number(false)
+                .soft_wrap(true)
                 .submit_on_enter(true)
-                .placeholder("Evaluate on the node. Shift-Enter for a new line.")
+                .default_value(model.text())
         });
-        let _input = cx.subscribe_in(
-            &input,
+        let _editor = cx.subscribe_in(
+            &editor,
             window,
-            |console, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                    console.submit(window, cx);
-                }
+            |console, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => console.edited(window, cx),
+                InputEvent::PressEnter { shift: false, .. } => console.submit(window, cx),
+                _ => {}
             },
         );
         Console {
-            model: Model::default(),
-            lang: Lang::Elixir,
+            model,
             chose_lang: false,
-            input,
+            editor,
+            writing: false,
+            window: window.window_handle(),
             core,
             runtime,
-            scroll: ScrollHandle::new(),
-            _input,
+            _editor,
+        }
+    }
+
+    /// Makes the editor show the model's text, with the cursor at its end.
+    fn write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.model.text();
+        let line = text.matches('\n').count() as u32;
+        let column = text.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u32;
+        self.writing = true;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_value(text, window, cx);
+            editor.set_cursor_position(Position::new(line, column), window, cx);
+        });
+        self.writing = false;
+        cx.notify();
+    }
+
+    /// Writes the model to the editor once this update is over. It must not wait for a
+    /// frame, which a window that is covered does not draw.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        let (console, handle) = (cx.entity().downgrade(), self.window);
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = console.update(cx, |console, cx| {
+                    let focused = console.editor.read(cx).focus_handle(cx).is_focused(window);
+                    let before = window.focused(cx);
+                    console.write(window, cx);
+                    // Writing puts the cursor at the end, which focuses the editor. An
+                    // answer must not take the keyboard from the file being edited.
+                    if let (false, Some(before)) = (focused, before) {
+                        window.focus(&before, cx);
+                    }
+                });
+            });
+        });
+    }
+
+    fn edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.writing {
+            return;
+        }
+        let value = self.editor.read(cx).value().to_string();
+        if !self.model.edited(&value) {
+            self.write(window, cx);
         }
     }
 
     /// The project's language, used until the user picks one.
     pub fn project_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
-        if !self.chose_lang {
-            self.lang = lang;
-            cx.notify();
+        if !self.chose_lang && lang != self.model.lang {
+            self.model.set_lang(lang);
+            self.editor
+                .update(cx, |editor, cx| editor.set_highlighter(language(lang), cx));
+            self.changed(cx);
         }
     }
 
-    pub fn toggle_lang(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_lang(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chose_lang = true;
-        self.lang = match self.lang {
+        let lang = match self.model.lang {
             Lang::Elixir => Lang::Erlang,
             Lang::Erlang => Lang::Elixir,
         };
-        cx.notify();
+        self.set_lang(lang, window, cx);
     }
 
-    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |input, cx| input.focus(window, cx));
+    fn set_lang(&mut self, lang: Lang, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.set_lang(lang);
+        self.editor
+            .update(cx, |editor, cx| editor.set_highlighter(language(lang), cx));
+        self.write(window, cx);
+    }
+
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.write(window, cx);
     }
 
     /// The project and its node that is up, where an evaluation goes.
@@ -219,42 +329,33 @@ impl Console {
         Some((model.project.clone()?, model.up_node()?.to_string()))
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let code = self.input.read(cx).value().trim().to_string();
-        if code.is_empty() {
-            return;
+    /// Evaluates the input on the node.
+    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(code) = self.model.submit() {
+            match self.target(cx) {
+                Some((project, node)) => {
+                    let lang = self.model.lang;
+                    let id = self.core.request(|id| ToCore::Eval {
+                        id,
+                        project,
+                        node,
+                        lang,
+                        code,
+                    });
+                    self.model.sent(id);
+                }
+                None => self.model.wrote(
+                    "",
+                    "** No node is up. Start or attach one in the Runtime panel.",
+                ),
+            }
         }
-        self.evaluate(&code, cx);
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-    }
-
-    /// Sends `code` to the node and lists it.
-    pub fn evaluate(&mut self, code: &str, cx: &mut Context<Self>) {
-        let lang = self.lang;
-        let outcome = if self.model.running().is_some() {
-            Outcome::Error("An evaluation is still running. Interrupt it first.".into())
-        } else if let Some((project, node)) = self.target(cx) {
-            let code = code.to_string();
-            let id = self.core.request(|id| ToCore::Eval {
-                id,
-                project,
-                node,
-                lang,
-                code,
-            });
-            Outcome::Running { id }
-        } else {
-            Outcome::Error("No node is up. Start or attach one in the Runtime panel.".into())
-        };
-        self.model.submit(lang, code, outcome);
-        self.scroll.scroll_to_bottom();
-        cx.notify();
+        self.write(window, cx);
     }
 
     /// Ends the evaluation that is running on the node.
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
-        if let (Some(_), Some((project, node))) = (self.model.running(), self.target(cx)) {
+        if let (Some(_), Some((project, node))) = (self.model.running, self.target(cx)) {
             self.core.send(ToCore::EvalStop { project, node });
         }
     }
@@ -262,199 +363,104 @@ impl Console {
     pub fn answer(
         &mut self,
         id: u64,
-        output: String,
-        value: Option<String>,
-        error: Option<String>,
+        output: &str,
+        value: Option<&str>,
+        error: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         if self.model.answer(id, output, value, error) {
-            self.scroll.scroll_to_bottom();
-            cx.notify();
+            self.changed(cx);
         }
     }
 
-    /// The core went away or the node went down: an answer that was due will not come.
+    /// The core went away: an answer that was due will not come.
     pub fn lost(&mut self, why: &str, cx: &mut Context<Self>) {
-        self.model.give_up(why);
-        cx.notify();
+        if self.model.running.is_some() {
+            self.model.wrote("", &format!("** {why}"));
+            self.changed(cx);
+        }
     }
 
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model.clear();
-        cx.notify();
+        self.write(window, cx);
     }
 
-    /// Puts an earlier or a later input in the box, when the box holds one line.
+    /// Up or Down on a one-line input, with the cursor in it, walks the earlier inputs.
+    /// Anywhere else the key moves the cursor.
     fn recall(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.input.read(cx).value().to_string();
-        if typed.contains('\n') {
+        let in_input = self.editor.read(cx).cursor() >= self.model.frozen.len();
+        if !in_input || self.model.input.contains('\n') || self.model.running.is_some() {
             return;
         }
-        let found = match older {
-            true => self.model.older(&typed),
+        let moved = match older {
+            true => self.model.older(),
             false => self.model.newer(),
-        }
-        .map(str::to_string);
-        if let Some(text) = found {
-            self.input
-                .update(cx, |input, cx| input.set_value(text, window, cx));
+        };
+        if moved {
+            self.write(window, cx);
         }
         cx.stop_propagation();
     }
 }
 
-fn prompt(lang: Lang) -> &'static str {
-    match lang {
-        Lang::Elixir => "iex>",
-        Lang::Erlang => "erl>",
-    }
-}
-
-/// `text` as a Markdown code block in `lang`, with a fence no run of backticks in the text
-/// can close.
-pub fn fenced(lang: &str, text: &str) -> String {
-    let longest = text
-        .split(|c| c != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or_default();
-    let fence = "`".repeat(longest.max(2) + 1);
-    format!("{fence}{lang}\n{text}\n{fence}")
-}
-
 impl Render for Console {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let running = self.model.running().is_some();
-        let mono = theme.mono_font_family.clone();
-        // A result is a line or two, so its block is tight and has no frame.
-        let compact = TextViewStyle::default().code_block(
-            div()
-                .px_2()
-                .py_1()
-                .border_0()
-                .rounded(px(4.))
-                .text_size(px(12.))
-                .style()
-                .clone(),
-        );
-        let rows = self.model.evaluations.iter().enumerate().map(|(i, e)| {
-            let block = |part: &'static str, lang: &str, text: &str| {
-                TextView::markdown((part, i), fenced(lang, text))
-                    .style(compact.clone())
-                    .selectable(true)
-            };
-            let code_lang = match e.lang {
-                Lang::Elixir => "elixir",
-                Lang::Erlang => "erlang",
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .font_family(mono.clone())
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(theme.muted_foreground)
-                                .child(prompt(e.lang)),
-                        )
-                        .child(div().min_w_0().child(e.code.clone())),
-                )
-                .when(!e.output.is_empty(), |d| {
-                    d.child(block("console-output", "", e.output.trim_end()))
-                })
-                .map(|d| match &e.outcome {
-                    Outcome::Running { .. } => {
-                        d.child(div().text_color(theme.muted_foreground).child("Running…"))
-                    }
-                    Outcome::Value(value) => d.child(block("console-value", code_lang, value)),
-                    Outcome::Error(error) => d.child(
-                        div()
-                            .pl_2()
-                            .border_l_2()
-                            .border_color(theme.danger)
-                            .child(block("console-error", "", error)),
-                    ),
-                })
-        });
-        let empty = self.model.evaluations.is_empty().then(|| {
-            div()
-                .text_color(theme.muted_foreground)
-                .child("Nothing evaluated yet. The node keeps what you bind here until it stops.")
-        });
+        let running = self.model.running.is_some();
         let chip = |id: &'static str, label: &'static str, tip: &'static str| {
             div()
                 .id(id)
-                .flex_shrink_0()
                 .px_2()
-                .py(px(2.))
+                .py(px(1.))
                 .rounded(px(5.))
                 .border_1()
                 .border_color(theme.border)
+                .bg(theme.background)
                 .text_color(theme.muted_foreground)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.secondary))
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                 .child(label)
         };
-        let lang = match self.lang {
+        let lang = match self.model.lang {
             Lang::Elixir => "Elixir",
             Lang::Erlang => "Erlang",
         };
         div()
             .size_full()
             .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .pb_1()
+            .relative()
             .text_xs()
-            .child(
-                div()
-                    .id("console-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(empty)
-                    .children(rows),
+            // The editor takes the arrow keys as actions, before any key listener.
+            .capture_action(
+                cx.listener(|console, _: &MoveUp, window, cx| console.recall(true, window, cx)),
             )
+            .capture_action(
+                cx.listener(|console, _: &MoveDown, window, cx| console.recall(false, window, cx)),
+            )
+            .capture_key_down(
+                cx.listener(|console, event: &gpui::KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    let (ctrl, cmd) = (key.modifiers.control, key.modifiers.platform);
+                    match key.key.as_str() {
+                        "c" if ctrl => console.interrupt(cx),
+                        "l" if ctrl => console.clear(window, cx),
+                        "k" if cmd => console.clear(window, cx),
+                        "enter" if cmd => console.submit(window, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(Editor::new(&self.editor).h_full())
             .child(
                 div()
+                    .absolute()
+                    .top_0()
+                    .right_3()
                     .flex()
-                    .items_end()
                     .gap_1()
-                    // The input takes the arrow keys as actions, before any key listener.
-                    // On one line they walk the inputs. On several they move the cursor.
-                    .capture_action(cx.listener(|console, _: &MoveUp, window, cx| {
-                        console.recall(true, window, cx)
-                    }))
-                    .capture_action(cx.listener(|console, _: &MoveDown, window, cx| {
-                        console.recall(false, window, cx)
-                    }))
-                    .capture_key_down(cx.listener(|console, event: &gpui::KeyDownEvent, _, cx| {
-                        let key = &event.keystroke;
-                        match key.key.as_str() {
-                            "c" if key.modifiers.control => console.interrupt(cx),
-                            "l" if key.modifiers.control => console.clear(cx),
-                            _ => return,
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        chip("console-lang", lang, "Switch between Elixir and Erlang")
-                            .on_click(cx.listener(|console, _, _, cx| console.toggle_lang(cx))),
-                    )
-                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.input)))
                     .when(running, |d| {
                         d.child(
                             chip(
@@ -466,8 +472,14 @@ impl Render for Console {
                         )
                     })
                     .child(
-                        chip("console-clear", "Clear", "Clear the list (⌃L)")
-                            .on_click(cx.listener(|console, _, _, cx| console.clear(cx))),
+                        chip("console-lang", lang, "Switch between Elixir and Erlang").on_click(
+                            cx.listener(|console, _, window, cx| console.toggle_lang(window, cx)),
+                        ),
+                    )
+                    .child(
+                        chip("console-clear", "Clear", "Clear the Console (⌃L)").on_click(
+                            cx.listener(|console, _, window, cx| console.clear(window, cx)),
+                        ),
                     ),
             )
     }
@@ -477,64 +489,103 @@ impl Render for Console {
 mod tests {
     use super::*;
 
-    fn value(text: &str) -> Outcome {
-        Outcome::Value(text.to_string().into())
+    fn typed(t: &mut Transcript, input: &str) {
+        let value = format!("{}{input}", t.frozen);
+        assert!(t.edited(&value));
     }
 
     #[test]
-    fn an_answer_fills_the_evaluation_that_waits_for_it() {
-        let mut model = Model::default();
-        model.submit(Lang::Elixir, "1 + 1", Outcome::Running { id: 7 });
-        assert_eq!(model.running(), Some(7));
-        assert!(!model.answer(8, "".into(), Some("3".into()), None));
-        assert!(model.answer(7, "hi\n".into(), Some("2".into()), None));
-        assert_eq!(model.running(), None);
-        assert_eq!(model.evaluations[0].outcome, value("2"));
-        assert_eq!(model.evaluations[0].output, "hi\n");
+    fn an_input_and_its_answer_go_above_a_new_prompt() {
+        let mut t = Transcript::new(Lang::Elixir);
+        assert_eq!(t.text(), "iex> ");
+        typed(&mut t, "IO.puts(1); 2");
+        assert_eq!(t.submit().as_deref(), Some("IO.puts(1); 2"));
+        t.sent(7);
+        assert_eq!(t.text(), "iex> IO.puts(1); 2\n");
+        assert!(!t.answer(8, "", Some("x"), None));
+        assert!(t.answer(7, "1\n", Some("2"), None));
+        assert_eq!(t.text(), "iex> IO.puts(1); 2\n1\n2\niex> ");
 
-        model.submit(Lang::Erlang, "1 / 0", Outcome::Running { id: 9 });
-        assert!(model.answer(9, "".into(), None, Some("badarith".into())));
-        assert_eq!(
-            model.evaluations[1].outcome,
-            Outcome::Error("badarith".into())
+        typed(&mut t, "1 / 0");
+        t.submit();
+        t.sent(9);
+        assert!(t.answer(9, "partial", None, Some("** (ArithmeticError) bad")));
+        assert!(
+            t.text()
+                .ends_with("iex> 1 / 0\npartial\n** (ArithmeticError) bad\niex> ")
         );
+    }
+
+    #[test]
+    fn only_the_text_after_the_prompt_can_change() {
+        let mut t = Transcript::new(Lang::Elixir);
+        typed(&mut t, "1");
+        t.submit();
+        t.sent(1);
+        // Nothing can be typed while the evaluation runs.
+        assert!(!t.edited("iex> 1\nx"));
+        t.answer(1, "", Some("1"), None);
+        assert!(t.edited("iex> 1\n1\niex> ab"));
+        assert_eq!(t.input, "ab");
+        // An edit that reaches above the prompt is refused and the input stays.
+        assert!(!t.edited("iex> 9\n1\niex> ab"));
+        assert!(!t.edited("iex> 1\n1\niex>"));
+        assert_eq!(t.text(), "iex> 1\n1\niex> ab");
+    }
+
+    #[test]
+    fn an_empty_input_gives_a_new_prompt_and_is_not_sent() {
+        let mut t = Transcript::new(Lang::Erlang);
+        typed(&mut t, "  ");
+        assert_eq!(t.submit(), None);
+        assert_eq!(t.text(), "erl>   \nerl> ");
+        assert_eq!(t.running, None);
     }
 
     #[test]
     fn up_and_down_walk_the_inputs_and_come_back_to_what_was_typed() {
-        let mut model = Model::default();
-        for code in ["a", "b", "b", "c"] {
-            model.submit(Lang::Elixir, code, value(""));
+        let mut t = Transcript::new(Lang::Elixir);
+        for (id, code) in ["a", "b", "b", "c"].into_iter().enumerate() {
+            typed(&mut t, code);
+            t.submit();
+            t.sent(id as u64);
+            t.answer(id as u64, "", Some(""), None);
         }
-        assert_eq!(model.older("dra"), Some("c"));
-        assert_eq!(model.older("c"), Some("b"));
-        assert_eq!(model.older("b"), Some("a"));
-        assert_eq!(model.older("a"), None);
-        assert_eq!(model.newer(), Some("b"));
-        assert_eq!(model.newer(), Some("c"));
-        assert_eq!(model.newer(), Some("dra"));
-        assert_eq!(model.newer(), None);
+        typed(&mut t, "dra");
+        let mut seen = Vec::new();
+        while t.older() {
+            seen.push(t.input.clone());
+        }
+        assert_eq!(seen, ["c", "b", "a"]);
+        assert!(t.newer() && t.input == "b");
+        assert!(t.newer() && t.input == "c");
+        assert!(t.newer() && t.input == "dra");
+        assert!(!t.newer());
     }
 
     #[test]
-    fn a_lost_node_ends_the_wait_and_clear_keeps_what_runs() {
-        let mut model = Model::default();
-        model.submit(Lang::Elixir, "1", value("1"));
-        model.submit(Lang::Elixir, "receive do end", Outcome::Running { id: 3 });
-        model.clear();
-        assert_eq!(model.evaluations.len(), 1);
-        model.give_up("The node went down");
-        assert_eq!(model.running(), None);
-        assert_eq!(
-            model.evaluations[0].outcome,
-            Outcome::Error("The node went down".into())
-        );
+    fn the_prompt_follows_the_language_and_clear_keeps_only_the_prompt() {
+        let mut t = Transcript::new(Lang::Elixir);
+        typed(&mut t, "x");
+        t.set_lang(Lang::Erlang);
+        assert_eq!(t.text(), "erl> x");
+        t.submit();
+        t.sent(1);
+        t.clear();
+        assert_eq!(t.text(), "");
+        t.answer(1, "", Some("1"), None);
+        assert_eq!(t.text(), "1\nerl> ");
+        t.clear();
+        assert_eq!(t.text(), "erl> ");
     }
 
     #[test]
-    fn a_fence_outlasts_the_backticks_in_its_text() {
-        assert_eq!(fenced("", "a"), "```\na\n```");
-        assert_eq!(fenced("text", "a"), "```text\na\n```");
-        assert_eq!(fenced("text", "a ``` b"), "````text\na ``` b\n````");
+    fn old_lines_drop_off_the_top_of_a_long_buffer() {
+        let mut t = Transcript::new(Lang::Elixir);
+        t.sent(1);
+        let output = "line é\n".repeat(KEPT / 6);
+        t.answer(1, &output, Some("done"), None);
+        assert!(t.frozen.len() <= KEPT / 2 + 20);
+        assert!(t.frozen.starts_with("line é\n") && t.frozen.ends_with("done\niex> "));
     }
 }

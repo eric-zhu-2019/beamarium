@@ -99,8 +99,8 @@ pub fn available(target: Target, ws: &Workspace, cx: &App) -> bool {
         Target::ShowDocs => ws.editor.read(cx).active_path().is_some(),
         Target::DocsPanel | Target::DocsFollow | Target::DocsWindow => true,
         Target::Console | Target::Problems | Target::ConsoleLang => true,
-        Target::ConsoleClear => !ws.console.read(cx).model.evaluations.is_empty(),
-        Target::ConsoleStop => ws.console.read(cx).model.running().is_some(),
+        Target::ConsoleClear => true,
+        Target::ConsoleStop => ws.console.read(cx).model.running.is_some(),
         Target::DocsBack => ws.docs.read(cx).model.history() > 0,
     }
 }
@@ -123,9 +123,9 @@ fn run(target: Target, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App
         Target::Problems => {
             return ws.update(cx, |ws, cx| ws.show_bottom(BottomTab::Problems, cx));
         }
-        Target::ConsoleClear => return console.update(cx, |c, cx| c.clear(cx)),
+        Target::ConsoleClear => return console.update(cx, |c, cx| c.clear(window, cx)),
         Target::ConsoleStop => return console.update(cx, |c, cx| c.interrupt(cx)),
-        Target::ConsoleLang => return console.update(cx, |c, cx| c.toggle_lang(cx)),
+        Target::ConsoleLang => return console.update(cx, |c, cx| c.toggle_lang(window, cx)),
         Target::DocsWindow => {
             return ws.update(cx, |ws, cx| ws.toggle_docs_window(window, cx));
         }

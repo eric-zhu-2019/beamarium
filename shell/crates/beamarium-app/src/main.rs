@@ -360,8 +360,9 @@ impl Workspace {
                 error,
                 ..
             }) => {
-                self.console
-                    .update(cx, |c, cx| c.answer(id, output, value, error, cx));
+                self.console.update(cx, |c, cx| {
+                    c.answer(id, &output, value.as_deref(), error.as_deref(), cx)
+                });
                 return;
             }
             CoreUpdate::Runtime(msg) => {
