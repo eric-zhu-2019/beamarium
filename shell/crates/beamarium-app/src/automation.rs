@@ -644,6 +644,7 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                 }),
             })
         }
+        "window" => json!(ws.window_state(cx)),
         "palette" => match &ws.palette {
             Some(palette) => {
                 let palette = palette.read(cx);

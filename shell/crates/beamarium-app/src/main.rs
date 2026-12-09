@@ -14,6 +14,7 @@ mod servers_view;
 mod settings_view;
 mod shortcuts;
 mod tree;
+mod window_state;
 
 use gpui::StatefulInteractiveElement as _;
 use gpui::prelude::FluentBuilder as _;
@@ -140,6 +141,14 @@ pub struct Workspace {
     pub docs: Entity<docs::DocsPanel>,
     /// How big the panes around the editor are.
     pub sizes: pane_sizes::Sizes,
+    /// The main window's bounds when they last changed. It outlives the window, so the
+    /// quit that follows a close can still save it.
+    pub bounds: WindowBounds,
+    /// How much taller the main window's frame is than its content: the title bar. A frame
+    /// is what gpui reports, and the content's size is what it takes to open a window.
+    chrome: Pixels,
+    /// How wide the docs window was when it was last open.
+    pub docs_width: f32,
     /// The pane whose edge is being dragged.
     resizing: Option<pane_sizes::Drag>,
     /// Which panel the right-hand pane shows.
@@ -154,6 +163,9 @@ pub struct Workspace {
     /// Keeps the file tree on the editor's active file.
     _active_file: gpui::Subscription,
 }
+
+/// How tall the status bar is.
+const STATUS: f32 = 26.;
 
 /// How wide the strip on a pane's edge is that a drag takes hold of.
 const GRIP: f32 = 5.;
@@ -521,8 +533,9 @@ impl Workspace {
     /// Shows `pane` on the right. Choosing Docs brings the panel back from its window.
     pub fn show_right(&mut self, pane: RightPane, cx: &mut Context<Self>) {
         if pane == RightPane::Docs
-            && let Some((window, _)) = self.docs_window.take()
+            && let Some((window, view)) = self.docs_window.take()
         {
+            self.keep_docs_width(&view, cx);
             let _ = window.update(cx, |_, window, _| {
                 docs_window::DocsWindow::let_go(window);
                 window.remove_window()
@@ -548,7 +561,13 @@ impl Workspace {
         if self.docs_window.is_some() {
             return self.show_right(RightPane::Docs, cx);
         }
-        let opened = docs_window::DocsWindow::open(self.docs.clone(), cx.entity(), window, cx);
+        let opened = docs_window::DocsWindow::open(
+            self.docs.clone(),
+            cx.entity(),
+            self.docs_width,
+            window,
+            cx,
+        );
         if opened.is_some() {
             self.docs_window = opened;
             self.right = RightPane::Runtime;
@@ -558,12 +577,50 @@ impl Workspace {
 
     /// The user closed the docs window: the panel is off screen until it is asked for.
     pub fn docs_window_closed(&mut self, cx: &mut Context<Self>) {
-        self.docs_window = None;
+        if let Some((_, view)) = self.docs_window.take() {
+            self.keep_docs_width(&view, cx);
+        }
         self.sync_docs(cx);
+    }
+
+    fn keep_docs_width(&mut self, view: &Entity<docs_window::DocsWindow>, cx: &App) {
+        if let Some(frame) = view.read(cx).last {
+            self.docs_width = frame.width as f32;
+        }
+    }
+
+    /// What the next launch needs to open as this one closed.
+    pub fn window_state(&self, cx: &App) -> window_state::WindowState {
+        let (mode, frame) = match self.bounds {
+            WindowBounds::Windowed(b) => (window_state::Mode::Windowed, b),
+            WindowBounds::Maximized(b) => (window_state::Mode::Maximized, b),
+            WindowBounds::Fullscreen(b) => (window_state::Mode::Fullscreen, b),
+        };
+        let docs_width = match &self.docs_window {
+            Some((_, view)) => view.read(cx).last.map(|f| f.width as f32),
+            None => None,
+        };
+        window_state::WindowState {
+            main: Some(window_state::Rect {
+                x: frame.origin.x.into(),
+                y: frame.origin.y.into(),
+                width: frame.size.width.into(),
+                height: (frame.size.height - self.chrome).into(),
+            }),
+            mode,
+            panes: self.sizes,
+            docs_tab: self.right == RightPane::Docs,
+            docs_window: self.docs_window.is_some(),
+            docs_width: Some(docs_width.unwrap_or(self.docs_width)),
+        }
     }
 
     /// The main window moved or changed size, so a stuck docs window goes with it.
     fn main_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bounds = window.window_bounds();
+        if !window.is_fullscreen() {
+            self.chrome = chrome_of(window);
+        }
         let (Some((handle, view)), Some(frame)) = (
             self.docs_window.clone(),
             docs_window::DocsWindow::frame(window),
@@ -574,6 +631,11 @@ impl Workspace {
             view.update(cx, |view, cx| view.main_changed(frame, window, cx))
         });
     }
+}
+
+/// How much taller `window`'s frame is than its content.
+fn chrome_of(window: &Window) -> Pixels {
+    window.bounds().size.height - window.viewport_size().height
 }
 
 /// A client's host: the server item's, plus a way for diagnostics to reach the UI.
@@ -668,6 +730,10 @@ impl Render for Workspace {
                 .child(text)
         };
         let entity = cx.entity();
+        let all = window.viewport_size();
+        let sizes = self
+            .sizes
+            .fitted(all.width.into(), f32::from(all.height) - STATUS);
         // A strip on a pane's inner edge. A drag on it changes the pane's size.
         let grip = |pane: Pane| {
             let strip = div().id(("pane-grip", pane as usize)).absolute().occlude();
@@ -688,6 +754,9 @@ impl Render for Workspace {
                 MouseButton::Left,
                 cx.listener(move |ws, down: &MouseDownEvent, _, cx| {
                     let at = down.position;
+                    // A drag starts from the size on screen, which a small window may
+                    // have made less than the size kept.
+                    ws.sizes = sizes;
                     ws.resizing = Some(ws.sizes.grab(pane, at.x.into(), at.y.into()));
                     cx.stop_propagation();
                     cx.notify();
@@ -697,7 +766,7 @@ impl Render for Workspace {
 
         let tree = self
             .region("tree")
-            .w(px(self.sizes.tree))
+            .w(px(sizes.tree))
             .flex_shrink_0()
             .bg(theme.sidebar)
             .border_r_1()
@@ -731,7 +800,7 @@ impl Render for Workspace {
             .children(toast);
         let runtime = self
             .region("runtime")
-            .w(px(self.sizes.right))
+            .w(px(sizes.right))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -753,7 +822,7 @@ impl Render for Workspace {
             .child(grip(Pane::Right));
         let bottom = self
             .region("bottom")
-            .h(px(self.sizes.bottom))
+            .h(px(sizes.bottom))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -780,7 +849,7 @@ impl Render for Workspace {
         });
         let status = self
             .region("status")
-            .h(px(26.))
+            .h(px(STATUS))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -812,7 +881,7 @@ impl Render for Workspace {
                         at.x.into(),
                         at.y.into(),
                         all.width.into(),
-                        all.height.into(),
+                        f32::from(all.height) - STATUS,
                     );
                 }
                 cx.notify();
@@ -965,12 +1034,42 @@ fn main() {
             .map(Rc::new);
             let folder = args.folder.clone();
 
-            let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+            let state_path = data_dir.join("window.json");
+            let saved = window_state::WindowState::load(&state_path);
+            let displays: Vec<_> = cx
+                .displays()
+                .iter()
+                .map(|d| {
+                    let b = d.bounds();
+                    window_state::Rect {
+                        x: b.origin.x.into(),
+                        y: b.origin.y.into(),
+                        width: b.size.width.into(),
+                        height: b.size.height.into(),
+                    }
+                })
+                .collect();
+            let bounds = match saved.frame_on(&displays) {
+                Some(f) => {
+                    let frame = Bounds::new(
+                        gpui::point(px(f.x), px(f.y)),
+                        size(px(f.width), px(f.height)),
+                    );
+                    match saved.mode {
+                        window_state::Mode::Windowed => WindowBounds::Windowed(frame),
+                        window_state::Mode::Maximized => WindowBounds::Maximized(frame),
+                        window_state::Mode::Fullscreen => WindowBounds::Fullscreen(frame),
+                    }
+                }
+                None => {
+                    WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(800.)), cx))
+                }
+            };
             let mut workspace = None;
             let window = cx
                 .open_window(
                     WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_bounds: Some(bounds),
                         window_min_size: Some(size(px(720.), px(480.))),
                         titlebar: Some(TitlebarOptions {
                             title: Some(title),
@@ -1045,7 +1144,10 @@ fn main() {
                             palette: None,
                             docs,
                             right: RightPane::Runtime,
-                            sizes: Default::default(),
+                            sizes: saved.panes,
+                            bounds: window.window_bounds(),
+                            chrome: chrome_of(window),
+                            docs_width: saved.docs_width.unwrap_or(docs_window::WIDTH),
                             resizing: None,
                             docs_window: None,
                             settings_shortcuts: None,
@@ -1084,6 +1186,16 @@ fn main() {
                 }
             })
             .detach();
+            let (docs_tab, docs_floats) = (saved.docs_tab, saved.docs_window);
+            let _ = window.update(cx, |_, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    if docs_floats {
+                        ws.toggle_docs_window(window, cx);
+                    } else if docs_tab {
+                        ws.show_right(RightPane::Docs, cx);
+                    }
+                })
+            });
             let editor = workspace.read(cx).editor.clone();
             let _ = window.update(cx, |_, window, cx| {
                 appearance::sync_window(window, cx);
@@ -1133,6 +1245,9 @@ fn main() {
             let ws = workspace.clone();
             let mut holder = Some(holder);
             cx.on_app_quit(move |cx| {
+                if let Err(e) = ws.read(cx).window_state(cx).save(&state_path) {
+                    eprintln!("beamarium: could not save the window state: {e}");
+                }
                 // A launch from here on opens its own window.
                 drop(holder.take());
                 quit_core.shutdown();

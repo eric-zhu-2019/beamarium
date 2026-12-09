@@ -24,7 +24,8 @@ const SNAP: f64 = 32.;
 /// How long a moved docs window must rest before it sticks or lets go, so a drag that
 /// passes the edge does not stop there.
 const SETTLE: Duration = Duration::from_millis(250);
-const WIDTH: f64 = 380.;
+/// How wide the docs window opens the first time.
+pub const WIDTH: f32 = 380.;
 
 /// A window's frame in AppKit's screen coordinates, whose origin is the bottom left.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,6 +72,7 @@ impl DocsWindow {
     pub fn open(
         docs: Entity<DocsPanel>,
         workspace: Entity<Workspace>,
+        width: f32,
         main: &mut Window,
         cx: &mut App,
     ) -> Option<(AnyWindowHandle, Entity<DocsWindow>)> {
@@ -81,7 +83,7 @@ impl DocsWindow {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(WIDTH as f32), px(main_frame.height as f32)),
+                size(px(width), px(main_frame.height as f32)),
                 cx,
             ))),
             window_min_size: Some(size(px(260.), px(200.))),
@@ -116,7 +118,7 @@ impl DocsWindow {
             .update(cx, |_, window, _| appkit::of(window))
             .ok()??;
         appkit::later(cx, move || {
-            appkit::set_frame(&own, beside(main_frame, WIDTH));
+            appkit::set_frame(&own, beside(main_frame, f64::from(width)));
             appkit::hold(&main_window, &own);
         });
         Some((handle.into(), view?))

@@ -11,16 +11,9 @@ pub enum Pane {
     Bottom,
 }
 
-impl Pane {
-    /// The smallest and the largest size a drag gives the pane, in points.
-    fn limits(self) -> (f32, f32) {
-        match self {
-            Pane::Tree => (140., 520.),
-            Pane::Right => (220., 900.),
-            Pane::Bottom => (80., 600.),
-        }
-    }
-}
+/// The least a drag leaves of a pane, and of the editor: enough to see the pane's edge and
+/// take hold of it again.
+const LEAST: f32 = 40.;
 
 /// A drag in progress: the pane, its size when the drag began, and where the pointer was
 /// then, along the axis the pane grows on.
@@ -31,7 +24,8 @@ pub struct Drag {
     from: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Sizes {
     pub tree: f32,
     pub right: f32,
@@ -68,23 +62,32 @@ impl Sizes {
     }
 
     /// Moves the dragged edge to the pointer at `x`, `y`, in a window `width` by `height`.
-    /// A pane never takes more than the window less `KEEP` for the editor.
     pub fn drag(&mut self, drag: Drag, x: f32, y: f32, width: f32, height: f32) {
-        /// What a drag leaves for the editor, along the axis dragged.
-        const KEEP: f32 = 200.;
+        let now = self.fitted(width, height);
         let (moved, room) = match drag.pane {
             // The tree grows as the pointer moves right. The others grow as it moves
             // left or up.
-            Pane::Tree => (x - drag.from, width - self.right),
-            Pane::Right => (drag.from - x, width - self.tree),
+            Pane::Tree => (x - drag.from, width - now.right),
+            Pane::Right => (drag.from - x, width - now.tree),
             Pane::Bottom => (drag.from - y, height),
         };
-        let (least, most) = drag.pane.limits();
-        let size = (drag.size + moved).min(room - KEEP).min(most).max(least);
+        let size = (drag.size + moved).min(room - LEAST).max(LEAST);
         match drag.pane {
             Pane::Tree => self.tree = size,
             Pane::Right => self.right = size,
             Pane::Bottom => self.bottom = size,
+        }
+    }
+
+    /// The sizes to draw in a window `width` by `height`: these, made smaller where the
+    /// window has become too small for them. The right-hand pane gives way before the tree.
+    pub fn fitted(&self, width: f32, height: f32) -> Sizes {
+        let within = |size: f32, room: f32| size.min(room - LEAST).max(LEAST);
+        let tree = within(self.tree, width - LEAST);
+        Sizes {
+            tree,
+            right: within(self.right, width - tree),
+            bottom: within(self.bottom, height),
         }
     }
 }
@@ -108,15 +111,30 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_keeps_a_least_size_and_leaves_room_for_the_editor() {
+    fn a_pane_keeps_a_least_size_and_leaves_the_editor_one() {
         let mut sizes = Sizes::default();
         let right = sizes.grab(Pane::Right, 900., 0.);
         sizes.drag(right, 1190., 0., 1200., 800.);
-        assert_eq!(sizes.right, 220.);
+        assert_eq!(sizes.right, 40.);
         sizes.drag(right, 10., 0., 1200., 800.);
-        assert_eq!(sizes.right, 1200. - 220. - 200.);
+        assert_eq!(sizes.right, 1200. - 220. - 40.);
         let bottom = sizes.grab(Pane::Bottom, 0., 600.);
-        sizes.drag(bottom, 0., 0., 1200., 500.);
-        assert_eq!(sizes.bottom, 300.);
+        sizes.drag(bottom, 0., 0., 1200., 800.);
+        assert_eq!(sizes.bottom, 760.);
+    }
+
+    #[test]
+    fn sizes_from_a_bigger_window_fit_a_smaller_one() {
+        let sizes = Sizes {
+            tree: 400.,
+            right: 1500.,
+            bottom: 900.,
+        };
+        let fitted = sizes.fitted(1000., 600.);
+        assert_eq!(
+            (fitted.tree, fitted.right, fitted.bottom),
+            (400., 560., 560.)
+        );
+        assert_eq!(sizes.fitted(3000., 2000.), sizes);
     }
 }
