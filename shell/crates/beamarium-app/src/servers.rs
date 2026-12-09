@@ -221,9 +221,12 @@ impl Item {
         match &self.status {
             Status::UpdateReady { .. } => &[Button::RestartToUpdate],
             Status::Offline | Status::Stalled { .. } | Status::Failed => &[Button::Retry],
-            Status::NoOtp | Status::NeedsBinary | Status::Bad { .. } | Status::Unavailable(_) => {
-                &[Button::ChooseBinary]
+            // A "Use my own" answer, or a chosen binary that is gone, can still be undone
+            // here, so turning down the first download is never final.
+            Status::NeedsBinary | Status::Unavailable(Unavailable::NotFound(_)) => {
+                &[Button::Download, Button::ChooseBinary]
             }
+            Status::NoOtp | Status::Bad { .. } | Status::Unavailable(_) => &[Button::ChooseBinary],
             _ => &[],
         }
     }
@@ -1095,6 +1098,17 @@ mod tests {
                 version: v("0.2.4")
             })
             .is_empty()
+        );
+        // Turning down the first download leaves a way back to it.
+        assert_eq!(
+            buttons(Status::NeedsBinary),
+            [Button::Download, Button::ChooseBinary]
+        );
+        assert_eq!(
+            buttons(Status::Unavailable(Unavailable::NotFound(
+                "/gone/elp".into()
+            ))),
+            [Button::Download, Button::ChooseBinary]
         );
     }
 
