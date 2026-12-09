@@ -73,6 +73,23 @@ pub enum ToCore {
         line: u32,
         column: u32,
     },
+    /// Builds `project` now, as a save does. The answers are `build` and `reload`.
+    BuildProject {
+        project: PathBuf,
+    },
+    /// Runs the unit tests of `project`: all of them, those of `file`, or the one at `line`
+    /// of `file`, counted from 1. The answers are `test_output`, then one `tested`. A new
+    /// run of a project ends the one before it.
+    Test {
+        id: u64,
+        project: PathBuf,
+        file: Option<PathBuf>,
+        line: Option<u32>,
+    },
+    /// Ends the test run of `project`, which then answers `tested` with an error.
+    TestStop {
+        project: PathBuf,
+    },
     /// Ends the evaluation running in `node`'s REPL, which then answers with an error.
     EvalStop {
         project: PathBuf,
@@ -170,6 +187,20 @@ pub enum ToShell {
         name: String,
         once: String,
         full: String,
+        error: Option<String>,
+    },
+    /// More output of test run `id`, in whole lines and without colour codes.
+    TestOutput {
+        id: u64,
+        text: String,
+    },
+    /// Test run `id` ended. `status` is the test tool's exit status, 0 when every test
+    /// passed. `error` says why there is none: the run was stopped or could not start.
+    Tested {
+        id: u64,
+        project: PathBuf,
+        status: Option<i32>,
+        ms: u64,
         error: Option<String>,
     },
     /// The first message of subscription `sub`. `cost_us` is the poll's time on the node.

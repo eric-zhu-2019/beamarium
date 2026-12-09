@@ -17,6 +17,7 @@ mod runtime;
 mod servers_view;
 mod settings_view;
 mod shortcuts;
+mod test_runs;
 mod tree;
 mod window_state;
 
@@ -166,6 +167,9 @@ pub struct Workspace {
     /// The pane whose edge is being dragged.
     resizing: Option<pane_sizes::Drag>,
     pub console: Entity<console::Console>,
+    pub tests: Entity<test_runs::TestsPanel>,
+    /// The user asked for the build that runs, so its errors bring up the Problems tab.
+    asked_build: bool,
     /// Which panel the bottom pane shows.
     pub bottom: BottomTab,
     /// Which panel the right-hand pane shows.
@@ -421,6 +425,14 @@ impl Workspace {
                         pane.build_diagnostics(&project, saved.as_ref(), diagnostics, cx)
                     });
                 }
+                match build {
+                    BuildState::Running => {}
+                    BuildState::Failed { .. } if self.asked_build => {
+                        self.asked_build = false;
+                        self.show_bottom(BottomTab::Problems, cx);
+                    }
+                    _ => self.asked_build = false,
+                }
                 self.hotload.build(project, &build);
                 return;
             }
@@ -472,6 +484,23 @@ impl Workspace {
                 self.docs.update(cx, |docs, cx| {
                     docs.expanded(id, &name, &once, &full, error.as_deref(), cx)
                 });
+                return;
+            }
+            CoreUpdate::Runtime(ToShell::TestOutput { id, text }) => {
+                self.tests
+                    .update(cx, |tests, cx| tests.output(id, &text, cx));
+                return;
+            }
+            CoreUpdate::Runtime(ToShell::Tested {
+                id,
+                status,
+                ms,
+                error,
+                ..
+            }) => {
+                self.tests
+                    .update(cx, |tests, cx| tests.ended(id, status, ms, error, cx));
+                cx.notify();
                 return;
             }
             CoreUpdate::Runtime(msg) => {
@@ -570,6 +599,128 @@ impl Workspace {
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hotload.perf.pressed(Instant::now());
         self.editor.update(cx, |pane, cx| pane.save(window, cx))
+    }
+
+    /// The project that `path` is in, the innermost when projects nest.
+    fn project_of(&self, path: &Path) -> Option<PathBuf> {
+        self.projects
+            .iter()
+            .flatten()
+            .filter(|p| path.starts_with(&p.path))
+            .max_by_key(|p| p.path.components().count())
+            .map(|p| p.path.clone())
+    }
+
+    /// The project a command acts on: the one of the file in the editor, or else the first.
+    fn command_project(&self, cx: &App) -> Option<PathBuf> {
+        let active = self.editor.read(cx).active_path().map(Path::to_path_buf);
+        active
+            .and_then(|path| self.project_of(&path))
+            .or_else(|| Some(self.projects.iter().flatten().next()?.path.clone()))
+    }
+
+    fn say(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |pane, cx| pane.show_notice(text.to_string(), cx));
+    }
+
+    /// Evaluates code of the file in the editor on the node, with the answer in the
+    /// Console: the selection, or the cursor's line when nothing is selected, or all of
+    /// the file. An Erlang file is a module, so all of it compiles instead. With the
+    /// keyboard in the Console, this evaluates what is typed there.
+    pub fn evaluate(&mut self, file: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !file && self.console.read(cx).focused(window, cx) {
+            return self.console.update(cx, |c, cx| c.submit(window, cx));
+        }
+        let pane = self.editor.read(cx);
+        let Some((path, state)) = pane.active_path().zip(pane.active_state()) else {
+            return self.say("Open a file to evaluate code from.", cx);
+        };
+        let lang = match editor::languages::for_path(path) {
+            "elixir" => beamarium_protocol::Lang::Elixir,
+            "erlang" if file => return self.compile_file(window, cx),
+            "erlang" => beamarium_protocol::Lang::Erlang,
+            _ => return self.say("Code evaluates from Elixir and Erlang files.", cx),
+        };
+        let state = state.read(cx);
+        let text = state.text();
+        let selected = state.selected_range();
+        let code = if file {
+            text.to_string()
+        } else if !selected.is_empty() {
+            text.slice(selected).to_string()
+        } else {
+            let at = gpui_component::RopeExt::offset_to_position(text, state.cursor());
+            text.to_string()
+                .lines()
+                .nth(at.line as usize)
+                .unwrap_or_default()
+                .to_string()
+        };
+        // A line of an Erlang function body ends in the comma or semicolon that joins it to
+        // the next, which is no part of the expression.
+        let code = match lang {
+            beamarium_protocol::Lang::Erlang => code.trim().trim_end_matches([',', ';']),
+            _ => code.trim(),
+        };
+        if code.is_empty() {
+            return self.say("There is no code here to evaluate.", cx);
+        }
+        self.show_bottom(BottomTab::Console, cx);
+        let sent = self
+            .console
+            .update(cx, |c, cx| c.evaluate(code, lang, window, cx));
+        if !sent {
+            self.say(
+                "An evaluation is running. Interrupt it in the Console first.",
+                cx,
+            );
+        }
+    }
+
+    /// Saves the file in the editor, which builds its project and loads the change into
+    /// the node. Errors bring up the Problems tab.
+    pub fn compile_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.read(cx).active_path().is_none() {
+            return self.say("Open a file to compile.", cx);
+        }
+        self.asked_build = true;
+        self.save(window, cx);
+    }
+
+    /// Builds the project now. Errors bring up the Problems tab.
+    pub fn build_project(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.command_project(cx) else {
+            return self.say("This folder has no Mix or rebar3 project to build.", cx);
+        };
+        self.asked_build = true;
+        self.core.send(ToCore::BuildProject { project });
+    }
+
+    /// Runs unit tests and shows the Tests tab.
+    pub fn run_tests(&mut self, run: TestRun, cx: &mut Context<Self>) {
+        let Some(project) = self.command_project(cx) else {
+            return self.say("This folder has no Mix or rebar3 project to test.", cx);
+        };
+        let place = self.editor.read(cx).cursor_place(cx);
+        let scope = match (run, place) {
+            (TestRun::All, _) => test_runs::Scope {
+                project,
+                file: None,
+                line: None,
+            },
+            (_, None) => return self.say("Open a file to run its tests.", cx),
+            (run, Some(place)) => {
+                let at = gpui_component::RopeExt::offset_to_position(&place.text, place.offset);
+                test_runs::Scope {
+                    project,
+                    file: Some(place.path),
+                    line: (run == TestRun::Cursor).then_some(at.line + 1),
+                }
+            }
+        };
+        self.show_bottom(BottomTab::Tests, cx);
+        self.tests.update(cx, |tests, cx| tests.start(scope, cx));
     }
 
     /// Tells the core about a save, so it builds the file's project. A file outside every
@@ -671,6 +822,18 @@ pub enum RightPane {
 pub enum BottomTab {
     Console,
     Problems,
+    Tests,
+}
+
+/// Which tests a command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestRun {
+    /// All of the project's.
+    All,
+    /// Those of the file in the editor.
+    File,
+    /// The one the cursor is in.
+    Cursor,
 }
 
 impl Workspace {
@@ -871,7 +1034,11 @@ impl Render for Workspace {
         let problems_list = problems::list(&self.root, problems, self.editor.clone(), cx);
         let server_items = servers_view::status_items(self.shown_items(), cx);
         let theme = cx.theme();
-        let heading = |text: &'static str| {
+        let tests_heading: SharedString = match self.tests.read(cx).failed() {
+            0 => "Tests".into(),
+            failed => format!("Tests ({failed})").into(),
+        };
+        let heading = |text: SharedString| {
             div()
                 .px_2()
                 .py_1()
@@ -959,7 +1126,7 @@ impl Render for Workspace {
             .border_color(theme.border)
             .child(div().flex().children(
                 [("Runtime", RightPane::Runtime), ("Docs", RightPane::Docs)].map(|(name, pane)| {
-                    heading(name)
+                    heading(name.into())
                         .id(name)
                         .when(self.right == pane, |d| d.text_color(theme.foreground))
                         .on_click(cx.listener(move |ws, _, _, cx| ws.show_right(pane, cx)))
@@ -983,7 +1150,7 @@ impl Render for Workspace {
                     .flex()
                     .gap_1()
                     .child(
-                        heading("Console")
+                        heading("Console".into())
                             .id("bottom-console")
                             .when(self.bottom == BottomTab::Console, |d| {
                                 d.text_color(theme.foreground)
@@ -1002,11 +1169,22 @@ impl Render for Workspace {
                             )
                             .child(problems_heading),
                     )
-                    .children(["Tests", "Trace"].map(&heading)),
+                    .child(
+                        heading(tests_heading)
+                            .id("bottom-tests")
+                            .when(self.bottom == BottomTab::Tests, |d| {
+                                d.text_color(theme.foreground)
+                            })
+                            .on_click(
+                                cx.listener(|ws, _, _, cx| ws.show_bottom(BottomTab::Tests, cx)),
+                            ),
+                    )
+                    .child(heading("Trace".into())),
             )
             .map(|d| match self.bottom {
                 BottomTab::Console => d.child(div().flex_1().min_h_0().child(self.console.clone())),
                 BottomTab::Problems => d.child(problems_list),
+                BottomTab::Tests => d.child(div().flex_1().min_h_0().child(self.tests.clone())),
             })
             .child(grip(Pane::Bottom));
         let restart = (self.status == CoreStatus::Stopped).then(|| {
@@ -1423,6 +1601,9 @@ fn main() {
                             hotload: HotLoad::default(),
                             status: CoreStatus::Starting,
                             projects: None,
+                            tests: cx.new(|_| {
+                                test_runs::TestsPanel::new(core.clone(), editor.downgrade())
+                            }),
                             core,
                             servers,
                             clients: BTreeMap::new(),
@@ -1433,6 +1614,7 @@ fn main() {
                             shortcuts: None,
                             palette: None,
                             docs,
+                            asked_build: false,
                             console,
                             bottom: match saved.console_tab {
                                 true => BottomTab::Console,

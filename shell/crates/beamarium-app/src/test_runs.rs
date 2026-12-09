@@ -1,0 +1,540 @@
+//! The Tests tab: one run of a project's unit tests. It shows the run's state, the tests
+//! that failed, and the test tool's output as it comes. Clicking a failed test opens it.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use beamarium_app::core_client::CoreClient;
+use beamarium_lsp::lsp_types::Position;
+use beamarium_protocol::ToCore;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
+    div, px,
+};
+use gpui_component::ActiveTheme as _;
+use gpui_component::tooltip::Tooltip;
+
+use crate::editor::EditorPane;
+
+/// The output kept, counted from its end. A longer run loses its first lines.
+const KEPT: usize = 400_000;
+/// The lines of output drawn, counted from the end.
+const SHOWN: usize = 1500;
+
+/// What a run covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub project: PathBuf,
+    pub file: Option<PathBuf>,
+    /// Counted from 1.
+    pub line: Option<u32>,
+}
+
+impl Scope {
+    /// What the tab calls the run, such as `test/cart_test.exs:12`.
+    pub fn title(&self) -> String {
+        let Some(file) = &self.file else {
+            return "all tests".into();
+        };
+        let file = file.strip_prefix(&self.project).unwrap_or(file).display();
+        match self.line {
+            Some(line) => format!("{file}:{line}"),
+            None => file.to_string(),
+        }
+    }
+}
+
+/// A test that failed, and where it is when the output says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub title: String,
+    pub at: Option<(PathBuf, u32)>,
+}
+
+/// What the test tool's output says about a run.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// How many tests ran, when the output has a totals line.
+    pub tests: Option<u32>,
+    pub failed: u32,
+    pub failures: Vec<Failure>,
+}
+
+/// The number and the text of a line such as `  1) test adds (CartTest)`.
+fn numbered(line: &str) -> Option<(u32, &str)> {
+    let (number, title) = line.trim_start().split_once(") ")?;
+    Some((number.parse().ok()?, title.trim()))
+}
+
+/// The first source file and line a line of output names, such as `test/cart_test.exs:12`.
+fn place(line: &str) -> Option<(&str, u32)> {
+    line.split_whitespace().find_map(|word| {
+        let word = word.trim_start_matches(['(', '[', '%']);
+        [".exs:", ".ex:", ".erl:", ".hrl:"].iter().find_map(|ext| {
+            let at = word.find(ext)? + ext.len();
+            let digits: String = word[at..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            Some((&word[..at - 1], digits.parse().ok()?))
+        })
+    })
+}
+
+/// The count before `word` in a totals line such as `1 doctest, 3 tests, 1 failure`.
+fn total(line: &str, word: &str) -> Option<u32> {
+    line.split(", ").find_map(|part| {
+        let (count, what) = part.trim().split_once(' ')?;
+        what.starts_with(word).then(|| count.parse().ok())?
+    })
+}
+
+/// How many tests ran and passed, from ExUnit's `Result: 2/3 passed (...)` or
+/// `Result: 3 passed (...)`.
+fn result(line: &str) -> Option<(u32, u32)> {
+    let counts = line.strip_prefix("Result: ")?.split_once(" passed")?.0;
+    match counts.split_once('/') {
+        Some((passed, ran)) => Some((ran.parse().ok()?, passed.parse().ok()?)),
+        None => counts.parse().ok().map(|ran| (ran, ran)),
+    }
+}
+
+/// Reads the failed tests and the totals out of ExUnit's or EUnit's output.
+pub fn summary(output: &str, project: &Path) -> Summary {
+    let mut summary = Summary::default();
+    let mut next = 1;
+    for line in output.lines() {
+        if let Some((number, title)) = numbered(line)
+            && number == next
+        {
+            next += 1;
+            summary.failures.push(Failure {
+                title: title.to_string(),
+                at: None,
+            });
+        } else if let Some(failure) = summary.failures.last_mut()
+            && failure.at.is_none()
+            && let Some((file, line)) = place(line)
+        {
+            failure.at = Some((project.join(file), line));
+        }
+        if let Some((ran, passed)) = result(line) {
+            (summary.tests, summary.failed) = (Some(ran), ran.saturating_sub(passed));
+        } else if let Some(failed) = total(line, "failure") {
+            let ran = ["doctest", "test", "propert"]
+                .iter()
+                .filter_map(|word| total(line, word))
+                .sum();
+            (summary.tests, summary.failed) = (Some(ran), failed);
+        }
+    }
+    summary
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum State {
+    Running,
+    /// The tool ended with this exit status.
+    Done {
+        status: i32,
+        ms: u64,
+    },
+    /// The run did not end by itself: it was stopped or could not start.
+    Ended(String),
+}
+
+struct Run {
+    id: u64,
+    scope: Scope,
+    output: String,
+    state: State,
+}
+
+pub struct TestsPanel {
+    core: Arc<CoreClient>,
+    editor: WeakEntity<EditorPane>,
+    run: Option<Run>,
+    scroll: ScrollHandle,
+}
+
+impl TestsPanel {
+    pub fn new(core: Arc<CoreClient>, editor: WeakEntity<EditorPane>) -> Self {
+        TestsPanel {
+            core,
+            editor,
+            run: None,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// Starts a run of `scope`. The core ends the project's run before it, if one is on.
+    pub fn start(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        let (project, file, line) = (scope.project.clone(), scope.file.clone(), scope.line);
+        let id = self.core.request(|id| ToCore::Test {
+            id,
+            project,
+            file,
+            line,
+        });
+        self.run = Some(Run {
+            id,
+            scope,
+            output: String::new(),
+            state: State::Running,
+        });
+        cx.notify();
+    }
+
+    /// Runs what the last run ran.
+    pub fn again(&mut self, cx: &mut Context<Self>) {
+        if let Some(scope) = self.run.as_ref().map(|run| run.scope.clone()) {
+            self.start(scope, cx);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(run) = self.run.as_ref().filter(|run| run.state == State::Running) {
+            self.core.send(ToCore::TestStop {
+                project: run.scope.project.clone(),
+            });
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(&self.run, Some(run) if run.state == State::Running)
+    }
+
+    pub fn ran(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// More output of run `id`. Output of an older run is dropped.
+    pub fn output(&mut self, id: u64, text: &str, cx: &mut Context<Self>) {
+        let Some(run) = self.run.as_mut().filter(|run| run.id == id) else {
+            return;
+        };
+        run.output.push_str(text);
+        if run.output.len() > KEPT {
+            let mut cut = run.output.len() - KEPT;
+            while !run.output.is_char_boundary(cut) {
+                cut += 1;
+            }
+            let line = run.output[cut..].find('\n').map_or(cut, |at| cut + at + 1);
+            run.output.drain(..line);
+        }
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Run `id` ended.
+    pub fn ended(
+        &mut self,
+        id: u64,
+        status: Option<i32>,
+        ms: u64,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.run.as_mut().filter(|run| run.id == id) else {
+            return;
+        };
+        run.state = match (status, error) {
+            (Some(status), None) => State::Done { status, ms },
+            (_, error) => State::Ended(error.unwrap_or_else(|| "The run ended.".into())),
+        };
+        cx.notify();
+    }
+
+    /// How many tests the last run failed, for the tab's heading.
+    pub fn failed(&self) -> usize {
+        self.run.as_ref().map_or(0, |run| {
+            let summary = summary(&run.output, &run.scope.project);
+            (summary.failed as usize).max(summary.failures.len())
+        })
+    }
+
+    /// The run's state in words, and whether it is bad news.
+    pub fn status(&self) -> Option<(String, bool)> {
+        let run = self.run.as_ref()?;
+        let title = run.scope.title();
+        Some(match &run.state {
+            State::Running => (format!("Running {title}…"), false),
+            State::Ended(why) => (why.clone(), true),
+            State::Done { status, ms } => {
+                let summary = summary(&run.output, &run.scope.project);
+                let secs = *ms as f64 / 1000.;
+                let text = match (summary.tests, summary.failed, *status) {
+                    (Some(tests), 0, 0) => format!("{tests} passed"),
+                    (Some(tests), failed, _) if failed > 0 => {
+                        format!("{failed} of {tests} failed")
+                    }
+                    (_, _, 0) => "Passed".to_string(),
+                    _ => "The tests did not run. See the output.".to_string(),
+                };
+                (format!("{text} · {title} · {secs:.1} s"), *status != 0)
+            }
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        self.run.as_ref().map_or("", |run| &run.output)
+    }
+}
+
+impl Render for TestsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let chip = |id: &'static str, label: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(1.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(theme.border)
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.secondary))
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .child(label)
+        };
+        let Some(run) = &self.run else {
+            return div()
+                .size_full()
+                .px_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("No test run yet. Run Tests (⌘U) runs the project's tests.")
+                .into_any_element();
+        };
+        let (status, bad) = self.status().unwrap_or_default();
+        let running = run.state == State::Running;
+        let failures = summary(&run.output, &run.scope.project).failures;
+        let lines = run.output.lines().count();
+        let shown: SharedString = run
+            .output
+            .lines()
+            .skip(lines.saturating_sub(SHOWN))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into();
+        let editor = self.editor.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .pb_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(match (running, bad) {
+                                (true, _) => theme.muted_foreground,
+                                (_, true) => theme.danger,
+                                _ => theme.success,
+                            })
+                            .child(status),
+                    )
+                    .when(running, |d| {
+                        d.child(
+                            chip("tests-stop", "Stop", "End this run")
+                                .on_click(cx.listener(|panel, _, _, _| panel.stop())),
+                        )
+                    })
+                    .when(!running, |d| {
+                        d.child(
+                            chip("tests-again", "Run Again", "Run the same tests again")
+                                .on_click(cx.listener(|panel, _, _, cx| panel.again(cx))),
+                        )
+                    })
+                    .child(
+                        chip("tests-copy", "Copy Output", "Copy the test tool's output").on_click(
+                            cx.listener(|panel, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    panel.text().to_string(),
+                                ))
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tests-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(failures.into_iter().enumerate().map(|(ix, failure)| {
+                        let editor = editor.clone();
+                        let at = failure.at.clone();
+                        let place = at.as_ref().map(|(path, line)| {
+                            let path = path.strip_prefix(&run.scope.project).unwrap_or(path);
+                            format!("{}:{line}", path.display())
+                        });
+                        div()
+                            .id(("test-failure", ix))
+                            .flex()
+                            .gap_2()
+                            .px_2()
+                            .hover(|d| d.bg(theme.list_hover))
+                            .child(div().text_color(theme.danger).child("failed"))
+                            .child(div().child(failure.title))
+                            .children(
+                                place.map(|p| div().text_color(theme.muted_foreground).child(p)),
+                            )
+                            .when_some(at, |d, (path, line)| {
+                                d.cursor_pointer().on_click(move |_, window, cx| {
+                                    let at = Position::new(line.saturating_sub(1), 0);
+                                    let _ = editor.update(cx, |pane, cx| {
+                                        pane.reveal(path.clone(), at, window, cx)
+                                    });
+                                })
+                            })
+                    }))
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_1()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(shown),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXUNIT: &str = "$ mix test
+Compiling 1 file (.ex)
+..
+
+  1) test adds an item (ShopCartTest)
+     test/shop_cart_test.exs:8
+     Assertion with == failed
+     code:  assert ShopCart.add(1, 2) == 4
+     left:  3
+     right: 4
+     stacktrace:
+       test/shop_cart_test.exs:9: (test)
+
+  2) test empties (ShopCartTest)
+     test/shop_cart_test.exs:12
+     ** (RuntimeError) no
+     stacktrace:
+       (shop_cart 0.1.0) lib/shop_cart.ex:5: ShopCart.empty/0
+
+Finished in 0.02 seconds (0.00s async, 0.02s sync)
+1 doctest, 4 tests, 2 failures
+";
+
+    const EUNIT: &str = "$ rebar3 eunit
+===> Performing EUnit tests...
+F.
+Failures:
+
+  1) toy_tests:bad_test/0: module 'toy_tests'
+     Failure/Error: ?assertEqual(1, 2)
+       expected: 1
+            got: 2
+     %% /w/toy/test/toy_tests.erl:8:in `toy_tests:bad_test/0`
+     Output:
+
+Finished in 0.012 seconds
+2 tests, 1 failures
+===> Error running tests
+";
+
+    #[test]
+    fn exunit_failures_come_with_the_line_of_their_test() {
+        let summary = summary(EXUNIT, Path::new("/w/shop"));
+        assert_eq!((summary.tests, summary.failed), (Some(5), 2));
+        let got: Vec<_> = summary
+            .failures
+            .iter()
+            .map(|f| (f.title.as_str(), f.at.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "test adds an item (ShopCartTest)",
+                    Some(("/w/shop/test/shop_cart_test.exs".into(), 8))
+                ),
+                (
+                    "test empties (ShopCartTest)",
+                    Some(("/w/shop/test/shop_cart_test.exs".into(), 12))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn eunit_failures_come_with_the_line_that_failed() {
+        let summary = summary(EUNIT, Path::new("/w/toy"));
+        assert_eq!((summary.tests, summary.failed), (Some(2), 1));
+        assert_eq!(
+            summary.failures,
+            [Failure {
+                title: "toy_tests:bad_test/0: module 'toy_tests'".into(),
+                at: Some(("/w/toy/test/toy_tests.erl".into(), 8)),
+            }]
+        );
+    }
+
+    #[test]
+    fn newer_exunit_totals_read_too() {
+        let failed = "Result: 2/3 passed (1/1 doctest, 1/2 tests)\nFailed: 1 test\n";
+        let summary = super::summary(failed, Path::new("/w"));
+        assert_eq!((summary.tests, summary.failed), (Some(3), 1));
+        let green = super::summary("Result: 3 passed (1 doctest, 2 tests)\n", Path::new("/w"));
+        assert_eq!((green.tests, green.failed), (Some(3), 0));
+    }
+
+    #[test]
+    fn a_green_run_has_totals_and_no_failures() {
+        let summary = summary(
+            "...\nFinished in 0.01 seconds\n3 tests, 0 failures\n",
+            Path::new("/w"),
+        );
+        assert_eq!(
+            summary,
+            Summary {
+                tests: Some(3),
+                failed: 0,
+                failures: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_is_named_for_what_it_covers() {
+        let scope = |file: Option<&str>, line| Scope {
+            project: "/w/shop".into(),
+            file: file.map(PathBuf::from),
+            line,
+        };
+        assert_eq!(scope(None, None).title(), "all tests");
+        assert_eq!(
+            scope(Some("/w/shop/test/a_test.exs"), None).title(),
+            "test/a_test.exs"
+        );
+        assert_eq!(
+            scope(Some("/w/shop/test/a_test.exs"), Some(7)).title(),
+            "test/a_test.exs:7"
+        );
+    }
+}

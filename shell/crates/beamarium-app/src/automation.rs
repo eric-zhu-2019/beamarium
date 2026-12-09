@@ -781,6 +781,16 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                 "error": tree.error,
             })
         }
+        "tests" => {
+            let tests = ws.tests.read(cx);
+            json!({
+                "shown": ws.bottom == crate::BottomTab::Tests,
+                "running": tests.running(),
+                "status": tests.status().map(|(text, _)| text),
+                "failed": tests.failed(),
+                "output": tests.text(),
+            })
+        }
         "docs" => {
             let docs = ws.docs.read(cx);
             json!({

@@ -1126,7 +1126,7 @@ impl EditorPane {
     }
 
     /// Shows `text` above the editor for a few seconds.
-    fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
+    pub fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
         let shown = Instant::now();
         self.notice = Some((text.into(), shown));
         cx.spawn(async move |this, cx| {

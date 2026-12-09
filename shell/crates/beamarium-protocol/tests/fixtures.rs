@@ -23,6 +23,9 @@ fn to_core_name(m: &ToCore) -> &'static str {
         ToCore::Eval { .. } => "eval",
         ToCore::EvalStop { .. } => "eval_stop",
         ToCore::Expand { .. } => "expand",
+        ToCore::BuildProject { .. } => "build_project",
+        ToCore::Test { .. } => "test",
+        ToCore::TestStop { .. } => "test_stop",
         ToCore::Subscribe { view, .. } => match view {
             View::Cluster => "subscribe_cluster",
             View::Tree { .. } => "subscribe_tree",
@@ -54,6 +57,8 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         ToShell::ProcView { .. } => "proc_view",
         ToShell::Evaluated { .. } => "evaluated",
         ToShell::Expanded { .. } => "expanded",
+        ToShell::TestOutput { .. } => "test_output",
+        ToShell::Tested { .. } => "tested",
         ToShell::Snapshot { graph, .. } => match graph.vertices.first().map(|v| &v.info) {
             Some(VertexInfo::Node { .. }) => "snapshot_cluster",
             Some(VertexInfo::Process { .. }) => "snapshot_neighborhood",
@@ -113,6 +118,18 @@ fn to_core_examples() -> Vec<ToCore> {
         ToCore::EvalStop {
             project: "/work/toy_mix".into(),
             node: "beamarium_toy_mix_k3x9@localhost".into(),
+        },
+        ToCore::BuildProject {
+            project: "/work/toy_mix".into(),
+        },
+        ToCore::Test {
+            id: 14,
+            project: "/work/toy_mix".into(),
+            file: Some("/work/toy_mix/test/toy_mix_test.exs".into()),
+            line: Some(5),
+        },
+        ToCore::TestStop {
+            project: "/work/toy_mix".into(),
         },
         ToCore::Expand {
             id: 13,
@@ -479,6 +496,17 @@ fn to_shell_examples() -> Vec<ToShell> {
             node: NODE.into(),
             output: "hi\n".into(),
             value: Some("3".into()),
+            error: None,
+        },
+        ToShell::TestOutput {
+            id: 14,
+            text: "$ mix test test/toy_mix_test.exs:5\n".into(),
+        },
+        ToShell::Tested {
+            id: 14,
+            project: "/work/toy_mix".into(),
+            status: Some(2),
+            ms: 412,
             error: None,
         },
         ToShell::Expanded {

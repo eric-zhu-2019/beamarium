@@ -7,10 +7,12 @@ use gpui::{Action, AnyWindowHandle, App, Entity, Window};
 use crate::runtime::PanelButton;
 use crate::runtime::diagram_tabs::{Kind, PAGE_SIZE};
 use crate::shortcuts::{
-    AttachNode, ClearConsole, DetachNode, DiagramFit, DiagramFlip, DiagramZoomIn, DiagramZoomOut,
-    DocsBack, ExpandMacro, InterruptEvaluation, RefreshProcesses, ShowConsole, ShowDocs,
-    ShowProblems, ShowSupervisionTree, SortByMailbox, SortByMemory, SortByReductions, StartNode,
-    StopNode, ToggleConsoleLanguage, ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow,
+    AttachNode, BuildProject, ClearConsole, CompileFile, DetachNode, DiagramFit, DiagramFlip,
+    DiagramZoomIn, DiagramZoomOut, DocsBack, EvaluateFile, EvaluateSelection, ExpandMacro,
+    InterruptEvaluation, RefreshProcesses, RunFileTests, RunTestAtCursor, RunTests, RunTestsAgain,
+    ShowConsole, ShowDocs, ShowProblems, ShowSupervisionTree, ShowTests, SortByMailbox,
+    SortByMemory, SortByReductions, StartNode, StopNode, StopTests, ToggleConsoleLanguage,
+    ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow,
 };
 use crate::{BottomTab, RightPane, Workspace};
 
@@ -34,6 +36,13 @@ pub enum Target {
     ConsoleStop,
     ConsoleLang,
     ExpandMacro,
+    Evaluate { file: bool },
+    CompileFile,
+    BuildProject,
+    Tests(crate::TestRun),
+    TestsAgain,
+    TestsStop,
+    TestsTab,
 }
 
 macro_rules! targets {
@@ -87,6 +96,16 @@ targets! {
     InterruptEvaluation => Target::ConsoleStop,
     ToggleConsoleLanguage => Target::ConsoleLang,
     ExpandMacro => Target::ExpandMacro,
+    EvaluateSelection => Target::Evaluate { file: false },
+    EvaluateFile => Target::Evaluate { file: true },
+    CompileFile => Target::CompileFile,
+    BuildProject => Target::BuildProject,
+    RunTests => Target::Tests(crate::TestRun::All),
+    RunFileTests => Target::Tests(crate::TestRun::File),
+    RunTestAtCursor => Target::Tests(crate::TestRun::Cursor),
+    RunTestsAgain => Target::TestsAgain,
+    StopTests => Target::TestsStop,
+    ShowTests => Target::TestsTab,
 }
 
 /// Whether the command's button shows right now.
@@ -104,6 +123,11 @@ pub fn available(target: Target, ws: &Workspace, cx: &App) -> bool {
         Target::ConsoleClear => true,
         Target::ConsoleStop => ws.console.read(cx).model.running.is_some(),
         Target::DocsBack => ws.docs.read(cx).model.history() > 0,
+        // These say why when they have nothing to act on.
+        Target::Evaluate { .. } | Target::CompileFile | Target::BuildProject => true,
+        Target::Tests(_) | Target::TestsTab => true,
+        Target::TestsAgain => ws.tests.read(cx).ran(),
+        Target::TestsStop => ws.tests.read(cx).running(),
     }
 }
 
@@ -132,6 +156,19 @@ fn run(target: Target, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App
             return ws.update(cx, |ws, cx| ws.toggle_docs_window(window, cx));
         }
         Target::ExpandMacro => return ws.update(cx, |ws, cx| ws.expand_macro(cx)),
+        Target::Evaluate { file } => {
+            return ws.update(cx, |ws, cx| ws.evaluate(file, window, cx));
+        }
+        Target::CompileFile => return ws.update(cx, |ws, cx| ws.compile_file(window, cx)),
+        Target::BuildProject => return ws.update(cx, |ws, cx| ws.build_project(cx)),
+        Target::Tests(run) => return ws.update(cx, |ws, cx| ws.run_tests(run, cx)),
+        Target::TestsAgain => {
+            let tests = ws.read(cx).tests.clone();
+            ws.update(cx, |ws, cx| ws.show_bottom(BottomTab::Tests, cx));
+            return tests.update(cx, |tests, cx| tests.again(cx));
+        }
+        Target::TestsStop => return ws.read(cx).tests.clone().update(cx, |t, _| t.stop()),
+        Target::TestsTab => return ws.update(cx, |ws, cx| ws.show_bottom(BottomTab::Tests, cx)),
         Target::ShowDocs => {
             ws.update(cx, |ws, cx| {
                 if ws.docs_window.is_none() {

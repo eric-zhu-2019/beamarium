@@ -187,6 +187,20 @@ defmodule Beamarium.Protocol do
     "eval" =>
       {Eval, [id: :int, project: :string, node: :string, lang: {:enum, @langs}, code: :string]},
     "eval_stop" => {EvalStop, [project: :string, node: :string]},
+    "build_project" => {BuildProject, [project: :string]},
+    "test" =>
+      {Test, [id: :int, project: :string, file: {:nullable, :string}, line: {:nullable, :int}]},
+    "test_stop" => {TestStop, [project: :string]},
+    "test_output" => {TestOutput, [id: :int, text: :string]},
+    "tested" =>
+      {Tested,
+       [
+         id: :int,
+         project: :string,
+         status: {:nullable, :int},
+         ms: :int,
+         error: {:nullable, :string}
+       ]},
     "expand" =>
       {Expand,
        [id: :int, project: :string, node: :string, text: :string, line: :int, column: :int]},

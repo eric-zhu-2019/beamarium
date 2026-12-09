@@ -45,6 +45,23 @@ defmodule Beamarium.Build do
   @doc "The shell saved `path` at `version`."
   def saved(project, path, version), do: GenServer.cast(via(project), {:saved, path, version})
 
+  @doc "The user asked for a build of `project`. It runs like one a save asks for."
+  def build(project), do: GenServer.cast(via(project), :build)
+
+  @doc """
+  The project's kind and its toolchain's environment, for running its other tools. `:error`
+  when the project has no build process.
+  """
+  @spec context(Path.t()) :: {:ok, atom(), map()} | :error
+  def context(project) do
+    case GenServer.whereis(via(project)) do
+      nil -> :error
+      pid -> GenServer.call(pid, :context, 30_000)
+    end
+  catch
+    :exit, _ -> :error
+  end
+
   @doc """
   Asks for a fresh build of `project`. The answer arrives as `{:build, ref, :ok}` or
   `{:build, ref, {:failed, diagnostics}}`, or as `{:DOWN, ref, ...}` if the build process
@@ -96,10 +113,18 @@ defmodule Beamarium.Build do
 
   def handle_cast({:green, pid, ref}, data), do: {:noreply, owe(data, waiter: {pid, ref})}
 
+  def handle_cast(:build, data), do: {:noreply, owe(data, asked: true)}
+
   def handle_cast({:kill, node, module, pids}, data),
     do: {:noreply, owe(data, kill: {node, module, pids})}
 
   def handle_cast({:announce, notify}, data), do: {:noreply, %{data | notify: notify}}
+
+  @impl true
+  def handle_call(:context, _from, data) do
+    env = data.env || Toolchain.resolve(data.project).env
+    {:reply, {:ok, data.kind, env}, data}
+  end
 
   @impl true
   def handle_info({:toolchain, env}, data), do: {:noreply, run_owed(%{data | env: env})}
@@ -158,6 +183,7 @@ defmodule Beamarium.Build do
         :saved -> %{owed | saved: value, paths: MapSet.put(owed.paths, value.path)}
         :waiter -> %{owed | waiters: [value | owed.waiters]}
         :kill -> %{owed | kills: owed.kills ++ [value]}
+        :asked -> owed
       end
 
     data = %{data | owed: owed}
@@ -316,15 +342,22 @@ defmodule Beamarium.Build do
   exit $status
   """
 
-  defp shell(argv, project, env) do
+  @doc """
+  Runs `argv` in `project` under its toolchain's `env`, and returns its output and exit
+  status. `opts` are `:mix_env`, which is `"dev"` when not given, and `:into`, as for
+  `System.cmd/3`. Killing the calling process ends the tool.
+  """
+  def shell(argv, project, env, opts \\ []) do
+    mix_env = Keyword.get(opts, :mix_env, "dev")
+
     env =
-      Enum.to_list(Map.merge(env, %{"MIX_ENV" => "dev", "ERL_CRASH_DUMP_SECONDS" => "0"})) ++
+      Enum.to_list(Map.merge(env, %{"MIX_ENV" => mix_env, "ERL_CRASH_DUMP_SECONDS" => "0"})) ++
         [{"BEAMARIUM_SOCKET", nil}]
 
-    System.cmd("/bin/sh", ["-c", @run, "sh" | argv],
-      cd: project,
-      env: env,
-      stderr_to_stdout: true
+    System.cmd(
+      "/bin/sh",
+      ["-c", @run, "sh" | argv],
+      [cd: project, env: env, stderr_to_stdout: true] ++ Keyword.take(opts, [:into])
     )
   rescue
     e -> {Exception.message(e), 127}

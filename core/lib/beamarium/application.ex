@@ -6,8 +6,16 @@ defmodule Beamarium.Application do
   def start(_type, _args) do
     children =
       case System.get_env("BEAMARIUM_SOCKET") do
-        nil -> [Beamarium.Projects, Beamarium.Topology]
-        path -> [Beamarium.Projects, Beamarium.Topology, {Beamarium.ProtocolServer, path}]
+        nil ->
+          [Beamarium.Projects, Beamarium.Topology, Beamarium.Tests]
+
+        path ->
+          [
+            Beamarium.Projects,
+            Beamarium.Topology,
+            Beamarium.Tests,
+            {Beamarium.ProtocolServer, path}
+          ]
       end
 
     # The core has no purpose without its shell connection, so a ProtocolServer crash ends

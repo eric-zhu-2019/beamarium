@@ -32,6 +32,16 @@ actions!(
         SelectTheme,
         ShowDocs,
         ExpandMacro,
+        EvaluateSelection,
+        EvaluateFile,
+        CompileFile,
+        BuildProject,
+        RunTests,
+        RunFileTests,
+        RunTestAtCursor,
+        RunTestsAgain,
+        StopTests,
+        ShowTests,
         ToggleDocsPanel,
         ToggleDocsFollow,
         ToggleDocsWindow,
@@ -221,6 +231,48 @@ const COMMANDS: &[Command] = &[
         Box::new(ToggleConsoleLanguage)
     }),
     panel("Show the Problems", "Problems", || Box::new(ShowProblems)),
+    app(
+        "Evaluate Selection or Line",
+        "Run",
+        false,
+        Some("cmd-enter"),
+        || Box::new(EvaluateSelection),
+    ),
+    app(
+        "Evaluate File",
+        "Run",
+        false,
+        Some("cmd-shift-enter"),
+        || Box::new(EvaluateFile),
+    ),
+    app("Compile File", "Run", true, Some("cmd-b"), || {
+        Box::new(CompileFile)
+    }),
+    app("Build Project", "Run", false, Some("cmd-shift-b"), || {
+        Box::new(BuildProject)
+    }),
+    app("Run Tests", "Run", true, Some("cmd-u"), || {
+        Box::new(RunTests)
+    }),
+    app(
+        "Run Tests in File",
+        "Run",
+        false,
+        Some("cmd-shift-u"),
+        || Box::new(RunFileTests),
+    ),
+    app(
+        "Run Test at Cursor",
+        "Run",
+        false,
+        Some("ctrl-cmd-u"),
+        || Box::new(RunTestAtCursor),
+    ),
+    app("Run Tests Again", "Run", false, None, || {
+        Box::new(RunTestsAgain)
+    }),
+    app("Stop Tests", "Run", false, None, || Box::new(StopTests)),
+    panel("Show the Tests", "Tests", || Box::new(ShowTests)),
     app(
         "Show Documentation",
         "Help",
@@ -638,7 +690,7 @@ mod tests {
     fn menus_keep_table_order_and_separators() {
         let menus = menus();
         let names: Vec<_> = menus.iter().map(|m| m.name.to_string()).collect();
-        assert_eq!(names, ["Beamarium", "File", "Edit", "Go", "Help"]);
+        assert_eq!(names, ["Beamarium", "File", "Edit", "Go", "Run", "Help"]);
         let app: Vec<_> = menus[0]
             .items
             .iter()

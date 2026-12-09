@@ -534,6 +534,8 @@ impl Supervisor {
                     | ToShell::ProcView { .. }
                     | ToShell::Evaluated { .. }
                     | ToShell::Expanded { .. }
+                    | ToShell::TestOutput { .. }
+                    | ToShell::Tested { .. }
                     | ToShell::Snapshot { .. }
                     | ToShell::Diff { .. }
                     | ToShell::Ended { .. }

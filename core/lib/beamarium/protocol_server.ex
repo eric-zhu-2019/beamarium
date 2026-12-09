@@ -57,6 +57,15 @@ defmodule Beamarium.ProtocolServer do
       {:ok, %KillOldCode{project: project, node: node, module: module, pids: pids}} ->
         Build.kill_old_code(project, node, module, pids)
 
+      {:ok, %Protocol.BuildProject{project: project}} ->
+        Build.build(project)
+
+      {:ok, %Protocol.Test{} = request} ->
+        Beamarium.Tests.run(request, self())
+
+      {:ok, %Protocol.TestStop{project: project}} ->
+        Beamarium.Tests.stop(project)
+
       {:ok, %Subscribe{} = request} ->
         Topology.subscribe(request, self())
 
@@ -102,6 +111,11 @@ defmodule Beamarium.ProtocolServer do
   end
 
   def handle_info({:build, message}, socket) do
+    send_checked(socket, message)
+    {:noreply, socket}
+  end
+
+  def handle_info({:tests, message}, socket) do
     send_checked(socket, message)
     {:noreply, socket}
   end

@@ -10,7 +10,7 @@ use beamarium_app::core_client::CoreClient;
 use beamarium_protocol::{Lang, ToCore};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, px,
 };
@@ -336,6 +336,40 @@ impl Console {
 
     /// Evaluates the input on the node.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(cx);
+        self.write(window, cx);
+    }
+
+    /// Whether the keyboard is in the console.
+    pub fn focused(&self, window: &Window, cx: &App) -> bool {
+        self.editor.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Evaluates `code` from a file as if it were typed here, in the file's language. It
+    /// takes the place of an input not yet sent, and leaves the keyboard where it is. False
+    /// while an evaluation runs.
+    pub fn evaluate(
+        &mut self,
+        code: &str,
+        lang: Lang,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.model.running.is_some() {
+            return false;
+        }
+        if self.model.lang != lang {
+            self.chose_lang = true;
+            self.set_lang(lang, window, cx);
+        }
+        self.model.input = code.trim().to_string();
+        self.send(cx);
+        self.changed(cx);
+        true
+    }
+
+    /// Sends the input to the node and moves it above a new prompt.
+    fn send(&mut self, cx: &mut Context<Self>) {
         if let Some(code) = self.model.submit() {
             match self.target(cx) {
                 Some((project, node)) => {
@@ -355,7 +389,6 @@ impl Console {
                 ),
             }
         }
-        self.write(window, cx);
     }
 
     /// Ends the evaluation that is running on the node.
