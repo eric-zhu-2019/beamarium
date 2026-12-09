@@ -1,8 +1,12 @@
 name: CI
 
+# CI runs when a release is tagged, and by hand from the Actions tab. A push to a branch or
+# a pull request does not start it.
 on:
   push:
-  pull_request:
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 jobs:
   shell:
