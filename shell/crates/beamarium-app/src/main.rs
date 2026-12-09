@@ -4,6 +4,7 @@ mod assets;
 mod automation;
 mod editor;
 mod palette;
+mod panel_commands;
 mod problems;
 mod runtime;
 mod servers_view;
@@ -1109,6 +1110,8 @@ fn main() {
                     });
                 });
             });
+
+            panel_commands::register(window.into(), &workspace, cx);
 
             // The key for the mode the palette already shows closes it. The other key
             // switches its mode.

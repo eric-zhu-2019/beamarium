@@ -256,6 +256,11 @@ impl DiagramTabs {
         self.shown.map(|i| (i, self.tabs[i].view.clone()))
     }
 
+    /// What kind of diagram is shown in place of a file, if one is.
+    pub fn shown_kind(&self) -> Option<Kind> {
+        self.shown.map(|i| self.tabs[i].kind)
+    }
+
     pub fn titles(&self) -> impl Iterator<Item = &str> {
         self.tabs.iter().map(|t| t.title.as_str())
     }

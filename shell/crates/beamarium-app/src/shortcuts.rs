@@ -26,6 +26,19 @@ actions!(
         CloseTab,
         GoToFile,
         CommandPalette,
+        StartNode,
+        AttachNode,
+        StopNode,
+        DetachNode,
+        RefreshProcesses,
+        SortByMemory,
+        SortByMailbox,
+        SortByReductions,
+        ShowSupervisionTree,
+        DiagramZoomIn,
+        DiagramZoomOut,
+        DiagramFit,
+        DiagramFlip,
         ShowShortcuts
     ]
 );
@@ -136,6 +149,29 @@ const COMMANDS: &[Command] = &[
         Some("cmd-shift-p"),
         || Box::new(CommandPalette),
     ),
+    panel("Start the Node", "Runtime", || Box::new(StartNode)),
+    panel("Attach to a Node…", "Runtime", || Box::new(AttachNode)),
+    panel("Stop the Node", "Runtime", || Box::new(StopNode)),
+    panel("Detach from the Node", "Runtime", || Box::new(DetachNode)),
+    panel("Refresh Processes", "Runtime", || {
+        Box::new(RefreshProcesses)
+    }),
+    panel("Sort Processes by Memory", "Runtime", || {
+        Box::new(SortByMemory)
+    }),
+    panel("Sort Processes by Mailbox", "Runtime", || {
+        Box::new(SortByMailbox)
+    }),
+    panel("Sort Processes by Reductions", "Runtime", || {
+        Box::new(SortByReductions)
+    }),
+    panel("Show the Supervision Tree", "Diagram", || {
+        Box::new(ShowSupervisionTree)
+    }),
+    panel("Zoom In", "Diagram", || Box::new(DiagramZoomIn)),
+    panel("Zoom Out", "Diagram", || Box::new(DiagramZoomOut)),
+    panel("Fit the Whole Diagram", "Diagram", || Box::new(DiagramFit)),
+    panel("Flip the Layout", "Diagram", || Box::new(DiagramFlip)),
     app(
         "Keyboard Shortcuts",
         "Help",
@@ -174,6 +210,22 @@ const fn edit(
         category,
         menu,
         separated,
+        key: None,
+        action,
+    }
+}
+
+/// A panel button as a command: no key and no menu, so only the palette lists it.
+const fn panel(
+    label: &'static str,
+    category: &'static str,
+    action: fn() -> Box<dyn Action>,
+) -> Command {
+    Command {
+        label,
+        category,
+        menu: None,
+        separated: false,
         key: None,
         action,
     }

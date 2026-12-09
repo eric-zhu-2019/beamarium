@@ -65,7 +65,8 @@ const GLASS_WAIT: Duration = Duration::from_secs(5);
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.;
 /// How much one press of a zoom button zooms.
-const ZOOM_STEP: f32 = 1.25;
+/// How much one press of a zoom button zooms.
+pub const ZOOM_STEP: f32 = 1.25;
 const KEEP: usize = 2_000;
 
 #[derive(Debug, Clone, Copy)]

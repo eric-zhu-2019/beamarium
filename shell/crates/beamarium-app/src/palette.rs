@@ -16,7 +16,7 @@ use gpui_component::{ActiveTheme as _, Sizable as _};
 
 use crate::Workspace;
 use crate::editor::OpenFocus;
-use crate::shortcuts;
+use crate::{panel_commands, shortcuts};
 
 /// The most rows the palette lists. A longer list is narrowed by typing, not by scrolling.
 const MAX_ROWS: usize = 50;
@@ -153,11 +153,18 @@ impl Palette {
                 (ws.root.clone(), relative)
             })
             .unwrap_or_default();
+        let mut commands = shortcuts::palette_commands(cx);
+        let _ = workspace.read_with(cx, |ws, cx| {
+            commands.retain(|c| {
+                panel_commands::target(&*c.action)
+                    .is_none_or(|target| panel_commands::available(target, ws, cx))
+            })
+        });
         let mut palette = Palette {
             input,
             root,
             files,
-            commands: shortcuts::palette_commands(cx),
+            commands,
             rows: vec![],
             selected: 0,
             scroll: UniformListScrollHandle::new(),
