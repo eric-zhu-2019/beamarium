@@ -131,6 +131,74 @@ defmodule Beamarium.Agent do
     end
   end
 
+  @point_keys [:module, :function, :arity, :file, :line]
+  @event_keys [:pid, :name, :kind, :module, :function, :arity, :depth, :at_us, :text]
+
+  @doc """
+  Traces the function at `line` of `file` on the node, or ends its trace when it has one.
+  `rel` is the file's path inside the project. The reply lists every traced function.
+  """
+  @spec trace_toggle(node(), String.t(), String.t(), pos_integer()) ::
+          {:ok, [map()]} | {:error, term()}
+  def trace_toggle(node, file, rel, line) do
+    points(call(node, :trace_toggle, [%{file: file, rel: rel, line: line}]))
+  end
+
+  @doc "Ends every trace on the node."
+  @spec trace_clear(node()) :: {:ok, [map()]} | {:error, term()}
+  def trace_clear(node), do: points(call(node, :trace_clear, []))
+
+  @doc """
+  The traced functions and at most `limit` of the calls they saw since the last take, with
+  the number of calls dropped because they came faster than they were taken, and why
+  tracing ended, if it did.
+  """
+  @spec trace_take(node(), pos_integer()) ::
+          {:ok, %{points: [map()], events: [map()], dropped: integer(), notice: String.t() | nil}}
+          | {:error, term()}
+  def trace_take(node, limit) do
+    case call(node, :trace_take, [%{limit: limit}]) do
+      {:ok, %{points: points, events: events, dropped: dropped, notice: notice}}
+      when is_list(points) and is_list(events) and is_integer(dropped) ->
+        with {:ok, points} <- all_shaped(points, @point_keys),
+             {:ok, events} <- all_shaped(events, @event_keys) do
+          notice = if is_binary(notice), do: notice
+          {:ok, %{points: points, events: events, dropped: dropped, notice: notice}}
+        end
+
+      {:ok, {:error, message}} when is_binary(message) ->
+        {:error, message}
+
+      {:ok, other} ->
+        {:error, {:bad_reply, other}}
+
+      error ->
+        error
+    end
+  end
+
+  defp points({:ok, %{points: points}}) when is_list(points), do: all_shaped(points, @point_keys)
+  defp points({:ok, {:error, message}}) when is_binary(message), do: {:error, message}
+  defp points({:ok, other}), do: {:error, {:bad_reply, other}}
+  defp points(error), do: error
+
+  defp all_shaped(list, keys) do
+    Enum.reduce_while(list, {:ok, []}, fn
+      %{} = map, {:ok, acc} ->
+        case shaped(map, keys) do
+          {:ok, map} -> {:cont, {:ok, [map | acc]}}
+          :error -> {:halt, {:error, {:bad_reply, map}}}
+        end
+
+      other, _ ->
+        {:halt, {:error, {:bad_reply, other}}}
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
+  end
+
   @doc "Ends the evaluation running in the node's REPL, if one is."
   @spec eval_stop(node()) :: :ok | {:error, term()}
   def eval_stop(node) do
@@ -304,6 +372,8 @@ defmodule Beamarium.Agent do
     do: is_list(v) and Enum.all?(v, &is_binary/1)
 
   defp field?(key, v) when key in [:state, :state_note], do: is_nil(v) or is_binary(v)
+  defp field?(key, v) when key in [:arity, :line, :depth, :at_us], do: is_integer(v) and v >= 0
+  defp field?(:kind, v), do: v in [:call, :return, :exception]
   defp field?(_key, v), do: is_binary(v)
 
   defp all(items, parse) do

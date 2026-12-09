@@ -42,6 +42,9 @@ actions!(
         RunTestsAgain,
         StopTests,
         ShowTests,
+        ToggleTrace,
+        StopAllTraces,
+        ShowTrace,
         ToggleDocsPanel,
         ToggleDocsFollow,
         ToggleDocsWindow,
@@ -273,6 +276,13 @@ const COMMANDS: &[Command] = &[
     }),
     app("Stop Tests", "Run", false, None, || Box::new(StopTests)),
     panel("Show the Tests", "Tests", || Box::new(ShowTests)),
+    app("Toggle Trace", "Run", true, Some("f9"), || {
+        Box::new(ToggleTrace)
+    }),
+    app("Stop All Traces", "Run", false, None, || {
+        Box::new(StopAllTraces)
+    }),
+    panel("Show the Trace", "Trace", || Box::new(ShowTrace)),
     app(
         "Show Documentation",
         "Help",

@@ -781,6 +781,27 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                 "error": tree.error,
             })
         }
+        "trace" => {
+            let traces = ws.traces.read(cx);
+            json!({
+                "shown": ws.bottom == crate::BottomTab::Trace,
+                "points": traces.points().iter().map(|p| json!({
+                    "name": crate::trace_view::name(&p.module, &p.function, p.arity),
+                    "file": p.file,
+                    "line": p.line,
+                })).collect::<Vec<_>>(),
+                "events": traces.events().map(|e| json!({
+                    "kind": format!("{:?}", e.kind),
+                    "who": if e.name.is_empty() { &e.pid } else { &e.name },
+                    "depth": e.depth,
+                    "text": e.text,
+                })).collect::<Vec<_>>(),
+                "notice": traces.notice().map(|n| n.to_string()),
+                "marks": ws.editor.read(cx).trace_marks.borrow().iter()
+                    .map(|(file, lines)| json!({"file": file, "lines": lines}))
+                    .collect::<Vec<_>>(),
+            })
+        }
         "tests" => {
             let tests = ws.tests.read(cx);
             json!({

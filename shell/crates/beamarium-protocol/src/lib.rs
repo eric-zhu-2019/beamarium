@@ -86,6 +86,20 @@ pub enum ToCore {
         file: Option<PathBuf>,
         line: Option<u32>,
     },
+    /// Traces the function that `line` of `file`, counted from 1, is in, on `node`, or ends
+    /// its trace when it has one. The reply is `traced`; the calls come in `trace_events`.
+    TraceToggle {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        file: PathBuf,
+        line: u32,
+    },
+    /// Ends every trace on `node`.
+    TraceClear {
+        project: PathBuf,
+        node: String,
+    },
     /// Ends the test run of `project`, which then answers `tested` with an error.
     TestStop {
         project: PathBuf,
@@ -188,6 +202,26 @@ pub enum ToShell {
         once: String,
         full: String,
         error: Option<String>,
+    },
+    /// The answer to `trace_toggle` `id`: every function traced on `node` now, or why the
+    /// toggle did nothing.
+    Traced {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        points: Vec<TracePoint>,
+        error: Option<String>,
+    },
+    /// The calls traced functions saw on `node` since the last message, the functions
+    /// traced now, how many calls were dropped for coming too fast, and why tracing ended,
+    /// if it did. An empty `points` means nothing is traced any more.
+    TraceEvents {
+        project: PathBuf,
+        node: String,
+        points: Vec<TracePoint>,
+        events: Vec<TraceEvent>,
+        dropped: u64,
+        notice: Option<String>,
     },
     /// More output of test run `id`, in whole lines and without colour codes.
     TestOutput {
@@ -326,6 +360,41 @@ pub enum BuildState {
         ms: u64,
         diagnostics: Vec<BuildDiagnostic>,
     },
+}
+
+/// A traced function. `line`, counted from 1, is where it starts in `file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TracePoint {
+    pub module: String,
+    pub function: String,
+    pub arity: u32,
+    pub file: PathBuf,
+    pub line: u32,
+}
+
+/// What a traced call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceKind {
+    Call,
+    Return,
+    Exception,
+}
+
+/// One call to a traced function, its return, or its exception. `text` is the call with
+/// its arguments, the value returned, or the exception. `depth` counts the traced calls of
+/// the same process that this one is inside. `at_us` is the node's clock in microseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceEvent {
+    pub pid: String,
+    pub name: String,
+    pub kind: TraceKind,
+    pub module: String,
+    pub function: String,
+    pub arity: u32,
+    pub depth: u32,
+    pub at_us: u64,
+    pub text: String,
 }
 
 /// One compiler message. `line` and `column` count from 1; `None` when the compiler did not

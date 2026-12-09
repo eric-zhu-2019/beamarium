@@ -139,11 +139,15 @@ type FormatTask = Task<Result<Vec<Edit>, format::Skipped>>;
 /// How long a save's notice shows.
 const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Called with a file and a line, counted from 1, when the gutter beside it is clicked.
+pub type OnGutter = Rc<dyn Fn(PathBuf, u32, &mut Window, &mut gpui::App)>;
+
 struct Tab {
     path: PathBuf,
     title: SharedString,
     state: Entity<EditorState>,
     _edits: Subscription,
+    _trace_marks: Option<gpui_component::input::LineDecorationCollection>,
 }
 
 /// Timings for the perf probe: file click to first paint, and keystroke to painted frame.
@@ -270,6 +274,11 @@ pub struct EditorPane {
     /// The Docs panel. While it follows, it shows what the pointer rests on, in place of
     /// the popup over the code.
     pub docs: Option<WeakEntity<crate::docs::DocsPanel>>,
+    /// Where traced functions start, which the gutter marks.
+    pub trace_marks: crate::trace_view::Marks,
+    /// What a click in the gutter's marker column does: traces the function at the line,
+    /// counted from 1, or ends its trace.
+    pub on_gutter: Option<OnGutter>,
     /// The workspace folder. Files outside it, or in its dependencies and build output, open
     /// read-only, so a definition in the toolchain or a dependency is never saved over.
     pub root: Option<PathBuf>,
@@ -338,6 +347,8 @@ impl EditorPane {
             open_error: None,
             watch: None,
             docs: None,
+            trace_marks: Default::default(),
+            on_gutter: None,
             root: None,
             locked: BTreeSet::new(),
             completion: None,
@@ -347,6 +358,13 @@ impl EditorPane {
             vim: None,
             diagrams: None,
             closing: BTreeSet::new(),
+        }
+    }
+
+    /// Draws every open file's gutter again, after the traced functions changed.
+    pub fn redraw_gutters(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.state.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -844,11 +862,23 @@ impl EditorPane {
                 cx.notify();
             }
         });
+        // Only Elixir and Erlang code runs on the node, so only it can be traced.
+        let traceable = matches!(languages::for_path(&path), "elixir" | "erlang");
+        let trace_marks = traceable.then(|| {
+            let gutter = Rc::new(crate::trace_view::Gutter {
+                marks: self.trace_marks.clone(),
+                path: path.clone(),
+            });
+            state.update(cx, |state, cx| {
+                state.create_line_decorations_collection(gutter, cx)
+            })
+        });
         self.tabs.push(Tab {
             path: path.clone(),
             title: title.into(),
             state,
             _edits: edits,
+            _trace_marks: trace_marks,
         });
         self.open_to_server(&path);
         self.show_diagnostics(&path, cx);
@@ -1521,6 +1551,11 @@ impl Render for EditorPane {
                     .min_h_0()
                     .relative()
                     .capture_any_mouse_down(go_to_definition_on_first_click(state.clone()))
+                    .capture_any_mouse_down(trace_on_gutter_click(
+                        state.clone(),
+                        path.clone(),
+                        self.on_gutter.clone(),
+                    ))
                     .when(vim_on, |d| {
                         d.on_mouse_up(
                             gpui::MouseButton::Left,
@@ -1615,6 +1650,38 @@ impl Render for EditorPane {
                 .absolute()
                 .size_0(),
             )
+    }
+}
+
+/// A click in the gutter's marker column traces the function at that line, or ends its
+/// trace. Other clicks go on to the editor.
+fn trace_on_gutter_click(
+    state: Entity<EditorState>,
+    path: PathBuf,
+    on_gutter: Option<OnGutter>,
+) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+    move |event, window, cx| {
+        let Some(on_gutter) = on_gutter.as_ref() else {
+            return;
+        };
+        if event.button != gpui::MouseButton::Left {
+            return;
+        }
+        let hit = state.read(cx).hit_test(event.position);
+        if let Some(gpui_component::input::InputHit {
+            area:
+                gpui_component::input::InputHitArea::Gutter {
+                    column: Some(gpui_component::input::GutterColumn::Icons),
+                    ..
+                },
+            row: Some(row),
+            spacer: false,
+            ..
+        }) = hit
+        {
+            on_gutter(path.clone(), row as u32 + 1, window, cx);
+            cx.stop_propagation();
+        }
     }
 }
 

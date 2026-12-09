@@ -7,7 +7,8 @@
 
 -export([info/0, procs/1, proc_detail/2, cluster/1, tree/2, tree_page/3, neighborhood/2,
          sync_code/1, kill_old_code/2, expand/1, eval/1, eval_stop/0, upgraded/0, repl_keeper/0,
-         repl_keep/1, repl_worker/0, repl_io/2]).
+         repl_keep/1, repl_worker/0, repl_io/2, trace_toggle/1, trace_clear/0, trace_take/1,
+         tracer/0, trace_keep/1]).
 
 info() ->
     #{otp_release => list_to_binary(erlang:system_info(otp_release)),
@@ -862,10 +863,9 @@ eval_stop() ->
 
 %% A new version of this module was loaded: the REPL's waiting processes move to it.
 upgraded() ->
-    case erlang:whereis(beamarium_repl) of
-        undefined -> ok;
-        Keeper -> Keeper ! upgrade, ok
-    end.
+    [Pid ! upgrade || Name <- [beamarium_repl, beamarium_tracer],
+                      Pid <- [erlang:whereis(Name)], is_pid(Pid)],
+    ok.
 
 repl() ->
     case erlang:whereis(beamarium_repl) of
@@ -1110,4 +1110,392 @@ written(Chars) ->
     case unicode:characters_to_binary(Chars) of
         Text when is_binary(Text) -> Text;
         _ -> <<>>
+    end.
+
+%% Tracing. One process per node, registered as beamarium_tracer, owns the trace session,
+%% so the session lives as long as it does. It writes each event to text as it comes, so
+%% the node never keeps a traced term, and it ends every trace when calls come faster than
+%% a person can read them.
+
+%% Traces the function at `line` of `file`, or ends its trace when it has one. `rel` is the
+%% file's path inside the project, which finds the module when the node names the file by
+%% another path to it.
+trace_toggle(#{file := File, rel := Rel, line := Line})
+  when is_binary(File), is_binary(Rel), is_integer(Line) ->
+    trace_call({toggle, File, Rel, Line}).
+
+trace_clear() ->
+    case erlang:whereis(beamarium_tracer) of
+        undefined -> #{points => []};
+        _ -> trace_call(clear)
+    end.
+
+%% The traced functions and the events since the last take.
+trace_take(#{limit := Limit}) when is_integer(Limit) ->
+    case erlang:whereis(beamarium_tracer) of
+        undefined -> #{points => [], events => [], dropped => 0, notice => nil};
+        _ -> trace_call({take, Limit})
+    end.
+
+trace_call(Request) ->
+    Tracer = tracer_pid(),
+    Ref = erlang:monitor(process, Tracer),
+    Tracer ! {call, self(), Ref, Request},
+    receive
+        {Ref, Reply} ->
+            erlang:demonitor(Ref, [flush]),
+            Reply;
+        {'DOWN', Ref, process, _, Reason} ->
+            {error, text("The tracer stopped: ~tP", [Reason, 10])}
+    after 10000 ->
+        erlang:demonitor(Ref, [flush]),
+        {error, <<"The tracer did not answer">>}
+    end.
+
+tracer_pid() ->
+    case erlang:whereis(beamarium_tracer) of
+        undefined ->
+            Pid = erlang:spawn(beamarium_agent, tracer, []),
+            try erlang:register(beamarium_tracer, Pid) of
+                true -> Pid
+            catch
+                error:badarg ->
+                    erlang:exit(Pid, kill),
+                    tracer_pid()
+            end;
+        Pid ->
+            Pid
+    end.
+
+tracer() ->
+    beamarium_agent:trace_keep(#{session => undefined, points => [], events => [], count => 0,
+                                 dropped => 0, depth => #{}, second => 0, calls => 0,
+                                 notice => nil}).
+
+%% Every turn of the loop is a call by the module's name, so the tracer moves to a new
+%% version of this module at its next message, and its state keeps its keys.
+trace_keep(State) ->
+    Wait = case maps:get(session, State) of
+        undefined -> infinity;
+        _ -> 5000
+    end,
+    receive
+        {call, From, Ref, Request} ->
+            {Reply, Next} = trace_handle(Request, State),
+            From ! {Ref, Reply},
+            beamarium_agent:trace_keep(Next);
+        Event when element(1, Event) =:= trace_ts ->
+            beamarium_agent:trace_keep(trace_event(Event, State));
+        _ ->
+            beamarium_agent:trace_keep(State)
+    after Wait ->
+        beamarium_agent:trace_keep(trace_unread(State))
+    end.
+
+%% Beamarium reads the calls a few times a second. When it has not for 10 seconds it has
+%% gone, and a trace nobody reads only slows the node, so every trace ends.
+trace_read(State) ->
+    State#{taken => erlang:monotonic_time(millisecond)}.
+
+trace_unread(#{session := undefined} = State) ->
+    State;
+trace_unread(State) ->
+    Since = erlang:monotonic_time(millisecond) - maps:get(taken, State, 0),
+    case Since > 10000 of
+        true -> trace_off(State, <<"Tracing ended: Beamarium stopped reading the calls.">>);
+        false -> State
+    end.
+
+trace_handle({toggle, File, Rel, Line}, State0) ->
+    #{points := Points} = State = trace_rearm(trace_read(State0)),
+    case trace_find(File, Rel, Line) of
+        {error, Message} ->
+            {{error, Message}, State};
+        {ok, Module, Found} ->
+            Here = [P || P = #{module := M, function := F, arity := A} <- Points, M =:= Module,
+                         lists:member({F, A}, [{FF, FA} || {FF, FA, _} <- Found])],
+            case Here of
+                [] ->
+                    State1 = trace_session(State),
+                    Md5 = Module:module_info(md5),
+                    Stamp = beam_stamp(Module),
+                    New = [#{module => Module, function => F, arity => A, file => File,
+                             line => L, md5 => Md5, stamp => Stamp} || {F, A, L} <- Found],
+                    [trace_pattern(maps:get(session, State1), P, true) || P <- New],
+                    Next = State1#{points := Points ++ New},
+                    {#{points => points_out(Next)}, Next};
+                _ ->
+                    [trace_pattern(maps:get(session, State), P, false) || P <- Here],
+                    Next = trace_ended(State#{points := Points -- Here}),
+                    {#{points => points_out(Next)}, Next}
+            end
+    end;
+trace_handle(clear, State) ->
+    Next = trace_off(State, nil),
+    {#{points => []}, Next};
+trace_handle({take, Limit}, State) ->
+    State1 = trace_rearm(trace_read(State)),
+    #{events := Events, count := Count, dropped := Dropped, notice := Notice} = State1,
+    All = lists:reverse(Events),
+    {Taken, Kept} = case Count > Limit of
+        true -> lists:split(Limit, All);
+        false -> {All, []}
+    end,
+    Reply = #{points => points_out(State1), events => Taken, dropped => Dropped,
+              notice => Notice},
+    %% A burst leaves a large heap behind, which an idle tracer would keep.
+    _ = Kept =:= [] andalso erlang:garbage_collect(),
+    {Reply, State1#{events := lists:reverse(Kept), count := length(Kept), dropped := 0,
+                    notice := nil}}.
+
+points_out(#{points := Points}) ->
+    [#{module => atom_text(M), function => atom_to_binary(F, utf8), arity => A, file => File,
+       line => L} || #{module := M, function := F, arity := A, file := File, line := L} <- Points].
+
+%% The session starts with the first trace and ends with the last, so a node with nothing
+%% traced pays nothing.
+trace_session(#{session := undefined} = State) ->
+    Session = case trace_sessions() of
+        true ->
+            S = trace:session_create(beamarium, self(), []),
+            _ = trace:process(S, all, true, [call, timestamp]),
+            _ = trace:process(S, self(), false, [call]),
+            S;
+        false ->
+            _ = erlang:trace(all, true, [call, {tracer, self()}, timestamp]),
+            _ = erlang:trace(self(), false, [call]),
+            legacy
+    end,
+    State#{session := Session};
+trace_session(State) ->
+    State.
+
+%% Trace sessions came in OTP 27. Before them the node has one call tracer for each
+%% process, which Beamarium then shares with dbg and its like.
+trace_sessions() ->
+    _ = code:ensure_loaded(trace),
+    erlang:function_exported(trace, session_create, 3).
+
+trace_pattern(Session, #{module := M, function := F, arity := A}, On) ->
+    Spec = case On of
+        true -> [{'_', [], [{exception_trace}]}];
+        false -> false
+    end,
+    try
+        case Session of
+            legacy -> erlang:trace_pattern({M, F, A}, Spec, [local]);
+            undefined -> 0;
+            S -> trace:function(S, {M, F, A}, Spec, [local])
+        end
+    catch
+        _:_ -> 0
+    end.
+
+trace_ended(#{points := []} = State) -> trace_off(State, nil);
+trace_ended(State) -> State.
+
+trace_off(#{session := Session, points := Points} = State, Notice) ->
+    [trace_pattern(Session, P, false) || P <- Points],
+    case Session of
+        undefined -> ok;
+        legacy -> quietly(fun() -> erlang:trace(all, false, [call]) end);
+        S -> quietly(fun() -> trace:session_destroy(S) end)
+    end,
+    State#{session := undefined, points := [], depth := #{}, notice := Notice}.
+
+%% A new version of a traced module drops its trace, so each take sets it again. A build
+%% that changes only where functions sit leaves the loaded code as it was, so each take also
+%% reads the lines again when the module's beam file changed.
+trace_rearm(#{session := Session, points := Points} = State) ->
+    {Kept, Gone} = lists:foldr(
+        fun(P, {K, G}) ->
+            case trace_moved(P) of
+                {same, P1} ->
+                    {[P1 | K], G};
+                {moved, P1} ->
+                    trace_pattern(Session, P1, true),
+                    {[P1 | K], G};
+                gone ->
+                    {K, [P | G]}
+            end
+        end,
+        {[], []},
+        Points),
+    State1 = State#{points := Kept},
+    case Gone of
+        [] ->
+            State1;
+        _ ->
+            Names = lists:join(<<", ">>, [mfa_text({M, F, A}) || #{module := M, function := F, arity := A} <- Gone]),
+            Notice = iolist_to_binary([Names, <<" is gone from the code, so its trace ended.">>]),
+            (trace_ended(State1))#{notice := Notice}
+    end.
+
+%% `same` with the point's line read again when only the beam file changed, `moved` when
+%% a new version is loaded and the trace must be set on it, `gone` when that version has no
+%% such function.
+trace_moved(#{module := M, function := F, arity := A, md5 := Md5} = P) ->
+    Stamp = beam_stamp(M),
+    case erlang:module_loaded(M) of
+        false ->
+            {same, P};
+        true ->
+            Now = M:module_info(md5),
+            case {Now =:= Md5, Stamp =:= maps:get(stamp, P, undefined)} of
+                {true, true} ->
+                    {same, P};
+                {SameCode, _} ->
+                    Line = [L || {Fn, Ar, L} <- trace_functions(M), Fn =:= F, Ar =:= A],
+                    case {SameCode, Line} of
+                        {true, [L | _]} -> {same, P#{stamp => Stamp, line := L}};
+                        {true, []} -> {same, P#{stamp => Stamp}};
+                        {false, [L | _]} -> {moved, P#{stamp => Stamp, md5 := Now, line := L}};
+                        {false, []} -> gone
+                    end
+            end
+    end.
+
+beam_stamp(M) ->
+    case code:which(M) of
+        Path when is_list(Path) ->
+            case file:read_file_info(Path, [{time, posix}]) of
+                {ok, Info} -> {element(2, Info), element(6, Info), element(12, Info)};
+                _ -> undefined
+            end;
+        _ ->
+            undefined
+    end.
+
+quietly(Fun) ->
+    try Fun() catch _:_ -> ok end.
+
+%% The module that `file` built, and the functions that start on the line of the one
+%% `line` is in: one, or several when default arguments make more than one arity.
+trace_find(File, Rel, Line) ->
+    Path = binary_to_list(File),
+    Tail = "/" ++ binary_to_list(Rel),
+    Sources = [{M, S} || {M, _} <- code:all_loaded(), S <- [module_source(M)], S =/= undefined],
+    Exact = [M || {M, S} <- Sources, S =:= Path],
+    Near = [M || {M, S} <- Sources, lists:suffix(Tail, S), string:find(S, "/deps/") =:= nomatch],
+    case Exact ++ Near of
+        [] ->
+            {error, <<"No module on the node comes from this file. Save the file so it builds, "
+                      "and start the node if it is not up.">>};
+        Modules ->
+            trace_in(lists:usort(Modules), Line)
+    end.
+
+trace_in([], _Line) ->
+    {error, <<"No function starts at or above this line.">>};
+trace_in([Module | Rest], Line) ->
+    Functions = trace_functions(Module),
+    Above = [L || {_, _, L} <- Functions, L =< Line],
+    case Above of
+        [] ->
+            trace_in(Rest, Line);
+        _ ->
+            Start = lists:max(Above),
+            {ok, Module, [F || F = {_, _, L} <- Functions, L =:= Start]}
+    end.
+
+module_source(M) ->
+    try proplists:get_value(source, M:module_info(compile)) of
+        Source when is_list(Source) -> Source;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
+
+%% Each function the user wrote, with the line it starts on, from the module's debug info.
+trace_functions(M) ->
+    try
+        Beam = code:which(M),
+        {ok, {M, [{debug_info, {debug_info_v1, Backend, Data}}]}} =
+            beam_lib:chunks(Beam, [debug_info]),
+        {ok, Forms} = Backend:debug_info(erlang_v1, M, Data, []),
+        [{F, A, erl_anno:line(Anno)} || {function, Anno, F, A, _} <- Forms,
+                                        not erl_anno:generated(Anno),
+                                        user_written(F), is_integer(erl_anno:line(Anno)),
+                                        erl_anno:line(Anno) > 0]
+    catch
+        _:_ -> []
+    end.
+
+user_written(module_info) -> false;
+user_written(F) ->
+    case atom_to_list(F) of
+        "__" ++ _ -> false;
+        "-" ++ _ -> false;
+        _ -> true
+    end.
+
+trace_event(Event, #{count := Count, dropped := Dropped} = State) ->
+    State1 = trace_counted(State),
+    case maps:get(session, State1) of
+        undefined ->
+            State1;
+        _ when Count >= 2000 ->
+            State1#{dropped := Dropped + 1};
+        _ ->
+            case trace_row(Event, State1) of
+                {Row, Depth} ->
+                    #{events := Events} = State1,
+                    State1#{events := [Row | Events], count := Count + 1, depth := Depth};
+                skip ->
+                    State1
+            end
+    end.
+
+%% Ends every trace once calls come faster than 2000 a second.
+trace_counted(#{second := Second, calls := Calls} = State) ->
+    Now = erlang:monotonic_time(second),
+    case Now =:= Second of
+        false ->
+            trace_unread(State#{second := Now, calls := 1});
+        true when Calls + 1 > 2000 ->
+            trace_off(State, <<"Tracing ended: more than 2000 calls a second. "
+                               "Trace a function that is called less often.">>);
+        true ->
+            State#{calls := Calls + 1}
+    end.
+
+trace_row({trace_ts, Pid, call, {M, F, Args}, Ts}, #{depth := Depth}) ->
+    D = maps:get(Pid, Depth, 0),
+    Row = row_of(Pid, call, M, F, length(Args), D, Ts, call_text(M, F, Args)),
+    {Row, maps:put(Pid, D + 1, Depth)};
+trace_row({trace_ts, Pid, return_from, {M, F, A}, Value, Ts}, #{depth := Depth}) ->
+    D = max(maps:get(Pid, Depth, 1) - 1, 0),
+    {row_of(Pid, return, M, F, A, D, Ts, value_text(Value)), maps:put(Pid, D, Depth)};
+trace_row({trace_ts, Pid, exception_from, {M, F, A}, {Class, Reason}, Ts}, #{depth := Depth}) ->
+    D = max(maps:get(Pid, Depth, 1) - 1, 0),
+    Text = iolist_to_binary([atom_to_binary(Class, utf8), <<": ">>, value_text(Reason)]),
+    {row_of(Pid, exception, M, F, A, D, Ts, Text), maps:put(Pid, D, Depth)};
+trace_row(_, _) ->
+    skip.
+
+row_of(Pid, Kind, M, F, A, Depth, {Mega, Sec, Micro}, Text) ->
+    Name = case erlang:process_info(Pid, registered_name) of
+        {registered_name, N} when is_atom(N) -> atom_text(N);
+        _ -> <<>>
+    end,
+    #{pid => pid_text(Pid), name => Name, kind => Kind, module => atom_text(M),
+      function => atom_to_binary(F, utf8), arity => A, depth => Depth,
+      at_us => (Mega * 1000000 + Sec) * 1000000 + Micro, text => short(Text)}.
+
+call_text(M, F, Args) ->
+    Sep = case is_elixir(M) of true -> <<".">>; false -> <<":">> end,
+    iolist_to_binary([atom_text(M), Sep, atom_to_binary(F, utf8), <<"(">>,
+                      lists:join(<<", ">>, [value_text(A) || A <- Args]), <<")">>]).
+
+value_text(Term) ->
+    try
+        term_text(Term)
+    catch
+        _:_ -> text("~0tP", [Term, 8])
+    end.
+
+short(Text) ->
+    case string:length(Text) > 300 of
+        true -> unicode:characters_to_binary([string:slice(Text, 0, 300), <<"...">>]);
+        false -> Text
     end.

@@ -18,7 +18,8 @@ defmodule Beamarium.ProtocolFixturesTest do
                 snapshot_cluster.json snapshot_neighborhood.json snapshot_tree.json
                 subscribe_cluster.json subscribe_neighborhood.json subscribe_tree.json
                 test.json test_output.json test_stop.json tested.json
-                toolchain.json toolchain_env.json unsubscribe.json workspace.json)
+                toolchain.json toolchain_env.json trace_clear.json trace_events.json
+                trace_toggle.json traced.json unsubscribe.json workspace.json)
 
     for file <- files do
       bytes = File.read!(file)

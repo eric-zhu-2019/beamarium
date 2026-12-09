@@ -194,6 +194,38 @@ defmodule Beamarium.AgentTest do
     :erpc.call(node, :erlang, :exit, [pid, :kill])
   end
 
+  test "a traced function's calls come with their arguments, results and nesting",
+       %{node: node, project: project} do
+    file = Path.join(project, "lib/toy_mix/counter.ex")
+    rel = "lib/toy_mix/counter.ex"
+
+    assert {:ok, [%{function: "bump", arity: 0, line: 6}]} =
+             Agent.trace_toggle(node, file, rel, 6)
+
+    assert {:ok, points} = Agent.trace_toggle(node, file, rel, 5)
+    assert Enum.map(points, & &1.function) == ["bump", "increment"]
+
+    assert :erpc.call(node, ToyMix.Counter, :bump, []) == 1
+    assert {:ok, %{events: events, dropped: 0, notice: nil}} = Agent.trace_take(node, 100)
+
+    assert [
+             {:call, 0, "ToyMix.Counter.bump()"},
+             {:call, 1, "ToyMix.Counter.increment()"},
+             {:return, 1, "1"},
+             {:return, 0, "1"}
+           ] = Enum.map(events, &{&1.kind, &1.depth, &1.text})
+
+    assert {:ok, [%{function: "increment"}]} = Agent.trace_toggle(node, file, rel, 6)
+    assert {:ok, []} = Agent.trace_clear(node)
+    assert {:ok, %{points: [], events: []}} = Agent.trace_take(node, 100)
+  end
+
+  test "a file the node has no module from cannot be traced", %{node: node, project: project} do
+    file = Path.join(project, "lib/toy_mix/nowhere.ex")
+    assert {:error, message} = Agent.trace_toggle(node, file, "lib/toy_mix/nowhere.ex", 3)
+    assert message =~ "No module on the node comes from this file"
+  end
+
   test "a process id from elsewhere is refused", %{node: node} do
     assert Agent.proc_detail(node, "not a pid") == {:error, "not a process id"}
     assert Agent.proc_detail(node, "<0.999999.0>") == {:error, "the process has exited"}

@@ -151,6 +151,20 @@ defmodule Beamarium.Protocol do
 
   @old_code_procs {:list, {:map, [pid: :string, name: :string]}}
 
+  @trace_point [module: :string, function: :string, arity: :int, file: :string, line: :int]
+
+  @trace_event [
+    pid: :string,
+    name: :string,
+    kind: {:enum, %{"call" => :call, "return" => :return, "exception" => :exception}},
+    module: :string,
+    function: :string,
+    arity: :int,
+    depth: :int,
+    at_us: :int,
+    text: :string
+  ]
+
   @module_reloads %{
     "loaded" => [module: :string],
     "blocked" => [module: :string, procs: @old_code_procs, loaded: :bool],
@@ -188,6 +202,28 @@ defmodule Beamarium.Protocol do
       {Eval, [id: :int, project: :string, node: :string, lang: {:enum, @langs}, code: :string]},
     "eval_stop" => {EvalStop, [project: :string, node: :string]},
     "build_project" => {BuildProject, [project: :string]},
+    "trace_toggle" =>
+      {TraceToggle, [id: :int, project: :string, node: :string, file: :string, line: :int]},
+    "trace_clear" => {TraceClear, [project: :string, node: :string]},
+    "traced" =>
+      {Traced,
+       [
+         id: :int,
+         project: :string,
+         node: :string,
+         points: {:list, {:map, @trace_point}},
+         error: {:nullable, :string}
+       ]},
+    "trace_events" =>
+      {TraceEvents,
+       [
+         project: :string,
+         node: :string,
+         points: {:list, {:map, @trace_point}},
+         events: {:list, {:map, @trace_event}},
+         dropped: :int,
+         notice: {:nullable, :string}
+       ]},
     "test" =>
       {Test, [id: :int, project: :string, file: {:nullable, :string}, line: {:nullable, :int}]},
     "test_stop" => {TestStop, [project: :string]},

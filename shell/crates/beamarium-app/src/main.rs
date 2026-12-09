@@ -18,6 +18,7 @@ mod servers_view;
 mod settings_view;
 mod shortcuts;
 mod test_runs;
+mod trace_view;
 mod tree;
 mod window_state;
 
@@ -168,6 +169,7 @@ pub struct Workspace {
     resizing: Option<pane_sizes::Drag>,
     pub console: Entity<console::Console>,
     pub tests: Entity<test_runs::TestsPanel>,
+    pub traces: Entity<trace_view::TracePanel>,
     /// The user asked for the build that runs, so its errors bring up the Problems tab.
     asked_build: bool,
     /// Which panel the bottom pane shows.
@@ -486,6 +488,41 @@ impl Workspace {
                 });
                 return;
             }
+            CoreUpdate::Runtime(ToShell::Traced {
+                project,
+                node,
+                points,
+                error,
+                ..
+            }) => {
+                match error {
+                    Some(error) => self.say(&error, cx),
+                    None => {
+                        let first = self.traces.read(cx).points().is_empty() && !points.is_empty();
+                        self.traces
+                            .update(cx, |t, cx| t.set_points((project, node), points, cx));
+                        if first {
+                            self.show_bottom(BottomTab::Trace, cx);
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            CoreUpdate::Runtime(ToShell::TraceEvents {
+                project,
+                node,
+                points,
+                events,
+                dropped,
+                notice,
+            }) => {
+                self.traces.update(cx, |t, cx| {
+                    t.took((project, node), points, events, dropped, notice, cx)
+                });
+                cx.notify();
+                return;
+            }
             CoreUpdate::Runtime(ToShell::TestOutput { id, text }) => {
                 self.tests
                     .update(cx, |tests, cx| tests.output(id, &text, cx));
@@ -697,6 +734,43 @@ impl Workspace {
         self.core.send(ToCore::BuildProject { project });
     }
 
+    /// Traces the function that `line` of `path`, counted from 1, is in, on the project's
+    /// node, or ends its trace. The node finds the function in the code it runs, so the
+    /// file must be saved.
+    pub fn toggle_trace(&mut self, path: PathBuf, line: u32, cx: &mut Context<Self>) {
+        let Some(project) = self.project_of(&path) else {
+            return self.say("Only code in the project can be traced.", cx);
+        };
+        let Some(node) = self.runtime.read(cx).model.up_node().map(str::to_string) else {
+            return self.say(
+                "Start the node in the Runtime panel to trace calls on it.",
+                cx,
+            );
+        };
+        if self.editor.read(cx).unsaved_under(&path).is_some() {
+            return self.say(
+                "Save the file first, so the node runs the code you see.",
+                cx,
+            );
+        }
+        self.core.request(|id| ToCore::TraceToggle {
+            id,
+            project,
+            node,
+            file: path,
+            line,
+        });
+    }
+
+    /// Traces the function the cursor is in, or ends its trace.
+    pub fn toggle_trace_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(place) = self.editor.read(cx).cursor_place(cx) else {
+            return self.say("Open a file to trace a function in it.", cx);
+        };
+        let at = gpui_component::RopeExt::offset_to_position(&place.text, place.offset);
+        self.toggle_trace(place.path, at.line + 1, cx);
+    }
+
     /// Runs unit tests and shows the Tests tab.
     pub fn run_tests(&mut self, run: TestRun, cx: &mut Context<Self>) {
         let Some(project) = self.command_project(cx) else {
@@ -823,6 +897,7 @@ pub enum BottomTab {
     Console,
     Problems,
     Tests,
+    Trace,
 }
 
 /// Which tests a command runs.
@@ -1038,6 +1113,10 @@ impl Render for Workspace {
             0 => "Tests".into(),
             failed => format!("Tests ({failed})").into(),
         };
+        let trace_heading: SharedString = match self.traces.read(cx).points().len() {
+            0 => "Trace".into(),
+            traced => format!("Trace ({traced})").into(),
+        };
         let heading = |text: SharedString| {
             div()
                 .px_2()
@@ -1179,12 +1258,22 @@ impl Render for Workspace {
                                 cx.listener(|ws, _, _, cx| ws.show_bottom(BottomTab::Tests, cx)),
                             ),
                     )
-                    .child(heading("Trace".into())),
+                    .child(
+                        heading(trace_heading)
+                            .id("bottom-trace")
+                            .when(self.bottom == BottomTab::Trace, |d| {
+                                d.text_color(theme.foreground)
+                            })
+                            .on_click(
+                                cx.listener(|ws, _, _, cx| ws.show_bottom(BottomTab::Trace, cx)),
+                            ),
+                    ),
             )
             .map(|d| match self.bottom {
                 BottomTab::Console => d.child(div().flex_1().min_h_0().child(self.console.clone())),
                 BottomTab::Problems => d.child(problems_list),
                 BottomTab::Tests => d.child(div().flex_1().min_h_0().child(self.tests.clone())),
+                BottomTab::Trace => d.child(div().flex_1().min_h_0().child(self.traces.clone())),
             })
             .child(grip(Pane::Bottom));
         let restart = (self.status == CoreStatus::Stopped).then(|| {
@@ -1662,6 +1751,10 @@ fn main() {
                             tests: cx.new(|_| {
                                 test_runs::TestsPanel::new(core.clone(), editor.downgrade())
                             }),
+                            traces: cx.new(|cx| {
+                                let marks = editor.read(cx).trace_marks.clone();
+                                trace_view::TracePanel::new(core.clone(), editor.downgrade(), marks)
+                            }),
                             core,
                             servers,
                             clients: BTreeMap::new(),
@@ -1706,6 +1799,12 @@ fn main() {
                         ws.update(cx, |_, cx| {
                             cx.observe_window_bounds(window, Workspace::main_bounds_changed)
                                 .detach()
+                        });
+                        let weak = ws.downgrade();
+                        ws.read(cx).editor.clone().update(cx, |pane, _| {
+                            pane.on_gutter = Some(Rc::new(move |path, line, _, cx| {
+                                let _ = weak.update(cx, |ws, cx| ws.toggle_trace(path, line, cx));
+                            }));
                         });
                         workspace = Some(ws.clone());
                         cx.new(|cx| Root::new(ws, window, cx))

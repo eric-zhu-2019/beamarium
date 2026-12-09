@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use beamarium_protocol::{
     BuildDiagnostic, BuildState, Edge, EdgeKind, Graph, GraphDiff, Lang, ModuleReload, NodeRole,
     NodeState, OldCodeProc, ProcInfo, ProcRow, ProcSort, Project, ProjectKind, SavedFile, Severity,
-    Shown, ToCore, ToShell, Vertex, VertexInfo, View, decode, encode, read_frame, write_frame,
+    Shown, ToCore, ToShell, TraceEvent, TraceKind, TracePoint, Vertex, VertexInfo, View, decode,
+    encode, read_frame, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,6 +27,8 @@ fn to_core_name(m: &ToCore) -> &'static str {
         ToCore::BuildProject { .. } => "build_project",
         ToCore::Test { .. } => "test",
         ToCore::TestStop { .. } => "test_stop",
+        ToCore::TraceToggle { .. } => "trace_toggle",
+        ToCore::TraceClear { .. } => "trace_clear",
         ToCore::Subscribe { view, .. } => match view {
             View::Cluster => "subscribe_cluster",
             View::Tree { .. } => "subscribe_tree",
@@ -59,6 +62,8 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         ToShell::Expanded { .. } => "expanded",
         ToShell::TestOutput { .. } => "test_output",
         ToShell::Tested { .. } => "tested",
+        ToShell::Traced { .. } => "traced",
+        ToShell::TraceEvents { .. } => "trace_events",
         ToShell::Snapshot { graph, .. } => match graph.vertices.first().map(|v| &v.info) {
             Some(VertexInfo::Node { .. }) => "snapshot_cluster",
             Some(VertexInfo::Process { .. }) => "snapshot_neighborhood",
@@ -130,6 +135,17 @@ fn to_core_examples() -> Vec<ToCore> {
         },
         ToCore::TestStop {
             project: "/work/toy_mix".into(),
+        },
+        ToCore::TraceToggle {
+            id: 15,
+            project: "/work/toy_mix".into(),
+            node: "beamarium_toy_mix_k3x9@localhost".into(),
+            file: "/work/toy_mix/lib/toy_mix/counter.ex".into(),
+            line: 12,
+        },
+        ToCore::TraceClear {
+            project: "/work/toy_mix".into(),
+            node: "beamarium_toy_mix_k3x9@localhost".into(),
         },
         ToCore::Expand {
             id: 13,
@@ -502,6 +518,44 @@ fn to_shell_examples() -> Vec<ToShell> {
             id: 14,
             text: "$ mix test test/toy_mix_test.exs:5\n".into(),
         },
+        ToShell::Traced {
+            id: 15,
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            points: vec![point()],
+            error: None,
+        },
+        ToShell::TraceEvents {
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            points: vec![point()],
+            events: vec![
+                TraceEvent {
+                    pid: "<0.215.0>".into(),
+                    name: "ToyMix.Counter".into(),
+                    kind: TraceKind::Call,
+                    module: "ToyMix.Counter".into(),
+                    function: "handle_call".into(),
+                    arity: 3,
+                    depth: 0,
+                    at_us: 1_796_797_473_903_120,
+                    text: "ToyMix.Counter.handle_call(:bump, {#PID<0.300.0>, ...}, 4)".into(),
+                },
+                TraceEvent {
+                    pid: "<0.215.0>".into(),
+                    name: "ToyMix.Counter".into(),
+                    kind: TraceKind::Return,
+                    module: "ToyMix.Counter".into(),
+                    function: "handle_call".into(),
+                    arity: 3,
+                    depth: 0,
+                    at_us: 1_796_797_473_903_180,
+                    text: "{:reply, 5, 5}".into(),
+                },
+            ],
+            dropped: 0,
+            notice: None,
+        },
         ToShell::Tested {
             id: 14,
             project: "/work/toy_mix".into(),
@@ -546,6 +600,16 @@ fn to_shell_examples() -> Vec<ToShell> {
 }
 
 const NODE: &str = "beamarium_toy_mix_k3x9@localhost";
+
+fn point() -> TracePoint {
+    TracePoint {
+        module: "ToyMix.Counter".into(),
+        function: "handle_call".into(),
+        arity: 3,
+        file: "/work/toy_mix/lib/toy_mix/counter.ex".into(),
+        line: 12,
+    }
+}
 
 fn node_states() -> Vec<NodeState> {
     vec![

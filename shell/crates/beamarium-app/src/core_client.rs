@@ -536,6 +536,8 @@ impl Supervisor {
                     | ToShell::Expanded { .. }
                     | ToShell::TestOutput { .. }
                     | ToShell::Tested { .. }
+                    | ToShell::Traced { .. }
+                    | ToShell::TraceEvents { .. }
                     | ToShell::Snapshot { .. }
                     | ToShell::Diff { .. }
                     | ToShell::Ended { .. }

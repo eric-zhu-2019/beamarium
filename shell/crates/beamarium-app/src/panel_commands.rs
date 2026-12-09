@@ -10,9 +10,9 @@ use crate::shortcuts::{
     AttachNode, BuildProject, ClearConsole, CompileFile, DetachNode, DiagramFit, DiagramFlip,
     DiagramZoomIn, DiagramZoomOut, DocsBack, EvaluateFile, EvaluateSelection, ExpandMacro,
     InterruptEvaluation, RefreshProcesses, RunFileTests, RunTestAtCursor, RunTests, RunTestsAgain,
-    ShowConsole, ShowDocs, ShowProblems, ShowSupervisionTree, ShowTests, SortByMailbox,
-    SortByMemory, SortByReductions, StartNode, StopNode, StopTests, ToggleConsoleLanguage,
-    ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow,
+    ShowConsole, ShowDocs, ShowProblems, ShowSupervisionTree, ShowTests, ShowTrace, SortByMailbox,
+    SortByMemory, SortByReductions, StartNode, StopAllTraces, StopNode, StopTests,
+    ToggleConsoleLanguage, ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow, ToggleTrace,
 };
 use crate::{BottomTab, RightPane, Workspace};
 
@@ -43,6 +43,9 @@ pub enum Target {
     TestsAgain,
     TestsStop,
     TestsTab,
+    TraceToggle,
+    TraceStop,
+    TraceTab,
 }
 
 macro_rules! targets {
@@ -106,6 +109,9 @@ targets! {
     RunTestsAgain => Target::TestsAgain,
     StopTests => Target::TestsStop,
     ShowTests => Target::TestsTab,
+    ToggleTrace => Target::TraceToggle,
+    StopAllTraces => Target::TraceStop,
+    ShowTrace => Target::TraceTab,
 }
 
 /// Whether the command's button shows right now.
@@ -128,6 +134,8 @@ pub fn available(target: Target, ws: &Workspace, cx: &App) -> bool {
         Target::Tests(_) | Target::TestsTab => true,
         Target::TestsAgain => ws.tests.read(cx).ran(),
         Target::TestsStop => ws.tests.read(cx).running(),
+        Target::TraceToggle | Target::TraceTab => true,
+        Target::TraceStop => !ws.traces.read(cx).points().is_empty(),
     }
 }
 
@@ -169,6 +177,15 @@ fn run(target: Target, ws: &Entity<Workspace>, window: &mut Window, cx: &mut App
         }
         Target::TestsStop => return ws.read(cx).tests.clone().update(cx, |t, _| t.stop()),
         Target::TestsTab => return ws.update(cx, |ws, cx| ws.show_bottom(BottomTab::Tests, cx)),
+        Target::TraceToggle => return ws.update(cx, |ws, cx| ws.toggle_trace_at_cursor(cx)),
+        Target::TraceStop => {
+            return ws
+                .read(cx)
+                .traces
+                .clone()
+                .update(cx, |t, cx| t.stop_all(cx));
+        }
+        Target::TraceTab => return ws.update(cx, |ws, cx| ws.show_bottom(BottomTab::Trace, cx)),
         Target::ShowDocs => {
             ws.update(cx, |ws, cx| {
                 if ws.docs_window.is_none() {

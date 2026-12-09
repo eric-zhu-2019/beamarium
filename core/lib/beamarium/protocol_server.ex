@@ -66,6 +66,17 @@ defmodule Beamarium.ProtocolServer do
       {:ok, %Protocol.TestStop{project: project}} ->
         Beamarium.Tests.stop(project)
 
+      # Finding the function reads the module's debug info, which takes a moment.
+      {:ok, %Protocol.TraceToggle{} = request} ->
+        server = self()
+
+        Task.start(fn ->
+          :gen_tcp.send(socket, Protocol.encode(toggle_trace(request, server)))
+        end)
+
+      {:ok, %Protocol.TraceClear{project: project, node: node}} ->
+        Task.start(fn -> on_node(project, node, &Agent.trace_clear/1) end)
+
       {:ok, %Subscribe{} = request} ->
         Topology.subscribe(request, self())
 
@@ -111,6 +122,11 @@ defmodule Beamarium.ProtocolServer do
   end
 
   def handle_info({:build, message}, socket) do
+    send_checked(socket, message)
+    {:noreply, socket}
+  end
+
+  def handle_info({:tracing, message}, socket) do
     send_checked(socket, message)
     {:noreply, socket}
   end
@@ -224,6 +240,21 @@ defmodule Beamarium.ProtocolServer do
       {:error, reason} when is_binary(reason) -> {:error, reason}
       {:error, reason} -> {:error, "The node did not answer: #{inspect(reason, limit: 5)}"}
       _ -> {:error, "The node is not up"}
+    end
+  end
+
+  defp toggle_trace(%Protocol.TraceToggle{} = request, server) do
+    %{id: id, project: project, node: node, file: file, line: line} = request
+    reply = %Protocol.Traced{id: id, project: project, node: node, points: [], error: nil}
+    rel = Path.relative_to(file, project)
+
+    case on_node(project, node, &Agent.trace_toggle(&1, file, rel, line)) do
+      {:ok, points} ->
+        Beamarium.Tracing.watch(project, node, server)
+        %{reply | points: points}
+
+      {:error, message} ->
+        %{reply | error: message}
     end
   end
 end

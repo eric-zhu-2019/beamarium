@@ -7,13 +7,14 @@ defmodule Beamarium.Application do
     children =
       case System.get_env("BEAMARIUM_SOCKET") do
         nil ->
-          [Beamarium.Projects, Beamarium.Topology, Beamarium.Tests]
+          [Beamarium.Projects, Beamarium.Topology, Beamarium.Tests, Beamarium.Tracing]
 
         path ->
           [
             Beamarium.Projects,
             Beamarium.Topology,
             Beamarium.Tests,
+            Beamarium.Tracing,
             {Beamarium.ProtocolServer, path}
           ]
       end
