@@ -304,11 +304,16 @@ impl Console {
     }
 
     pub fn toggle_lang(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chose_lang = true;
         let lang = match self.model.lang {
             Lang::Elixir => Lang::Erlang,
             Lang::Erlang => Lang::Elixir,
         };
+        self.choose_lang(lang, window, cx);
+    }
+
+    /// The user picked the language, which the project's kind no longer changes.
+    pub fn choose_lang(&mut self, lang: Lang, window: &mut Window, cx: &mut Context<Self>) {
+        self.chose_lang = true;
         self.set_lang(lang, window, cx);
     }
 
@@ -423,10 +428,39 @@ impl Render for Console {
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                 .child(label)
         };
-        let lang = match self.model.lang {
-            Lang::Elixir => "Elixir",
-            Lang::Erlang => "Erlang",
-        };
+        // Both languages show, with the one in use lit, so a click says where it goes.
+        let now = self.model.lang;
+        let side =
+            |id: &'static str, label: &'static str, lang: Lang| {
+                div()
+                    .id(id)
+                    .px_2()
+                    .py(px(1.))
+                    .cursor_pointer()
+                    .when(lang == now, |d| {
+                        d.bg(theme.primary).text_color(theme.primary_foreground)
+                    })
+                    .when(lang != now, |d| {
+                        d.text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.secondary))
+                    })
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("Evaluate in {label}")).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |console, _, window, cx| {
+                        console.choose_lang(lang, window, cx)
+                    }))
+                    .child(label)
+            };
+        let langs = div()
+            .flex()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .overflow_hidden()
+            .child(side("console-elixir", "Elixir", Lang::Elixir))
+            .child(side("console-erlang", "Erlang", Lang::Erlang));
         div()
             .size_full()
             .min_h_0()
@@ -459,6 +493,7 @@ impl Render for Console {
                     .absolute()
                     .top_0()
                     .right_3()
+                    .occlude()
                     .flex()
                     .gap_1()
                     .when(running, |d| {
@@ -471,11 +506,7 @@ impl Render for Console {
                             .on_click(cx.listener(|console, _, _, cx| console.interrupt(cx))),
                         )
                     })
-                    .child(
-                        chip("console-lang", lang, "Switch between Elixir and Erlang").on_click(
-                            cx.listener(|console, _, window, cx| console.toggle_lang(window, cx)),
-                        ),
-                    )
+                    .child(langs)
                     .child(
                         chip("console-clear", "Clear", "Clear the Console (⌃L)").on_click(
                             cx.listener(|console, _, window, cx| console.clear(window, cx)),
