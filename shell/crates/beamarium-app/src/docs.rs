@@ -6,11 +6,11 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div, px, svg,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::ActiveTheme as _;
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_component::tooltip::Tooltip;
 
 use crate::editor::{EditorPane, Place, hover};
 use crate::shortcuts::ToggleDocsWindow;
@@ -191,17 +191,42 @@ impl Render for DocsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let follow = self.model.follow;
+        let history = self.model.history() > 0;
+        let icon = |id: &'static str, path: &'static str, tip: &'static str, lit: bool| {
+            div()
+                .id(id)
+                .size(px(22.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(lit, |d| d.bg(theme.primary))
+                .when(!lit, |d| d.hover(|s| s.bg(theme.secondary)))
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .child(svg().path(path).size(px(14.)).text_color(match lit {
+                    true => theme.primary_foreground,
+                    false => theme.muted_foreground,
+                }))
+        };
+        let (window_icon, window_tip) = match self.in_window {
+            true => ("icons/dock.svg", "Move the panel back into the main window"),
+            false => ("icons/float.svg", "Move the panel to its own window"),
+        };
         let bar = div()
             .flex()
             .items_center()
             .gap_1()
             .child(
-                Button::new("docs-back")
-                    .label("Back")
-                    .xsmall()
-                    .ghost()
-                    .disabled(self.model.history() == 0)
-                    .on_click(cx.listener(|panel, _, _, cx| panel.back(cx))),
+                icon(
+                    "docs-back",
+                    "icons/back.svg",
+                    "Back to the topic before",
+                    false,
+                )
+                .when(!history, |d| d.opacity(0.35).cursor_default())
+                .on_click(cx.listener(|panel, _, _, cx| panel.back(cx))),
             )
             .child(
                 div()
@@ -214,34 +239,27 @@ impl Render for DocsPanel {
             )
             .children(self.model.topic.as_ref().map(|topic| {
                 let url = topic.online.clone();
-                Button::new("docs-online")
-                    .label("Online")
-                    .xsmall()
-                    .ghost()
-                    .tooltip("Search the online docs for this name")
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                icon(
+                    "docs-online",
+                    "icons/online.svg",
+                    "Search the online docs for this name",
+                    false,
+                )
+                .on_click(move |_, _, cx| cx.open_url(&url))
             }))
             .child(
-                Button::new("docs-window")
-                    .label(if self.in_window { "Dock" } else { "Window" })
-                    .xsmall()
-                    .ghost()
-                    .tooltip(match self.in_window {
-                        true => "Move the panel back into the main window",
-                        false => "Move the panel to its own window",
-                    })
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ToggleDocsWindow), cx)
-                    }),
+                icon("docs-window", window_icon, window_tip, false).on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(ToggleDocsWindow), cx)
+                }),
             )
             .child(
-                Button::new("docs-follow")
-                    .label("Follow")
-                    .xsmall()
-                    .when(follow, |b| b.primary())
-                    .when(!follow, |b| b.outline())
-                    .tooltip("Show the name the cursor rests on")
-                    .on_click(cx.listener(|panel, _, _, cx| panel.toggle_follow(cx))),
+                icon(
+                    "docs-follow",
+                    "icons/follow.svg",
+                    "Follow the cursor: show the name it rests on",
+                    follow,
+                )
+                .on_click(cx.listener(|panel, _, _, cx| panel.toggle_follow(cx))),
             );
         let notice = self.notice.clone().map(|text| {
             div()

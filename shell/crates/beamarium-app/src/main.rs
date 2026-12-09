@@ -6,6 +6,7 @@ mod docs;
 mod docs_window;
 mod editor;
 mod palette;
+mod pane_sizes;
 mod panel_commands;
 mod problems;
 mod runtime;
@@ -37,12 +38,14 @@ use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
     App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, canvas, div, px, size,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    SharedString, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div,
+    px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::theme::Theme;
 use gpui_component::{ActiveTheme as _, Root, Sizable as _};
+use pane_sizes::Pane;
 use runtime::RuntimePanel;
 use runtime::diagram_tabs::DiagramTabs;
 use shortcuts::{
@@ -135,6 +138,10 @@ pub struct Workspace {
     pub tree: Entity<FileTree>,
     pub runtime: Entity<RuntimePanel>,
     pub docs: Entity<docs::DocsPanel>,
+    /// How big the panes around the editor are.
+    pub sizes: pane_sizes::Sizes,
+    /// The pane whose edge is being dragged.
+    resizing: Option<pane_sizes::Drag>,
     /// Which panel the right-hand pane shows.
     pub right: RightPane,
     /// The docs window, while the Docs panel is in a window of its own.
@@ -147,6 +154,9 @@ pub struct Workspace {
     /// Keeps the file tree on the editor's active file.
     _active_file: gpui::Subscription,
 }
+
+/// How wide the strip on a pane's edge is that a drag takes hold of.
+const GRIP: f32 = 5.;
 
 /// The longest quit waits for the language servers to stop.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
@@ -658,10 +668,36 @@ impl Render for Workspace {
                 .child(text)
         };
         let entity = cx.entity();
+        // A strip on a pane's inner edge. A drag on it changes the pane's size.
+        let grip = |pane: Pane| {
+            let strip = div().id(("pane-grip", pane as usize)).absolute().occlude();
+            match pane {
+                Pane::Tree => strip.top_0().bottom_0().right_0().w(px(GRIP)),
+                Pane::Right => strip.top_0().bottom_0().left_0().w(px(GRIP)),
+                Pane::Bottom => strip.top_0().left_0().right_0().h(px(GRIP)),
+            }
+            .map(|d| match pane {
+                Pane::Bottom => d.cursor_row_resize(),
+                _ => d.cursor_col_resize(),
+            })
+            .hover(|s| s.bg(theme.drag_border))
+            .when(self.resizing.is_some_and(|r| r.pane == pane), |d| {
+                d.bg(theme.drag_border)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ws, down: &MouseDownEvent, _, cx| {
+                    let at = down.position;
+                    ws.resizing = Some(ws.sizes.grab(pane, at.x.into(), at.y.into()));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+        };
 
         let tree = self
             .region("tree")
-            .w(px(220.))
+            .w(px(self.sizes.tree))
             .flex_shrink_0()
             .bg(theme.sidebar)
             .border_r_1()
@@ -672,7 +708,8 @@ impl Render for Workspace {
                 self.notice()
                     .map(|notice| div().px_2().text_sm().child(notice)),
             )
-            .child(self.tree.clone());
+            .child(self.tree.clone())
+            .child(grip(Pane::Tree));
         let pane = editor_content.is_none().then(|| {
             div()
                 .flex_1()
@@ -694,7 +731,7 @@ impl Render for Workspace {
             .children(toast);
         let runtime = self
             .region("runtime")
-            .w(px(300.))
+            .w(px(self.sizes.right))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -712,10 +749,11 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().map(|d| match self.right {
                 RightPane::Runtime => d.child(self.runtime.clone()),
                 RightPane::Docs => d.child(self.docs.clone()),
-            }));
+            }))
+            .child(grip(Pane::Right));
         let bottom = self
             .region("bottom")
-            .h(px(160.))
+            .h(px(self.sizes.bottom))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -729,7 +767,8 @@ impl Render for Workspace {
                     .child(problems_heading)
                     .children(["Tests", "Trace"].map(&heading)),
             )
-            .child(problems_list);
+            .child(problems_list)
+            .child(grip(Pane::Bottom));
         let restart = (self.status == CoreStatus::Stopped).then(|| {
             self.region("restart_button").child(
                 Button::new("restart-core")
@@ -762,6 +801,30 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .on_action(cx.listener(|ws, _: &Save, window, cx| ws.save(window, cx)))
+            .on_mouse_move(cx.listener(|ws, moved: &MouseMoveEvent, window, cx| {
+                let Some(drag) = ws.resizing else { return };
+                if moved.pressed_button != Some(MouseButton::Left) {
+                    ws.resizing = None;
+                } else {
+                    let (at, all) = (moved.position, window.viewport_size());
+                    ws.sizes.drag(
+                        drag,
+                        at.x.into(),
+                        at.y.into(),
+                        all.width.into(),
+                        all.height.into(),
+                    );
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    if ws.resizing.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
@@ -982,6 +1045,8 @@ fn main() {
                             palette: None,
                             docs,
                             right: RightPane::Runtime,
+                            sizes: Default::default(),
+                            resizing: None,
                             docs_window: None,
                             settings_shortcuts: None,
                             settings_page: Default::default(),
