@@ -28,6 +28,14 @@ defmodule Beamarium.Agent do
     kind, reason -> {:error, {kind, reason}}
   end
 
+  @doc "Loads the agent on `node` again, as a new version of it would be."
+  @spec reload(node()) :: {:ok, :compiled} | {:error, term()}
+  def reload(node) do
+    compile(node)
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
   @doc """
   Unloads the agent from `node` and ends any process still running its code, so a node
   Beamarium detaches from keeps nothing of it.
@@ -303,8 +311,12 @@ defmodule Beamarium.Agent do
 
     case rpc.(:compile, :forms, [forms, [:binary, :return_errors]]) do
       {:ok, mod, beam} ->
-        _ = rpc.(:code, :soft_purge, [mod])
+        # A REPL evaluation that has run since two versions ago still holds the oldest
+        # code, and loading fails while it does. Purging ends that evaluation.
+        rpc.(:code, :soft_purge, [mod]) || rpc.(:code, :purge, [mod])
         {:module, ^mod} = rpc.(:code, :load_binary, [mod, ~c"beamarium_agent.erl", beam])
+        # The REPL's waiting processes move to the new code, so the next load can purge.
+        _ = rpc.(mod, :upgraded, [])
         {:ok, :compiled}
 
       error ->

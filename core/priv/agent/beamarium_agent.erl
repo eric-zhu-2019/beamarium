@@ -6,8 +6,8 @@
 -module(beamarium_agent).
 
 -export([info/0, procs/1, proc_detail/2, cluster/1, tree/2, tree_page/3, neighborhood/2,
-         sync_code/1, kill_old_code/2, eval/1, eval_stop/0, repl_keeper/0, repl_worker/0,
-         repl_io/2]).
+         sync_code/1, kill_old_code/2, eval/1, eval_stop/0, upgraded/0, repl_keeper/0,
+         repl_keep/1, repl_worker/0, repl_io/2]).
 
 info() ->
     #{otp_release => list_to_binary(erlang:system_info(otp_release)),
@@ -740,6 +740,13 @@ eval_stop() ->
         Keeper -> Keeper ! stop, ok
     end.
 
+%% A new version of this module was loaded: the REPL's waiting processes move to it.
+upgraded() ->
+    case erlang:whereis(beamarium_repl) of
+        undefined -> ok;
+        Keeper -> Keeper ! upgrade, ok
+    end.
+
 repl() ->
     case erlang:whereis(beamarium_repl) of
         undefined ->
@@ -756,16 +763,19 @@ repl() ->
 
 repl_keeper() ->
     Io = erlang:spawn_link(beamarium_agent, repl_io, [[], 0]),
-    keeper(#{io => Io, worker => undefined, running => undefined,
+    beamarium_agent:repl_keep(#{io => Io, worker => undefined, running => undefined,
              erlang => erl_eval:new_bindings(), elixir => undefined}).
 
-%% `running` is `{From, Ref, Monitor}` while the worker evaluates.
-keeper(#{io := Io, worker := Worker, running := Running} = State) ->
+%% `running` is `{From, Ref, Monitor}` while the worker evaluates. Every turn of the loop
+%% is a call by the module's name, so the keeper moves to a new version of this module at
+%% its next message and the old version can be purged. For that the state keeps its keys
+%% from one version to the next.
+repl_keep(#{io := Io, worker := Worker, running := Running} = State) ->
     receive
         {eval, From, Ref, _Lang, _Code, _Limit} when Running =/= undefined ->
             From ! {Ref, #{output => <<>>, value => nil,
                            error => <<"An evaluation is still running">>}},
-            keeper(State);
+            beamarium_agent:repl_keep(State);
         {eval, From, Ref, Lang, Code, Limit} ->
             Pid = case is_pid(Worker) andalso erlang:is_process_alive(Worker) of
                 true -> Worker;
@@ -774,12 +784,12 @@ keeper(#{io := Io, worker := Worker, running := Running} = State) ->
             erlang:group_leader(Io, Pid),
             Monitor = erlang:monitor(process, Pid),
             Pid ! {run, self(), Lang, Code, Limit, maps:get(Lang, State)},
-            keeper(State#{worker := Pid, running := {From, Ref, Monitor}});
+            beamarium_agent:repl_keep(State#{worker := Pid, running := {From, Ref, Monitor}});
         {done, Worker, Result, Bound} when Running =/= undefined ->
             {From, Ref, Monitor} = Running,
             erlang:demonitor(Monitor, [flush]),
             From ! {Ref, Result#{output => printed(Io)}},
-            keeper(maps:merge(State#{running := undefined}, Bound));
+            beamarium_agent:repl_keep(maps:merge(State#{running := undefined}, Bound));
         {'DOWN', Monitor, process, _, Reason} when Running =/= undefined,
                                                    Monitor =:= element(3, Running) ->
             {From, Ref, _} = Running,
@@ -788,17 +798,21 @@ keeper(#{io := Io, worker := Worker, running := Running} = State) ->
                 _ -> text("** the shell process exited: ~tP", [Reason, 20])
             end,
             From ! {Ref, #{output => printed(Io), value => nil, error => Error}},
-            keeper(State#{worker := undefined, running := undefined});
+            beamarium_agent:repl_keep(State#{worker := undefined, running := undefined});
         stop when Running =/= undefined ->
             erlang:exit(Worker, beamarium_stop),
             %% A worker that traps exits needs more.
             erlang:send_after(500, self(), {kill, Worker}),
-            keeper(State);
+            beamarium_agent:repl_keep(State);
         {kill, Pid} when Pid =:= Worker, Running =/= undefined ->
             erlang:exit(Pid, kill),
-            keeper(State);
+            beamarium_agent:repl_keep(State);
+        upgrade ->
+            Io ! upgrade,
+            is_pid(Worker) andalso (Worker ! upgrade),
+            beamarium_agent:repl_keep(State);
         _ ->
-            keeper(State)
+            beamarium_agent:repl_keep(State)
     end.
 
 printed(Io) ->
@@ -812,6 +826,8 @@ printed(Io) ->
 
 repl_worker() ->
     receive
+        upgrade ->
+            beamarium_agent:repl_worker();
         {run, Keeper, Lang, Code, Limit, Bound} ->
             {Result, Bound1} = evaluate(Lang, Code, Limit, Bound),
             Keeper ! {done, self(), Result, #{Lang => Bound1}},

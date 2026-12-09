@@ -111,6 +111,23 @@ defmodule Beamarium.AgentTest do
     assert other != pid
   end
 
+  test "the REPL keeps its bindings through new loads of the agent", %{node: node} do
+    assert {:ok, %{value: "7"}} = Agent.eval(node, :elixir, "kept = 7")
+    assert {:ok, %{value: "8"}} = Agent.eval(node, :erlang, "Kept = 8")
+
+    for _ <- 1..3 do
+      assert Agent.reload(node) == {:ok, :compiled}
+      assert {:ok, %{value: "7"}} = Agent.eval(node, :elixir, "kept")
+    end
+
+    assert {:ok, %{value: "8"}} = Agent.eval(node, :erlang, "Kept")
+
+    refute :erpc.call(node, :erlang, :check_process_code, [
+             :erpc.call(node, :erlang, :whereis, [:beamarium_repl]),
+             :beamarium_agent
+           ])
+  end
+
   test "a huge value is cut and a flood of output is bounded", %{node: node} do
     assert {:ok, %{value: value}} =
              Agent.eval(node, :elixir, ~s|String.duplicate("a", 1_000_000)|)
