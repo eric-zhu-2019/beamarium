@@ -156,6 +156,10 @@ impl DocsPanel {
                 .and_then(|h| hover::ranged(h, &text))
                 .unwrap_or_else(|| hover::word_at(&text, place.offset));
             let markdown = found.map(|h| hover::markdown(&h)).unwrap_or_default();
+            let markdown = match crate::editor::languages::for_path(&place.path) {
+                "text" => markdown,
+                language => hover::in_language(&markdown, language),
+            };
             let _ = this.update(cx, |panel, cx| {
                 if !markdown.trim().is_empty() {
                     panel.notice = None;

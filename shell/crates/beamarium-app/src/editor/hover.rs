@@ -67,6 +67,72 @@ pub fn markdown(hover: &lsp_types::Hover) -> String {
     }
 }
 
+/// `markdown` with `language` named on every code block that names none, so the block is
+/// highlighted. Elixir's and Erlang's documentation writes its examples as indented blocks,
+/// which carry no language. An indented block under a list item is the item's own text and
+/// stays as it is.
+pub fn in_language(markdown: &str, language: &str) -> String {
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let is_item = |line: &str| {
+        let line = line.trim_start();
+        let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        ["* ", "- ", "+ "].iter().any(|mark| line.starts_with(mark))
+            || (digits.len() < line.len() && digits.starts_with(". "))
+    };
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let (mut fence, mut in_list, mut blank_before) = (None::<String>, false, true);
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        let trimmed = line.trim_start();
+        if let Some(open) = &fence {
+            if trimmed.starts_with(open.as_str())
+                && trimmed.trim_end() == trimmed[..open.len()].to_string()
+            {
+                fence = None;
+            }
+            out.push(line.to_string());
+        } else if indent(line) < 4 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            let ticks: String = trimmed
+                .chars()
+                .take_while(|c| *c == '`' || *c == '~')
+                .collect();
+            let named = !trimmed[ticks.len()..].trim().is_empty();
+            out.push(match named {
+                true => line.to_string(),
+                false => format!("{}{language}", line.trim_end()),
+            });
+            fence = Some(ticks);
+        } else if indent(line) >= 4 && !trimmed.is_empty() && blank_before && !in_list {
+            let mut end = at;
+            for (next, line) in lines.iter().enumerate().skip(at) {
+                match line.trim().is_empty() {
+                    true => continue,
+                    false if indent(line) >= 4 => end = next,
+                    false => break,
+                }
+            }
+            out.push(format!("```{language}"));
+            out.extend(
+                lines[at..=end]
+                    .iter()
+                    .map(|l| l.get(4..).unwrap_or("").to_string()),
+            );
+            out.push("```".to_string());
+            at = end;
+        } else {
+            if !trimmed.is_empty() && indent(line) < 4 {
+                in_list = is_item(line);
+            }
+            out.push(line.to_string());
+        }
+        blank_before = lines[at].trim().is_empty();
+        at += 1;
+    }
+    out.join("\n")
+}
+
 /// The text a hover's range covers, when the server gave a range on one line: the name it
 /// documented, which can be less than the dotted name around the cursor.
 pub fn ranged(hover: &lsp_types::Hover, text: &str) -> Option<String> {
@@ -132,6 +198,29 @@ pub fn word_at(text: &str, offset: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_blocks_with_no_language_get_the_files_language() {
+        let doc = "```elixir\nKernel.def(a)\n```\n\nText.\n\n    iex> 1 + 1\n    2\n\n    iex> 2\n\nMore.\n\n```\nbare\n```\n\n```text\nkept\n```";
+        assert_eq!(
+            in_language(doc, "elixir"),
+            "```elixir\nKernel.def(a)\n```\n\nText.\n\n```elixir\niex> 1 + 1\n2\n\niex> 2\n```\n\nMore.\n\n```elixir\nbare\n```\n\n```text\nkept\n```"
+        );
+    }
+
+    #[test]
+    fn indented_text_under_a_list_item_is_not_code() {
+        let doc = "  * `:a` - first\n    goes on\n\n    A second paragraph.\n\n  1. one\n\n    still one\n\nAfter.\n\n    code()";
+        assert_eq!(
+            in_language(doc, "erlang"),
+            "  * `:a` - first\n    goes on\n\n    A second paragraph.\n\n  1. one\n\n    still one\n\nAfter.\n\n```erlang\ncode()\n```"
+        );
+        // Indented lines inside a fence are the fence's own.
+        assert_eq!(
+            in_language("```elixir\na\n\n    b\n```", "elixir"),
+            "```elixir\na\n\n    b\n```"
+        );
+    }
 
     #[test]
     fn the_word_at_an_offset_is_the_whole_dotted_name() {
