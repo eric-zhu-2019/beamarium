@@ -1,0 +1,44 @@
+#!/bin/sh
+# Builds Beamarium.app in shell/target/release/bundle: the release binary, its icon, and the
+# core's sources, which the app compiles on its first start. With a folder as its argument
+# it also copies the app there.
+set -eu
+shell=$(cd "$(dirname "$0")/.." && pwd)
+app="$shell/target/release/bundle/Beamarium.app"
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$shell/Cargo.toml" | head -1)
+
+(cd "$shell" && cargo build --release --locked -p beamarium-app)
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/core"
+cp "$shell/target/release/beamarium" "$app/Contents/MacOS/beamarium"
+cp "$shell/crates/beamarium-app/assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+cp -R "$shell/../core/mix.exs" "$shell/../core/lib" "$shell/../core/priv" \
+  "$app/Contents/Resources/core/"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Beamarium</string>
+  <key>CFBundleDisplayName</key><string>Beamarium</string>
+  <key>CFBundleIdentifier</key><string>dev.beamarium.Beamarium</string>
+  <key>CFBundleExecutable</key><string>beamarium</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+codesign --force --sign - "$app" >/dev/null 2>&1
+echo "built $app"
+
+if [ $# -ge 1 ]; then
+  rm -rf "$1/Beamarium.app"
+  cp -R "$app" "$1/Beamarium.app"
+  echo "copied to $1/Beamarium.app"
+fi

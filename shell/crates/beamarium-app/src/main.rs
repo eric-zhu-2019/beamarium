@@ -1,6 +1,6 @@
-#[cfg(debug_assertions)]
 mod appearance;
 mod assets;
+#[cfg(debug_assertions)]
 mod automation;
 mod console;
 mod docs;
@@ -1377,7 +1377,56 @@ fn welcome(args: Args, flags: Vec<std::ffi::OsString>, data_dir: PathBuf) {
         });
 }
 
+/// The core inside the app bundle this binary runs from, when it runs from one.
+fn bundled_core() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let core = exe.parent()?.parent()?.join("Resources/core");
+    core.join("mix.exs").is_file().then_some(core)
+}
+
+/// The account's login shell, as the user database has it.
+fn login_shell() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    // SAFETY: `getpwuid` returns null or a record that stays valid until the next call,
+    // and this runs before any other thread starts.
+    let shell = unsafe {
+        let record = libc::getpwuid(libc::getuid());
+        if record.is_null() || (*record).pw_shell.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*record).pw_shell)
+            .to_bytes()
+            .to_vec()
+    };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&shell)))
+}
+
+/// An app started from the Finder or the Dock gets the system's bare PATH, which has no
+/// Elixir, so the core could not start. The login shell knows the PATH the user works with.
+fn adopt_login_path() {
+    let has_elixir = |path: &std::ffi::OsStr| {
+        std::env::split_paths(path).any(|dir| dir.join("elixir").is_file())
+    };
+    if std::env::var_os("PATH").is_some_and(|path| has_elixir(&path)) {
+        return;
+    }
+    let Some(shell) = login_shell() else { return };
+    let asked = std::process::Command::new(shell)
+        .args(["-l", "-c", "printf %s \"$PATH\""])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Ok(out) = asked
+        && let Ok(path) = String::from_utf8(out.stdout)
+        && has_elixir(path.as_ref())
+    {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
 fn main() {
+    adopt_login_path();
     log_milestone("launched");
     let args = match parse_args() {
         Ok(args) => args,
@@ -1434,6 +1483,15 @@ fn main() {
         .core_dev
         .clone()
         .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../../core").into());
+    let mut core_command = CoreCommand::dev(core_dir);
+    // The bundle's core compiles into the data folder, so nothing writes into the app.
+    if let Some(core) = bundled_core().filter(|_| args.core_dev.is_none()) {
+        core_command.dir = core;
+        core_command.env.push((
+            "MIX_BUILD_PATH".into(),
+            data_dir.join("core-build").into_os_string(),
+        ));
+    }
 
     gpui_platform::application()
         .with_assets(assets::Assets)
@@ -1459,7 +1517,7 @@ fn main() {
 
             let (tx, mut updates) = futures::channel::mpsc::unbounded();
             let core = CoreClient::start(
-                CoreCommand::dev(core_dir),
+                core_command,
                 args.folder.clone(),
                 Backoff::default(),
                 move |update| {
