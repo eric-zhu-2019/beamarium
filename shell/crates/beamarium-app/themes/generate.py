@@ -3,7 +3,8 @@
 
 Run it from anywhere after changing a palette: python3 generate.py
 A theme names only the colors below. gpui-component fills every other color from its
-default theme of the same mode.
+default theme of the same mode. A palette's optional "syntax" names the syntax colors that
+differ from the mapping in `theme`.
 """
 
 import json
@@ -19,6 +20,7 @@ PALETTES = [
         "red": "#dc322f", "green": "#859900", "yellow": "#b58900", "blue": "#268bd2",
         "magenta": "#d33682", "cyan": "#2aa198", "orange": "#cb4b16", "violet": "#6c71c4",
         "comment": "#93a1a1",
+        "syntax": {"keyword": "#859900", "string": "#2aa198"},
     },
     {
         "name": "Solarized Dark",
@@ -29,6 +31,7 @@ PALETTES = [
         "red": "#dc322f", "green": "#859900", "yellow": "#b58900", "blue": "#268bd2",
         "magenta": "#d33682", "cyan": "#2aa198", "orange": "#cb4b16", "violet": "#6c71c4",
         "comment": "#586e75",
+        "syntax": {"keyword": "#859900", "string": "#2aa198"},
     },
     {
         "name": "Nord",
@@ -49,6 +52,7 @@ PALETTES = [
         "red": "#fb4934", "green": "#b8bb26", "yellow": "#fabd2f", "blue": "#83a598",
         "magenta": "#d3869b", "cyan": "#8ec07c", "orange": "#fe8019", "violet": "#d3869b",
         "comment": "#928374",
+        "syntax": {"keyword": "#fb4934"},
     },
     {
         "name": "Gruvbox Light",
@@ -59,6 +63,141 @@ PALETTES = [
         "red": "#9d0006", "green": "#79740e", "yellow": "#b57614", "blue": "#076678",
         "magenta": "#8f3f71", "cyan": "#427b58", "orange": "#af3a03", "violet": "#8f3f71",
         "comment": "#928374",
+        "syntax": {"keyword": "#9d0006"},
+    },
+    {
+        "name": "Dracula",
+        "mode": "dark",
+        "bg": "#282a36", "panel": "#21222c", "raised": "#343746", "border": "#44475a",
+        "fg": "#f8f8f2", "muted": "#a4acc8", "line_number": "#6272a4",
+        "accent": "#bd93f9", "accent_fg": "#282a36", "selection": "#bd93f944",
+        "red": "#ff5555", "green": "#50fa7b", "yellow": "#f1fa8c", "blue": "#8be9fd",
+        "magenta": "#ff79c6", "cyan": "#8be9fd", "orange": "#ffb86c", "violet": "#bd93f9",
+        "comment": "#6272a4",
+        "syntax": {
+            "keyword": "#ff79c6", "function": "#50fa7b", "string": "#f1fa8c",
+            "type": "#8be9fd", "constructor": "#8be9fd", "number": "#bd93f9",
+            "constant": "#bd93f9", "boolean": "#bd93f9", "attribute": "#50fa7b",
+            "property": "#f8f8f2", "tag": "#ff79c6",
+        },
+    },
+    {
+        "name": "One Dark",
+        "mode": "dark",
+        "bg": "#282c34", "panel": "#21252b", "raised": "#2c313a", "border": "#3e4451",
+        "fg": "#abb2bf", "muted": "#7f848e", "line_number": "#636d83",
+        "accent": "#61afef", "accent_fg": "#282c34", "selection": "#61afef33",
+        "red": "#e06c75", "green": "#98c379", "yellow": "#e5c07b", "blue": "#61afef",
+        "magenta": "#c678dd", "cyan": "#56b6c2", "orange": "#d19a66", "violet": "#c678dd",
+        "comment": "#5c6370",
+        "syntax": {
+            "keyword": "#c678dd", "number": "#d19a66", "property": "#e06c75",
+            "tag": "#e06c75", "attribute": "#d19a66",
+        },
+    },
+    {
+        "name": "One Light",
+        "mode": "light",
+        "bg": "#fafafa", "panel": "#f0f0f1", "raised": "#e5e5e6", "border": "#d4d4d6",
+        "fg": "#383a42", "muted": "#696c77", "line_number": "#9d9d9f",
+        "accent": "#4078f2", "accent_fg": "#fafafa", "selection": "#4078f233",
+        "red": "#e45649", "green": "#50a14f", "yellow": "#c18401", "blue": "#4078f2",
+        "magenta": "#a626a4", "cyan": "#0184bc", "orange": "#986801", "violet": "#a626a4",
+        "comment": "#a0a1a7",
+        "syntax": {
+            "keyword": "#a626a4", "number": "#986801", "property": "#e45649",
+            "tag": "#e45649", "attribute": "#986801",
+        },
+    },
+    {
+        "name": "Tokyo Night",
+        "mode": "dark",
+        "bg": "#1a1b26", "panel": "#16161e", "raised": "#292e42", "border": "#3b4261",
+        "fg": "#c0caf5", "muted": "#7982a9", "line_number": "#565f89",
+        "accent": "#7aa2f7", "accent_fg": "#1a1b26", "selection": "#7aa2f744",
+        "red": "#f7768e", "green": "#9ece6a", "yellow": "#e0af68", "blue": "#7aa2f7",
+        "magenta": "#bb9af7", "cyan": "#7dcfff", "orange": "#ff9e64", "violet": "#bb9af7",
+        "comment": "#565f89",
+        "syntax": {
+            "keyword": "#bb9af7", "type": "#2ac3de", "constructor": "#2ac3de",
+            "property": "#73daca", "number": "#ff9e64", "tag": "#f7768e",
+        },
+    },
+    {
+        "name": "Catppuccin Mocha",
+        "mode": "dark",
+        "bg": "#1e1e2e", "panel": "#181825", "raised": "#313244", "border": "#45475a",
+        "fg": "#cdd6f4", "muted": "#9399b2", "line_number": "#7f849c",
+        "accent": "#cba6f7", "accent_fg": "#1e1e2e", "selection": "#cba6f733",
+        "red": "#f38ba8", "green": "#a6e3a1", "yellow": "#f9e2af", "blue": "#89b4fa",
+        "magenta": "#f5c2e7", "cyan": "#94e2d5", "orange": "#fab387", "violet": "#cba6f7",
+        "comment": "#9399b2",
+        "syntax": {
+            "keyword": "#cba6f7", "number": "#fab387", "property": "#b4befe",
+            "string.escape": "#f5c2e7",
+        },
+    },
+    {
+        "name": "Catppuccin Latte",
+        "mode": "light",
+        "bg": "#eff1f5", "panel": "#e6e9ef", "raised": "#dce0e8", "border": "#ccd0da",
+        "fg": "#4c4f69", "muted": "#6c6f85", "line_number": "#8c8fa1",
+        "accent": "#8839ef", "accent_fg": "#eff1f5", "selection": "#8839ef2a",
+        "red": "#d20f39", "green": "#40a02b", "yellow": "#df8e1d", "blue": "#1e66f5",
+        "magenta": "#ea76cb", "cyan": "#179299", "orange": "#fe640b", "violet": "#8839ef",
+        "comment": "#7c7f93",
+        "syntax": {
+            "keyword": "#8839ef", "number": "#fe640b", "property": "#7287fd",
+            "string.escape": "#ea76cb",
+        },
+    },
+    {
+        "name": "GitHub Dark",
+        "mode": "dark",
+        "bg": "#0d1117", "panel": "#161b22", "raised": "#21262d", "border": "#30363d",
+        "fg": "#e6edf3", "muted": "#8b949e", "line_number": "#6e7681",
+        "accent": "#58a6ff", "accent_fg": "#0d1117", "selection": "#388bfd44",
+        "red": "#ff7b72", "green": "#3fb950", "yellow": "#d29922", "blue": "#58a6ff",
+        "magenta": "#d2a8ff", "cyan": "#a5d6ff", "orange": "#ffa657", "violet": "#d2a8ff",
+        "comment": "#8b949e",
+        "syntax": {
+            "keyword": "#ff7b72", "string": "#a5d6ff", "function": "#d2a8ff",
+            "type": "#ffa657", "constructor": "#ffa657", "number": "#79c0ff",
+            "constant": "#79c0ff", "boolean": "#79c0ff", "property": "#79c0ff",
+            "attribute": "#79c0ff", "tag": "#7ee787",
+        },
+    },
+    {
+        "name": "GitHub Light",
+        "mode": "light",
+        "bg": "#ffffff", "panel": "#f6f8fa", "raised": "#eaeef2", "border": "#d0d7de",
+        "fg": "#1f2328", "muted": "#656d76", "line_number": "#8c959f",
+        "accent": "#0969da", "accent_fg": "#ffffff", "selection": "#0969da2a",
+        "red": "#cf222e", "green": "#1a7f37", "yellow": "#9a6700", "blue": "#0969da",
+        "magenta": "#8250df", "cyan": "#1b7c83", "orange": "#953800", "violet": "#8250df",
+        "comment": "#6e7781",
+        "syntax": {
+            "keyword": "#cf222e", "string": "#0a3069", "function": "#8250df",
+            "type": "#953800", "constructor": "#953800", "number": "#0550ae",
+            "constant": "#0550ae", "boolean": "#0550ae", "property": "#0550ae",
+            "attribute": "#0550ae", "tag": "#116329",
+        },
+    },
+    {
+        "name": "Monokai",
+        "mode": "dark",
+        "bg": "#272822", "panel": "#1e1f1c", "raised": "#3e3d32", "border": "#49483e",
+        "fg": "#f8f8f2", "muted": "#a59f85", "line_number": "#90908a",
+        "accent": "#66d9ef", "accent_fg": "#272822", "selection": "#66d9ef33",
+        "red": "#f92672", "green": "#a6e22e", "yellow": "#e6db74", "blue": "#66d9ef",
+        "magenta": "#ae81ff", "cyan": "#66d9ef", "orange": "#fd971f", "violet": "#ae81ff",
+        "comment": "#75715e",
+        "syntax": {
+            "keyword": "#f92672", "function": "#a6e22e", "string": "#e6db74",
+            "type": "#66d9ef", "constructor": "#66d9ef", "number": "#ae81ff",
+            "constant": "#ae81ff", "boolean": "#ae81ff", "attribute": "#a6e22e",
+            "property": "#f8f8f2", "tag": "#f92672",
+        },
     },
 ]
 
@@ -154,10 +293,10 @@ def theme(p):
         "constructor": p["yellow"],
         "embedded": p["fg"],
         "function": p["blue"],
-        "keyword": p["green"] if p["name"].startswith("Solarized") else p["red"] if p["name"].startswith("Gruvbox") else p["blue"],
+        "keyword": p["blue"],
         "number": p["magenta"],
         "property": p["cyan"],
-        "string": p["cyan"] if p["name"].startswith("Solarized") else p["green"],
+        "string": p["green"],
         "string.escape": p["orange"],
         "string.regex": p["orange"],
         "string.special": p["violet"],
@@ -169,6 +308,7 @@ def theme(p):
         "text.literal": p["cyan"],
         "link_text": p["blue"],
         "link_uri": p["cyan"],
+        **p.get("syntax", {}),
     }
     highlight = {
         "editor.background": p["bg"],
