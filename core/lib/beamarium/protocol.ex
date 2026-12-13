@@ -166,13 +166,15 @@ defmodule Beamarium.Protocol do
   @trace_event [
     pid: :string,
     name: :string,
-    kind: {:enum, %{"call" => :call, "return" => :return, "exception" => :exception}},
+    kind:
+      {:enum, %{"call" => :call, "return" => :return, "exception" => :exception, "send" => :send}},
     module: :string,
     function: :string,
     arity: :int,
     depth: :int,
     at_us: :int,
-    text: :string
+    text: :string,
+    to: {:nullable, :string}
   ]
 
   @module_reloads %{

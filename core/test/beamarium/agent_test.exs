@@ -258,6 +258,43 @@ defmodule Beamarium.AgentTest do
     assert {:ok, %{points: [], events: []}} = Agent.trace_take(node, 100)
   end
 
+  test "the messages between processes that ran traced functions are traced too",
+       %{node: node, project: project} do
+    file = Path.join(project, "lib/toy_mix/counter.ex")
+    rel = "lib/toy_mix/counter.ex"
+    assert {:ok, [%{function: "increment"}]} = Agent.trace_toggle(node, file, rel, 5)
+    assert {:ok, [_, %{function: "handle_call"}]} = Agent.trace_toggle(node, file, rel, 13)
+
+    for _ <- 1..2, do: :erpc.call(node, ToyMix.Counter, :bump, [])
+    assert {:ok, %{events: events, dropped: 0}} = Agent.trace_take(node, 100)
+    events = Enum.sort_by(events, & &1.at_us)
+
+    server = :erpc.call(node, :erlang, :whereis, [ToyMix.Counter])
+    server = List.to_string(:erpc.call(node, :erlang, :pid_to_list, [server]))
+
+    shape = fn event ->
+      case event do
+        %{kind: :send, pid: ^server} -> {:to_caller, event.text}
+        %{kind: :send, to: ^server} -> {:to_server, event.text}
+        %{kind: kind, function: function} -> {kind, function}
+      end
+    end
+
+    once = fn n ->
+      [
+        {:call, "increment"},
+        {:to_server, "call :increment"},
+        {:call, "handle_call"},
+        {:return, "handle_call"},
+        {:to_caller, "reply #{n}"},
+        {:return, "increment"}
+      ]
+    end
+
+    assert Enum.map(events, shape) == once.(1) ++ once.(2)
+    assert {:ok, []} = Agent.trace_clear(node)
+  end
+
   test "a file the node has no module from cannot be traced", %{node: node, project: project} do
     file = Path.join(project, "lib/toy_mix/nowhere.ex")
     assert {:error, message} = Agent.trace_toggle(node, file, "lib/toy_mix/nowhere.ex", 3)

@@ -1356,7 +1356,7 @@ trace_keep(State) ->
             {Reply, Next} = trace_handle(Request, State),
             From ! {Ref, Reply},
             beamarium_agent:trace_keep(Next);
-        Event when element(1, Event) =:= trace_ts ->
+        Event when element(1, Event) =:= trace_ts; element(1, Event) =:= trace ->
             beamarium_agent:trace_keep(trace_event(Event, State));
         _ ->
             beamarium_agent:trace_keep(State)
@@ -1438,7 +1438,7 @@ trace_session(#{session := undefined} = State) ->
             _ = erlang:trace(self(), false, [call]),
             legacy
     end,
-    State#{session := Session};
+    State#{session := Session, notice := nil};
 trace_session(State) ->
     State.
 
@@ -1450,7 +1450,7 @@ trace_sessions() ->
 
 trace_pattern(Session, #{module := M, function := F, arity := A}, On) ->
     Spec = case On of
-        true -> [{'_', [], [{exception_trace}]}];
+        true -> [{'_', [], [{exception_trace}, {enable_trace, send}]}];
         false -> false
     end,
     try
@@ -1470,10 +1470,11 @@ trace_off(#{session := Session, points := Points} = State, Notice) ->
     [trace_pattern(Session, P, false) || P <- Points],
     case Session of
         undefined -> ok;
-        legacy -> quietly(fun() -> erlang:trace(all, false, [call]) end);
+        legacy -> quietly(fun() -> erlang:trace(all, false, [call, send]) end);
         S -> quietly(fun() -> trace:session_destroy(S) end)
     end,
-    State#{session := undefined, points := [], depth := #{}, notice := Notice}.
+    State#{session := undefined, points := [], depth := #{}, notice := Notice,
+           senders => #{}, unseen => [], aliases => #{}}.
 
 %% A new version of a traced module drops its trace, so each take sets it again. A build
 %% that changes only where functions sit leaves the loaded code as it was, so each take also
@@ -1611,11 +1612,78 @@ trace_event(Event, #{count := Count, dropped := Dropped} = State) ->
         _ ->
             case trace_row(Event, State1) of
                 {Row, Depth} ->
-                    #{events := Events} = State1,
-                    State1#{events := [Row | Events], count := Count + 1, depth := Depth};
+                    State2 = trace_sender(maps:get(pid, Row), State1),
+                    #{events := Events, count := Count2} = State2,
+                    State2#{events := [Row | Events], count := Count2 + 1, depth := Depth};
+                {send, To, Msg, Row} ->
+                    trace_send(To, Msg, Row, State1);
                 skip ->
                     State1
             end
+    end.
+
+%% A traced call turns on tracing of what its process sends, in the call's match spec so no
+%% message after it is missed. The sequence diagram draws the messages between processes
+%% that ran a traced function, so a message is kept when its receiver ran one too. One sent
+%% before the receiver's first traced call waits in `unseen` until that call.
+trace_sender(PidText, State) ->
+    Senders = maps:get(senders, State, #{}),
+    case maps:is_key(PidText, Senders) of
+        true ->
+            State;
+        false ->
+            Unseen = maps:get(unseen, State, []),
+            {Mine, Others} = lists:partition(fun({To, _}) -> To =:= PidText end, Unseen),
+            #{events := Events, count := Count} = State,
+            Waiting = [Row || {_, Row} <- lists:reverse(Mine)],
+            State#{senders => Senders#{PidText => true}, unseen => Others,
+                   events := lists:reverse(Waiting) ++ Events,
+                   count := Count + length(Waiting)}
+    end.
+
+%% A gen call's reply goes to an alias of the caller, which the call's request names.
+trace_send(To, Msg, Row, State) ->
+    Aliases0 = maps:get(aliases, State, #{}),
+    Aliases = case Msg of
+        {'$gen_call', {Caller, [alias | Alias]}, _} when is_pid(Caller) ->
+            case maps:size(Aliases0) > 1000 of
+                true -> #{Alias => Caller};
+                false -> Aliases0#{Alias => Caller}
+            end;
+        _ ->
+            Aliases0
+    end,
+    Receiver = case To of
+        _ when is_pid(To) -> To;
+        _ -> maps:get(To, Aliases, undefined)
+    end,
+    State1 = State#{aliases => maps:remove(To, Aliases)},
+    case is_pid(Receiver) andalso node(Receiver) =:= node() of
+        true ->
+            ToText = pid_text(Receiver),
+            Text = short(message_text(Msg, not is_pid(To))),
+            trace_message(ToText, Row#{to := ToText, text := Text}, State1);
+        false ->
+            State1
+    end.
+
+%% How the diagram labels a message: an OTP call, cast or reply by what it carries.
+message_text({'$gen_call', {_, _}, Request}, _) ->
+    iolist_to_binary([<<"call ">>, value_text(Request)]);
+message_text({'$gen_cast', Request}, _) ->
+    iolist_to_binary([<<"cast ">>, value_text(Request)]);
+message_text({_Tag, Reply}, true) ->
+    iolist_to_binary([<<"reply ">>, value_text(Reply)]);
+message_text(Msg, _) ->
+    value_text(Msg).
+
+trace_message(To, Row, #{events := Events, count := Count} = State) ->
+    case maps:is_key(To, maps:get(senders, State, #{})) of
+        true ->
+            State#{events := [Row | Events], count := Count + 1};
+        false ->
+            Unseen = lists:sublist([{To, Row} | maps:get(unseen, State, [])], 100),
+            State#{unseen => Unseen}
     end.
 
 %% Ends every trace once calls come faster than 2000 a second.
@@ -1642,6 +1710,9 @@ trace_row({trace_ts, Pid, exception_from, {M, F, A}, {Class, Reason}, Ts}, #{dep
     D = max(maps:get(Pid, Depth, 1) - 1, 0),
     Text = iolist_to_binary([atom_to_binary(Class, utf8), <<": ">>, value_text(Reason)]),
     {row_of(Pid, exception, M, F, A, D, Ts, Text), maps:put(Pid, D, Depth)};
+trace_row({trace_ts, Pid, send, Msg, To, Ts}, #{depth := Depth}) ->
+    {send, To, Msg, row_of(Pid, send, erlang, send, 2, maps:get(Pid, Depth, 0), Ts,
+                           value_text(Msg))};
 trace_row(_, _) ->
     skip.
 
@@ -1652,7 +1723,7 @@ row_of(Pid, Kind, M, F, A, Depth, {Mega, Sec, Micro}, Text) ->
     end,
     #{pid => pid_text(Pid), name => Name, kind => Kind, module => atom_text(M),
       function => atom_to_binary(F, utf8), arity => A, depth => Depth,
-      at_us => (Mega * 1000000 + Sec) * 1000000 + Micro, text => short(Text)}.
+      at_us => (Mega * 1000000 + Sec) * 1000000 + Micro, text => short(Text), to => nil}.
 
 call_text(M, F, Args) ->
     Sep = case is_elixir(M) of true -> <<".">>; false -> <<":">> end,
@@ -1661,7 +1732,10 @@ call_text(M, F, Args) ->
 
 value_text(Term) ->
     try
-        term_text(Term)
+        case erlang:module_loaded('Elixir.Kernel') of
+            true -> 'Elixir.Kernel':inspect(Term, [{limit, 8}, {printable_limit, 80}]);
+            false -> text("~0tP", [Term, 8])
+        end
     catch
         _:_ -> text("~0tP", [Term, 8])
     end.

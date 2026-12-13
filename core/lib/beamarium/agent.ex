@@ -132,7 +132,7 @@ defmodule Beamarium.Agent do
   end
 
   @point_keys [:module, :function, :arity, :file, :line]
-  @event_keys [:pid, :name, :kind, :module, :function, :arity, :depth, :at_us, :text]
+  @event_keys [:pid, :name, :kind, :module, :function, :arity, :depth, :at_us, :text, :to]
 
   @doc """
   Traces the function at `line` of `file` on the node, or ends its trace when it has one.
@@ -404,10 +404,12 @@ defmodule Beamarium.Agent do
   defp field?(key, v) when key in [:links, :monitors],
     do: is_list(v) and Enum.all?(v, &is_binary/1)
 
-  defp field?(key, v) when key in [:state, :state_note, :confirm], do: is_nil(v) or is_binary(v)
+  defp field?(key, v) when key in [:state, :state_note, :confirm, :to],
+    do: is_nil(v) or is_binary(v)
+
   defp field?(:actions, v), do: is_list(v) and Enum.all?(v, &(&1 in @actions))
   defp field?(key, v) when key in [:arity, :line, :depth, :at_us], do: is_integer(v) and v >= 0
-  defp field?(:kind, v), do: v in [:call, :return, :exception]
+  defp field?(:kind, v), do: v in [:call, :return, :exception, :send]
   defp field?(_key, v), do: is_binary(v)
 
   defp all(items, parse) do

@@ -99,7 +99,9 @@ commands:
   runtime select <name|pid>       click a process row
   runtime press <button>          run a button's handler without a click, for a window that
                                   does not draw; also runtime pick <name|pid>, connect-now,
-                                  refresh-now
+                                  refresh-now, and act kill|gc|suspend|resume|restart on
+                                  the process shown
+  trace view list|sequence        show the traced calls as a list or a sequence diagram
   runtime fill <name> <cookie>    fill in the open attach form
   wait-runtime <what> [secs]      wait until the panel shows `up`, `stopped`, `exited`,
                                   `lost`, `refused`, `booting`, `list`, or `detail`
@@ -211,7 +213,7 @@ fn run(socket: &Path, words: &[&str]) -> Result<(), String> {
             | "window-id" | "press" | "set-source" | "set-channel" | "frames" | "mark-paint"
             | "minimize" | "activate" | "click-tree" | "open" | "type" | "goto" | "keylat" | "move"
             | "point" | "lang" | "runtime" | "diagram" | "wheel" | "drag" | "replace" | "hotload"
-            | "nudge" | "pref" | "go" | "recent" | "location",
+            | "nudge" | "pref" | "go" | "recent" | "location" | "trace",
             ..,
         ] => print(request(socket, &words.join(" "), REPLY_TIMEOUT)?),
         _ => Err(USAGE.into()),

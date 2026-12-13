@@ -400,10 +400,13 @@ pub enum TraceKind {
     Call,
     Return,
     Exception,
+    /// A message from one process that runs a traced function to another.
+    Send,
 }
 
-/// One call to a traced function, its return, or its exception. `text` is the call with
-/// its arguments, the value returned, or the exception. `depth` counts the traced calls of
+/// One call to a traced function, its return, its exception, or a message sent between two
+/// processes that run traced functions. `text` is the call with its arguments, the value
+/// returned, the exception, or the message, and `to` the message's receiver. `depth` counts the traced calls of
 /// the same process that this one is inside. `at_us` is the node's clock in microseconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceEvent {
@@ -416,6 +419,7 @@ pub struct TraceEvent {
     pub depth: u32,
     pub at_us: u64,
     pub text: String,
+    pub to: Option<String>,
 }
 
 /// One compiler message. `line` and `column` count from 1; `None` when the compiler did not

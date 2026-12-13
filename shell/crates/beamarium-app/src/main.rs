@@ -18,6 +18,7 @@ mod servers_view;
 mod settings_view;
 mod shortcuts;
 mod test_runs;
+mod trace_sequence;
 mod trace_view;
 mod tree;
 mod window_state;

@@ -569,6 +569,16 @@ fn execute(
             panel.update(cx, |panel, cx| panel.press(button, window, cx));
             Ok("ok".into())
         }
+        ["trace", "view", view] => {
+            let sequence = match *view {
+                "sequence" => true,
+                "list" => false,
+                _ => return Err(format!("no trace view {view:?}")),
+            };
+            let traces = workspace.read(cx).traces.clone();
+            traces.update(cx, |t, cx| t.set_sequence(sequence, cx));
+            Ok("ok".into())
+        }
         ["runtime", "act", action] => {
             let action = match *action {
                 "kill" => ProcAction::Kill,
@@ -797,6 +807,21 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
         }
         "trace" => {
             let traces = ws.traces.read(cx);
+            let seq = traces.diagram();
+            let steps: Vec<String> = seq
+                .steps
+                .iter()
+                .map(|(_, step)| match step {
+                    crate::trace_sequence::Step::Activation {
+                        lane, kind, text, ..
+                    } => format!("{lane} {kind:?} {text}"),
+                    crate::trace_sequence::Step::Message { from, to, text } => {
+                        format!("{from}->{to} {text}")
+                    }
+                })
+                .collect();
+            let lanes: Vec<&String> = seq.lanes.iter().map(|l| &l.name).collect();
+            let diagram = json!({"lanes": lanes, "hidden": seq.hidden, "steps": steps});
             json!({
                 "shown": ws.bottom == crate::BottomTab::Trace,
                 "points": traces.points().iter().map(|p| json!({
@@ -811,6 +836,8 @@ fn query(what: &str, window: &Window, ws: &Workspace, cx: &App) -> Result<String
                     "text": e.text,
                 })).collect::<Vec<_>>(),
                 "notice": traces.notice().map(|n| n.to_string()),
+                "view": if traces.sequence { "sequence" } else { "list" },
+                "diagram": diagram,
                 "marks": ws.editor.read(cx).trace_marks.borrow().iter()
                     .map(|(file, lines)| json!({"file": file, "lines": lines}))
                     .collect::<Vec<_>>(),
