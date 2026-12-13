@@ -13,8 +13,8 @@ defmodule Beamarium.ProtocolFixturesTest do
                 eval.json eval_stop.json evaluated.json expand.json expanded.json hello.json kill_old_code.json node_attach.json node_booting.json
                 node_build_failed.json node_building.json node_exited.json node_lost.json
                 node_refused.json node_start.json node_stop.json node_stopped.json
-                node_stopping.json node_up.json open_workspace.json proc_detail.json
-                proc_list.json proc_view.json procs.json reload.json saved.json
+                node_stopping.json node_up.json open_workspace.json
+                proc_act.json proc_acted.json proc_detail.json proc_list.json proc_view.json procs.json reload.json saved.json
                 snapshot_cluster.json snapshot_neighborhood.json snapshot_tree.json
                 subscribe_cluster.json subscribe_neighborhood.json subscribe_tree.json
                 test.json test_output.json test_stop.json tested.json

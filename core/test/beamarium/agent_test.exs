@@ -194,6 +194,44 @@ defmodule Beamarium.AgentTest do
     :erpc.call(node, :erlang, :exit, [pid, :kill])
   end
 
+  test "a supervised process is suspended, resumed, restarted and killed", %{node: node} do
+    counter = fn ->
+      pid = :erpc.call(node, :erlang, :whereis, [ToyMix.Counter])
+      List.to_string(:erpc.call(node, :erlang, :pid_to_list, [pid]))
+    end
+
+    pid = counter.()
+    assert {:ok, %{actions: actions, confirm: nil}} = Agent.proc_detail(node, pid)
+    assert actions == ~w(kill gc suspend restart)
+
+    assert {:ok, %{note: "Suspended." <> _}} = Agent.proc_act(node, pid, :suspend)
+
+    assert {:ok, %{status: "suspended", state: "0", actions: ~w(kill gc resume restart)}} =
+             Agent.proc_detail(node, pid)
+
+    assert {:ok, %{note: "Resumed."}} = Agent.proc_act(node, pid, :resume)
+    assert {:ok, %{note: "Garbage collected." <> _}} = Agent.proc_act(node, pid, :gc)
+
+    assert {:ok, %{select: new}} = Agent.proc_act(node, pid, :restart)
+    assert new == counter.() and new != pid
+    assert Agent.proc_act(node, pid, :kill) == {:error, "The process has exited."}
+
+    assert {:ok, %{note: "Killed.", select: nil}} = Agent.proc_act(node, new, :kill)
+  end
+
+  test "killing a supervisor asks twice and Beamarium's own processes are left alone",
+       %{node: node} do
+    text = fn pid -> List.to_string(:erpc.call(node, :erlang, :pid_to_list, [pid])) end
+    sup = text.(:erpc.call(node, :erlang, :whereis, [ToyMix.Supervisor]))
+    assert {:ok, %{confirm: confirm}} = Agent.proc_detail(node, sup)
+    assert confirm =~ "is a supervisor"
+
+    assert {:ok, %{value: _}} = Agent.eval(node, :elixir, "1")
+    repl = text.(:erpc.call(node, :erlang, :whereis, [:beamarium_repl]))
+    assert {:ok, %{actions: ["gc"]}} = Agent.proc_detail(node, repl)
+    assert {:error, "Beamarium needs" <> _} = Agent.proc_act(node, repl, :kill)
+  end
+
   test "a traced function's calls come with their arguments, results and nesting",
        %{node: node, project: project} do
     file = Path.join(project, "lib/toy_mix/counter.ex")

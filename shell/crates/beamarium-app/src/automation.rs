@@ -25,6 +25,7 @@ use serde_json::json;
 use crate::Workspace;
 use crate::runtime::PanelButton;
 use crate::runtime::diagram_tabs::PAGE_SIZE;
+use beamarium_protocol::ProcAction;
 
 type Request = (String, mpsc::Sender<String>);
 
@@ -568,6 +569,19 @@ fn execute(
             panel.update(cx, |panel, cx| panel.press(button, window, cx));
             Ok("ok".into())
         }
+        ["runtime", "act", action] => {
+            let action = match *action {
+                "kill" => ProcAction::Kill,
+                "gc" => ProcAction::Gc,
+                "suspend" => ProcAction::Suspend,
+                "resume" => ProcAction::Resume,
+                "restart" => ProcAction::Restart,
+                _ => return Err(format!("no process action {action:?}")),
+            };
+            let panel = workspace.read(cx).runtime.clone();
+            panel.update(cx, |panel, cx| panel.act(action, cx));
+            Ok("ok".into())
+        }
         ["runtime", "pick", who] => {
             let panel = workspace.read(cx).runtime.clone();
             let pid = panel
@@ -1081,6 +1095,11 @@ fn runtime_state(ws: &Workspace, cx: &App) -> serde_json::Value {
             })).collect::<Vec<_>>(),
         })),
         "selected": model.selected,
+        "acting": model.acting.as_ref().map(|(pid, action)| json!({"pid": pid, "action": action})),
+        "arming": model.arming,
+        "outcome": model.outcome.as_ref().map(|o| json!({
+            "pid": o.pid, "text": o.text, "failed": o.failed,
+        })),
         "detail": model.detail.as_ref().map(|d| json!({
             "pid": d.pid,
             "info": d.info,

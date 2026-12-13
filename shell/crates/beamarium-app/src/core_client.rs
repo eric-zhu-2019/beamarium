@@ -532,6 +532,7 @@ impl Supervisor {
                     msg @ (ToShell::Node { .. }
                     | ToShell::ProcList { .. }
                     | ToShell::ProcView { .. }
+                    | ToShell::ProcActed { .. }
                     | ToShell::Evaluated { .. }
                     | ToShell::Expanded { .. }
                     | ToShell::TestOutput { .. }

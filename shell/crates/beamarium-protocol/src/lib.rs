@@ -54,6 +54,15 @@ pub enum ToCore {
         node: String,
         pid: String,
     },
+    /// Does `action` to `pid` on `node`, which must still be `project`'s node. The reply is
+    /// `proc_acted`.
+    ProcAct {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        pid: String,
+        action: ProcAction,
+    },
     /// Evaluates `code` in the REPL of `node`, which must still be `project`'s node that is
     /// up. The reply is `evaluated`, when the code ends. The node runs one at a time.
     Eval {
@@ -180,6 +189,18 @@ pub enum ToShell {
         node: String,
         pid: String,
         detail: Option<Box<ProcInfo>>,
+        error: Option<String>,
+    },
+    /// The reply to `proc_act`. `note` says what happened, or `error` why nothing did.
+    /// `select` is the process to show next, as after a restart.
+    ProcActed {
+        id: u64,
+        project: PathBuf,
+        node: String,
+        pid: String,
+        action: ProcAction,
+        note: Option<String>,
+        select: Option<String>,
         error: Option<String>,
     },
     /// The reply to `eval`. `output` is what the code printed. Then `value` is its result
@@ -465,6 +486,17 @@ pub enum ProcSort {
     Reductions,
 }
 
+/// What the IDE can do to one process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcAction {
+    Kill,
+    Gc,
+    Suspend,
+    Resume,
+    Restart,
+}
+
 /// One process, rendered on the node. `name` is the registered name, else the initial call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcRow {
@@ -492,6 +524,10 @@ pub struct ProcInfo {
     pub monitors: Vec<String>,
     pub state: Option<String>,
     pub state_note: Option<String>,
+    /// The actions the node offers for this process now.
+    pub actions: Vec<ProcAction>,
+    /// Why a kill needs a second press, as for a supervisor.
+    pub confirm: Option<String>,
 }
 
 /// What a diagram subscription watches.

@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use beamarium_protocol::{
     BuildDiagnostic, BuildState, Edge, EdgeKind, Graph, GraphDiff, Lang, ModuleReload, NodeRole,
-    NodeState, OldCodeProc, ProcInfo, ProcRow, ProcSort, Project, ProjectKind, SavedFile, Severity,
-    Shown, ToCore, ToShell, TraceEvent, TraceKind, TracePoint, Vertex, VertexInfo, View, decode,
-    encode, read_frame, write_frame,
+    NodeState, OldCodeProc, ProcAction, ProcInfo, ProcRow, ProcSort, Project, ProjectKind,
+    SavedFile, Severity, Shown, ToCore, ToShell, TraceEvent, TraceKind, TracePoint, Vertex,
+    VertexInfo, View, decode, encode, read_frame, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -21,6 +21,7 @@ fn to_core_name(m: &ToCore) -> &'static str {
         ToCore::NodeStop { .. } => "node_stop",
         ToCore::Procs { .. } => "procs",
         ToCore::ProcDetail { .. } => "proc_detail",
+        ToCore::ProcAct { .. } => "proc_act",
         ToCore::Eval { .. } => "eval",
         ToCore::EvalStop { .. } => "eval_stop",
         ToCore::Expand { .. } => "expand",
@@ -58,6 +59,7 @@ fn to_shell_name(m: &ToShell) -> &'static str {
         },
         ToShell::ProcList { .. } => "proc_list",
         ToShell::ProcView { .. } => "proc_view",
+        ToShell::ProcActed { .. } => "proc_acted",
         ToShell::Evaluated { .. } => "evaluated",
         ToShell::Expanded { .. } => "expanded",
         ToShell::TestOutput { .. } => "test_output",
@@ -160,6 +162,13 @@ fn to_core_examples() -> Vec<ToCore> {
             project: "/work/toy_mix".into(),
             node: "beamarium_toy_mix_k3x9@localhost".into(),
             pid: "<0.215.0>".into(),
+        },
+        ToCore::ProcAct {
+            id: 21,
+            project: "/work/toy_mix".into(),
+            node: "beamarium_toy_mix_k3x9@localhost".into(),
+            pid: "<0.215.0>".into(),
+            action: ProcAction::Restart,
         },
         ToCore::Subscribe {
             sub: 8,
@@ -590,7 +599,24 @@ fn to_shell_examples() -> Vec<ToShell> {
                 monitors: vec![],
                 state: Some("0".into()),
                 state_note: None,
+                actions: vec![
+                    ProcAction::Kill,
+                    ProcAction::Gc,
+                    ProcAction::Suspend,
+                    ProcAction::Restart,
+                ],
+                confirm: None,
             })),
+            error: None,
+        },
+        ToShell::ProcActed {
+            id: 21,
+            project: "/work/toy_mix".into(),
+            node: NODE.into(),
+            pid: "<0.215.0>".into(),
+            action: ProcAction::Restart,
+            note: Some("Restarted as <0.311.0>.".into()),
+            select: Some("<0.311.0>".into()),
             error: None,
         },
     ])

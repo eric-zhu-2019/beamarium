@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beamarium_app::core_client::{CoreClient, NodeState, ProcInfo, ProcRow, ProcSort};
-use beamarium_protocol::{Severity, ToCore, ToShell};
+use beamarium_protocol::{ProcAction, Severity, ToCore, ToShell};
 use gpui::{
     App, AppContext as _, Bounds, Context, Div, ElementId, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
@@ -54,8 +54,27 @@ pub struct Detail {
 /// A request the model wants sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    Procs { node: String, sort: ProcSort },
-    Detail { node: String, pid: String },
+    Procs {
+        node: String,
+        sort: ProcSort,
+    },
+    Detail {
+        node: String,
+        pid: String,
+    },
+    Act {
+        node: String,
+        pid: String,
+        action: ProcAction,
+    },
+}
+
+/// What the last action on the selected process did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub pid: String,
+    pub text: String,
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +84,7 @@ struct Pending {
 }
 
 /// What a reply did, for the perf counters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
     Ignored,
     /// A list was shown; `sent` is when its request left.
@@ -73,6 +92,8 @@ pub enum Applied {
         sent: Instant,
     },
     Detail,
+    /// An action finished, so the list and the detail are asked for again.
+    Acted(Vec<Ask>),
 }
 
 #[derive(Debug)]
@@ -91,6 +112,12 @@ pub struct Runtime {
     procs_pending: Option<Pending>,
     detail_pending: Option<Pending>,
     last_list: Option<Instant>,
+    /// The action in flight, with the process it acts on.
+    pub acting: Option<(String, ProcAction)>,
+    act_pending: Option<Pending>,
+    /// The process whose kill waits for a second press.
+    pub arming: Option<String>,
+    pub outcome: Option<Outcome>,
 }
 
 impl Default for Runtime {
@@ -107,6 +134,10 @@ impl Default for Runtime {
             procs_pending: None,
             detail_pending: None,
             last_list: None,
+            acting: None,
+            act_pending: None,
+            arming: None,
+            outcome: None,
         }
     }
 }
@@ -157,6 +188,8 @@ impl Runtime {
         self.reported = false;
         self.procs_pending = None;
         self.detail_pending = None;
+        self.act_pending = None;
+        self.acting = None;
     }
 
     pub fn node(&mut self, project: &PathBuf, state: NodeState, now: Instant) -> Vec<Ask> {
@@ -178,9 +211,13 @@ impl Runtime {
             self.selected = None;
             self.detail = None;
             self.last_list = None;
+            self.arming = None;
+            self.outcome = None;
         }
         self.procs_pending = None;
         self.detail_pending = None;
+        self.act_pending = None;
+        self.acting = None;
         self.state = Some(state);
         self.reported = true;
         self.asks(now, true)
@@ -217,6 +254,10 @@ impl Runtime {
                 self.last_list = Some(now);
             }
             Ask::Detail { .. } => self.detail_pending = pending,
+            Ask::Act { pid, action, .. } => {
+                self.act_pending = pending;
+                self.acting = Some((pid.clone(), *action));
+            }
         }
     }
 
@@ -226,7 +267,46 @@ impl Runtime {
                 *pending = None;
             }
         }
+        if self.act_pending.is_some_and(|p| now - p.sent >= GIVE_UP) {
+            self.act_pending = None;
+            if let Some((pid, _)) = self.acting.take() {
+                self.outcome = Some(Outcome {
+                    pid,
+                    text: "The node did not answer within 10 s.".into(),
+                    failed: true,
+                });
+            }
+        }
         self.asks(now, false)
+    }
+
+    /// Asks for `action` on the selected process. A kill that needs confirming only arms on
+    /// the first press, and goes out on the second.
+    pub fn act(&mut self, action: ProcAction) -> Vec<Ask> {
+        let (Some(node), Some(detail)) = (self.up_node().map(str::to_string), &self.detail) else {
+            return vec![];
+        };
+        let Some(info) = &detail.info else {
+            return vec![];
+        };
+        if self.acting.is_some() || !info.actions.contains(&action) {
+            return vec![];
+        }
+        let pid = info.pid.clone();
+        if action == ProcAction::Kill
+            && info.confirm.is_some()
+            && self.arming.as_ref() != Some(&pid)
+        {
+            self.arming = Some(pid);
+            return vec![];
+        }
+        self.arming = None;
+        self.outcome = None;
+        vec![Ask::Act { node, pid, action }]
+    }
+
+    pub fn disarm(&mut self) {
+        self.arming = None;
     }
 
     pub fn refresh(&mut self, now: Instant) -> Vec<Ask> {
@@ -246,6 +326,10 @@ impl Runtime {
         let Some(node) = self.up_node().map(str::to_string) else {
             return vec![];
         };
+        if self.selected.as_ref() != Some(&pid) {
+            self.arming = None;
+            self.outcome = None;
+        }
         self.selected = Some(pid.clone());
         self.detail = None;
         self.detail_pending = None;
@@ -291,6 +375,32 @@ impl Runtime {
                     error,
                 });
                 Applied::Detail
+            }
+            ToShell::ProcActed {
+                id,
+                project,
+                node,
+                pid,
+                note,
+                select,
+                error,
+                ..
+            } if self.answers(self.act_pending, id, &project, &node) => {
+                self.act_pending = None;
+                self.acting = None;
+                let shown = select.clone().unwrap_or(pid);
+                self.outcome = Some(Outcome {
+                    pid: shown.clone(),
+                    failed: error.is_some(),
+                    text: error.or(note).unwrap_or_default(),
+                });
+                if select.is_some() {
+                    self.selected = Some(shown);
+                    self.detail = None;
+                }
+                self.procs_pending = None;
+                self.detail_pending = None;
+                Applied::Acted(self.asks(Instant::now(), true))
             }
             _ => Applied::Ignored,
         }
@@ -517,6 +627,13 @@ impl RuntimePanel {
                     node: node.clone(),
                     pid: pid.clone(),
                 },
+                Ask::Act { node, pid, action } => ToCore::ProcAct {
+                    id,
+                    project: project.clone(),
+                    node: node.clone(),
+                    pid: pid.clone(),
+                    action: *action,
+                },
             });
             self.model.sent(&ask, id, Instant::now());
         }
@@ -540,8 +657,10 @@ impl RuntimePanel {
                 self.send(asks, cx);
             }
             msg => {
-                if let Applied::List { sent } = self.model.reply(msg) {
-                    self.perf.list_sent = Some(sent);
+                match self.model.reply(msg) {
+                    Applied::List { sent } => self.perf.list_sent = Some(sent),
+                    Applied::Acted(asks) => self.send(asks, cx),
+                    Applied::Ignored | Applied::Detail => {}
                 }
                 cx.notify();
             }
@@ -625,6 +744,12 @@ impl RuntimePanel {
             cx.defer(move |cx| diagrams.update(cx, |d, cx| d.inspect(pid, cx)));
         }
         self.send(asks, cx);
+    }
+
+    pub fn act(&mut self, action: ProcAction, cx: &mut Context<Self>) {
+        let asks = self.model.act(action);
+        self.send(asks, cx);
+        cx.notify();
     }
 
     /// Called on each paint, so timings end when the user can see the list.
@@ -741,7 +866,12 @@ impl Render for RuntimePanel {
         let shown = self.model.up_node().is_some();
         let list = shown.then(|| procs::list(self, cx));
         let detail = shown
-            .then(|| self.model.detail.as_ref().map(|d| detail::view(d, cx)))
+            .then(|| {
+                self.model
+                    .detail
+                    .as_ref()
+                    .map(|d| detail::view(d, &self.model, &self.regions, cx))
+            })
             .flatten();
         let diagrams = shown.then(|| self.diagrams.clone()).flatten();
         let miniature = diagrams
@@ -1125,6 +1255,131 @@ mod tests {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         rt.reply(list_reply(id, "a@localhost", &names));
         assert_eq!(rt.list.unwrap().rows.len(), LIMIT as usize);
+    }
+
+    fn view_reply(id: u64, pid: &str, confirm: Option<&str>) -> ToShell {
+        ToShell::ProcView {
+            id,
+            project: P.into(),
+            node: "a@localhost".into(),
+            pid: pid.into(),
+            detail: Some(Box::new(ProcInfo {
+                pid: pid.into(),
+                name: "ToyMix.Supervisor".into(),
+                status: "waiting".into(),
+                memory: 1,
+                mailbox: 0,
+                reductions: 1,
+                current: "gen_server:loop/7".into(),
+                initial_call: "supervisor:init/1".into(),
+                links: vec![],
+                monitors: vec![],
+                state: None,
+                state_note: None,
+                actions: vec![ProcAction::Kill, ProcAction::Gc, ProcAction::Restart],
+                confirm: confirm.map(str::to_string),
+            })),
+            error: None,
+        }
+    }
+
+    /// A model with `pid` selected and its detail shown.
+    fn shown(
+        pid: &str,
+        confirm: Option<&str>,
+    ) -> (Runtime, impl FnMut(&mut Runtime, Vec<Ask>) -> Vec<u64>) {
+        let (mut rt, mut send) = model();
+        let asks = rt.node(&P.into(), up("a@localhost"), Instant::now());
+        send(&mut rt, asks);
+        let asks = rt.select(pid.into());
+        let id = send(&mut rt, asks)[0];
+        assert_eq!(rt.reply(view_reply(id, pid, confirm)), Applied::Detail);
+        (rt, send)
+    }
+
+    fn acted(id: u64, pid: &str, select: Option<&str>, error: Option<&str>) -> ToShell {
+        ToShell::ProcActed {
+            id,
+            project: P.into(),
+            node: "a@localhost".into(),
+            pid: pid.into(),
+            action: ProcAction::Restart,
+            note: error.is_none().then(|| "Done.".to_string()),
+            select: select.map(str::to_string),
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_kill_that_needs_confirming_goes_out_on_the_second_press_only() {
+        let (mut rt, _) = shown("<0.5.0>", Some("It is a supervisor."));
+        assert_eq!(rt.act(ProcAction::Kill), vec![]);
+        assert_eq!(rt.arming.as_deref(), Some("<0.5.0>"));
+        assert_eq!(
+            rt.act(ProcAction::Kill),
+            vec![Ask::Act {
+                node: "a@localhost".into(),
+                pid: "<0.5.0>".into(),
+                action: ProcAction::Kill
+            }]
+        );
+        assert_eq!(rt.arming, None);
+    }
+
+    #[test]
+    fn an_action_the_node_did_not_offer_or_a_second_one_in_flight_is_not_sent() {
+        let (mut rt, mut send) = shown("<0.5.0>", None);
+        assert_eq!(rt.act(ProcAction::Suspend), vec![]);
+        let asks = rt.act(ProcAction::Gc);
+        assert_eq!(asks.len(), 1);
+        send(&mut rt, asks);
+        assert_eq!(rt.act(ProcAction::Kill), vec![], "one action at a time");
+    }
+
+    #[test]
+    fn a_restart_shows_the_new_process_and_asks_for_it_and_the_list() {
+        let (mut rt, mut send) = shown("<0.5.0>", None);
+        let asks = rt.act(ProcAction::Restart);
+        let id = send(&mut rt, asks)[0];
+        let Applied::Acted(asks) = rt.reply(acted(id, "<0.5.0>", Some("<0.9.0>"), None)) else {
+            panic!("the reply applies");
+        };
+        assert_eq!(rt.selected.as_deref(), Some("<0.9.0>"));
+        assert_eq!(rt.outcome.as_ref().unwrap().pid, "<0.9.0>");
+        assert!(asks.contains(&Ask::Detail {
+            node: "a@localhost".into(),
+            pid: "<0.9.0>".into()
+        }));
+        assert!(asks.iter().any(|a| matches!(a, Ask::Procs { .. })));
+        assert_eq!(rt.acting, None);
+    }
+
+    #[test]
+    fn a_failed_action_says_why_and_selecting_another_process_clears_it() {
+        let (mut rt, mut send) = shown("<0.5.0>", None);
+        let asks = rt.act(ProcAction::Restart);
+        let id = send(&mut rt, asks)[0];
+        rt.reply(acted(
+            id,
+            "<0.5.0>",
+            None,
+            Some("No supervisor started this process."),
+        ));
+        let outcome = rt.outcome.clone().unwrap();
+        assert!(outcome.failed);
+        assert_eq!(outcome.text, "No supervisor started this process.");
+        rt.select("<0.6.0>".into());
+        assert_eq!(rt.outcome, None);
+    }
+
+    #[test]
+    fn an_action_with_no_answer_is_given_up_and_says_so() {
+        let (mut rt, mut send) = shown("<0.5.0>", None);
+        let asks = rt.act(ProcAction::Gc);
+        send(&mut rt, asks);
+        rt.tick(T0.with(|t| *t) + GIVE_UP);
+        assert_eq!(rt.acting, None);
+        assert!(rt.outcome.unwrap().failed);
     }
 
     #[test]

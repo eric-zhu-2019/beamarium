@@ -14,6 +14,7 @@ defmodule Beamarium.ProtocolServer do
     NodeStart,
     NodeStop,
     OpenWorkspace,
+    ProcAct,
     ProcDetail,
     Eval,
     EvalStop,
@@ -85,7 +86,7 @@ defmodule Beamarium.ProtocolServer do
 
       # A node answers in milliseconds, but a busy one can take seconds, so other requests
       # do not wait. The shell keeps at most one of each in flight.
-      {:ok, %request_type{} = request} when request_type in [Procs, ProcDetail] ->
+      {:ok, %request_type{} = request} when request_type in [Procs, ProcDetail, ProcAct] ->
         Task.start(fn -> :gen_tcp.send(socket, Protocol.encode(handle(request))) end)
 
       # An evaluation runs as long as its code does.
@@ -185,6 +186,24 @@ defmodule Beamarium.ProtocolServer do
 
     case on_node(project, node, &Agent.proc_detail(&1, pid)) do
       {:ok, detail} -> %{reply | detail: detail}
+      {:error, message} -> %{reply | error: message}
+    end
+  end
+
+  defp handle(%ProcAct{id: id, project: project, node: node, pid: pid, action: action}) do
+    reply = %Protocol.ProcActed{
+      id: id,
+      project: project,
+      node: node,
+      pid: pid,
+      action: action,
+      note: nil,
+      select: nil,
+      error: nil
+    }
+
+    case on_node(project, node, &Agent.proc_act(&1, pid, action)) do
+      {:ok, %{note: note, select: select}} -> %{reply | note: note, select: select}
       {:error, message} -> %{reply | error: message}
     end
   end

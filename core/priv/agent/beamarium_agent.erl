@@ -8,7 +8,7 @@
 -export([info/0, procs/1, proc_detail/2, cluster/1, tree/2, tree_page/3, neighborhood/2,
          sync_code/1, kill_old_code/2, expand/1, eval/1, eval_stop/0, upgraded/0, repl_keeper/0,
          repl_keep/1, repl_worker/0, repl_io/2, trace_toggle/1, trace_clear/0, trace_take/1,
-         tracer/0, trace_keep/1]).
+         tracer/0, trace_keep/1, proc_act/2]).
 
 info() ->
     #{otp_release => list_to_binary(erlang:system_info(otp_release)),
@@ -79,10 +79,17 @@ proc_detail(PidText, #{limit := Limit}) ->
                     {error, <<"the process has exited">>};
                 Info ->
                     Get = fun(K) -> proplists:get_value(K, Info) end,
-                    {State, Note} = state(Pid, Get(current_function), Limit),
+                    Current = Get(current_function),
+                    {State, Note} = state(Pid, Current, Limit),
+                    Status = case suspended(Current) of
+                        true -> <<"suspended">>;
+                        false -> atom_to_binary(Get(status), utf8)
+                    end,
                     {ok, #{pid => pid_text(Pid),
                            name => name(Pid, Info),
-                           status => atom_to_binary(Get(status), utf8),
+                           status => Status,
+                           actions => proc_actions(Pid, Current),
+                           confirm => kill_confirm(Pid, name(Pid, Info)),
                            memory => Get(memory),
                            mailbox => Get(message_queue_len),
                            reductions => Get(reductions),
@@ -94,6 +101,170 @@ proc_detail(PidText, #{limit := Limit}) ->
                            state_note => Note}}
             end
     end.
+
+%% What the IDE may do to a process. Suspending goes through sys, so a suspended process
+%% still answers system messages and the IDE can read and resume it.
+proc_actions(Pid, Current) ->
+    case own(Pid) of
+        true ->
+            [<<"gc">>];
+        false ->
+            Pause = case {otp_loop(Current), suspended(Current)} of
+                {_, true} -> [<<"resume">>];
+                {true, false} -> [<<"suspend">>];
+                _ -> []
+            end,
+            Restart = case supervisor_of(Pid) of
+                {ok, _} -> [<<"restart">>];
+                none -> []
+            end,
+            [<<"kill">>, <<"gc">>] ++ Pause ++ Restart
+    end.
+
+otp_loop({M, _, _}) -> lists:member(M, [gen_server, gen_statem, gen_event]);
+otp_loop(_) -> false.
+
+suspended({sys, F, _}) -> F =:= suspend_loop orelse F =:= suspend_loop_hib;
+suspended(_) -> false.
+
+%% Why a kill needs a second press, or nil when it does not.
+kill_confirm(Pid, Name) ->
+    Vital = [whereis(init), whereis(erts_code_purger), whereis(application_controller),
+             whereis(code_server)],
+    App = try application:get_application(Pid) catch _:_ -> undefined end,
+    case {lists:member(Pid, Vital), is_supervisor(Pid), App} of
+        {true, _, _} ->
+            iolist_to_binary([Name, <<" runs the node itself. Killing it stops the node.">>]);
+        {_, true, _} ->
+            iolist_to_binary([Name, <<" is a supervisor. Killing it also stops every ">>,
+                              <<"process under it.">>]);
+        {_, _, {ok, A}} when A =:= kernel; A =:= stdlib ->
+            iolist_to_binary([Name, <<" belongs to ">>, atom_to_binary(A, utf8),
+                              <<". Killing it can stop the node.">>]);
+        _ ->
+            nil
+    end.
+
+own(Pid) ->
+    case erlang:process_info(Pid, initial_call) of
+        {initial_call, {beamarium_agent, _, _}} -> true;
+        _ -> false
+    end.
+
+is_supervisor(Pid) ->
+    case initial_call(Pid, undefined) of
+        {supervisor, _, 1} -> true;
+        _ -> false
+    end.
+
+supervisor_of(Pid) ->
+    Parent = try erlang:process_info(Pid, {dictionary, '$ancestors'}) of
+        {{dictionary, '$ancestors'}, [P | _]} when is_pid(P) -> P;
+        {{dictionary, '$ancestors'}, [N | _]} when is_atom(N) -> whereis(N);
+        _ -> undefined
+    catch
+        error:badarg -> undefined
+    end,
+    case is_pid(Parent) andalso is_supervisor(Parent) of
+        true -> {ok, Parent};
+        false -> none
+    end.
+
+%% Does `Action` to the process and returns `{ok, Note, Select}`, where `Select` is the
+%% process to show next, or nil to keep this one.
+proc_act(PidText, Action) ->
+    case parse_pid(PidText) of
+        error ->
+            {error, <<"not a process id">>};
+        Pid ->
+            case erlang:is_process_alive(Pid) of
+                false -> {error, <<"The process has exited.">>};
+                true -> act(Action, Pid)
+            end
+    end.
+
+act(gc, Pid) ->
+    Before = memory_of(Pid),
+    erlang:garbage_collect(Pid),
+    After = memory_of(Pid),
+    {ok, iolist_to_binary([<<"Garbage collected. Memory went from ">>, size_text(Before),
+                           <<" to ">>, size_text(After), <<".">>]), nil};
+act(Action, Pid) ->
+    case own(Pid) of
+        true -> {error, <<"Beamarium needs this process, so it is left alone.">>};
+        false -> act_on(Action, Pid)
+    end.
+
+act_on(kill, Pid) ->
+    Ref = erlang:monitor(process, Pid),
+    exit(Pid, kill),
+    receive
+        {'DOWN', Ref, process, _, _} -> {ok, <<"Killed.">>, nil}
+    after 2000 ->
+        erlang:demonitor(Ref, [flush]),
+        {ok, <<"Sent the kill signal. The process has not exited yet.">>, nil}
+    end;
+act_on(suspend, Pid) ->
+    Current = element(2, erlang:process_info(Pid, current_function)),
+    case otp_loop(Current) of
+        false ->
+            {error, <<"Only a process that waits in an OTP behaviour can be suspended.">>};
+        true ->
+            sys_step(fun() -> sys:suspend(Pid, 2000) end,
+                     <<"Suspended. It handles no calls or messages until you resume it.">>)
+    end;
+act_on(resume, Pid) ->
+    sys_step(fun() -> sys:resume(Pid, 2000) end, <<"Resumed.">>);
+act_on(restart, Pid) ->
+    case supervisor_of(Pid) of
+        none ->
+            {error, <<"No supervisor started this process.">>};
+        {ok, Sup} ->
+            Children = try supervisor:which_children(Sup) catch _:_ -> [] end,
+            case [Id || {Id, P, _, _} <- Children, P =:= Pid] of
+                [Id] when Id =/= undefined -> restart_child(Sup, Id);
+                _ -> {error, <<"Its supervisor starts children on demand, so it cannot ",
+                               "restart this one. Kill it, and the child's restart ",
+                               "setting decides.">>}
+            end
+    end.
+
+sys_step(Fun, Note) ->
+    try Fun() of
+        ok -> {ok, Note, nil}
+    catch
+        exit:{timeout, _} -> {error, <<"The process did not answer within 2 s.">>};
+        _:_ -> {error, <<"The process did not answer the request.">>}
+    end.
+
+restart_child(Sup, Id) ->
+    case supervisor:terminate_child(Sup, Id) of
+        ok ->
+            case supervisor:restart_child(Sup, Id) of
+                {ok, New} when is_pid(New) -> restarted(New);
+                {ok, New, _} when is_pid(New) -> restarted(New);
+                {ok, _} -> {ok, <<"Stopped. Its child spec starts nothing.">>, nil};
+                {error, Reason} -> {error, short(iolist_to_binary(
+                                       [<<"The supervisor could not start it again: ">>,
+                                        value_text(Reason)]))}
+            end;
+        {error, Reason} ->
+            {error, short(iolist_to_binary([<<"The supervisor could not stop it: ">>,
+                                            value_text(Reason)]))}
+    end.
+
+restarted(New) ->
+    {ok, iolist_to_binary([<<"Restarted as ">>, pid_text(New), <<".">>]), pid_text(New)}.
+
+memory_of(Pid) ->
+    case erlang:process_info(Pid, memory) of
+        {memory, M} -> M;
+        undefined -> 0
+    end.
+
+size_text(N) when N < 1024 -> [integer_to_binary(N), <<" B">>];
+size_text(N) when N < 1048576 -> io_lib:format("~.1f KB", [N / 1024]);
+size_text(N) -> io_lib:format("~.1f MB", [N / 1048576]).
 
 %% The diagram functions return `#{cost_us, vertices, edges}` with every vertex and edge in
 %% the protocol's shape, or `{error, Reason}` when the subscription cannot go on.
@@ -647,7 +818,8 @@ parse_pid(Text) when is_binary(Text) ->
 
 %% Asks only a process that waits in an OTP behaviour loop. A system message sent to any
 %% other process would sit in its mailbox for good.
-state(Pid, {M, _, _}, Limit) when M =:= gen_server; M =:= gen_statem; M =:= gen_event ->
+state(Pid, {M, _, _}, Limit) when M =:= gen_server; M =:= gen_statem; M =:= gen_event;
+                                  M =:= sys ->
     try sys:get_state(Pid, 1000) of
         State -> render(State, Limit)
     catch

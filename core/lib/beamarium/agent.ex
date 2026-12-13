@@ -218,6 +218,28 @@ defmodule Beamarium.Agent do
 
   def state_limit, do: @state_limit
 
+  @doc """
+  Kills, garbage-collects, suspends, resumes, or restarts one process. The result says what
+  happened and, after a restart, which process to show next.
+  """
+  @spec proc_act(node(), String.t(), :kill | :gc | :suspend | :resume | :restart) ::
+          {:ok, %{note: String.t(), select: String.t() | nil}} | {:error, term()}
+  def proc_act(node, pid, action) when is_binary(pid) do
+    case call(node, :proc_act, [pid, action]) do
+      {:ok, {:ok, note, select}} when is_binary(note) and (is_nil(select) or is_binary(select)) ->
+        {:ok, %{note: note, select: select}}
+
+      {:ok, {:error, reason}} when is_binary(reason) ->
+        {:error, reason}
+
+      {:ok, other} ->
+        {:error, {:bad_reply, other}}
+
+      error ->
+        error
+    end
+  end
+
   @sync_timeout 30_000
 
   @type old_code_proc :: %{pid: String.t(), name: String.t()}
@@ -345,7 +367,18 @@ defmodule Beamarium.Agent do
   end
 
   @row_keys [:pid, :name, :current, :memory, :mailbox, :reductions]
-  @info_keys @row_keys ++ [:status, :initial_call, :links, :monitors, :state, :state_note]
+  @info_keys @row_keys ++
+               [
+                 :status,
+                 :initial_call,
+                 :links,
+                 :monitors,
+                 :state,
+                 :state_note,
+                 :actions,
+                 :confirm
+               ]
+  @actions ~w(kill gc suspend resume restart)
 
   defp row(%{} = map), do: shaped(map, @row_keys)
   defp row(_), do: :error
@@ -371,7 +404,8 @@ defmodule Beamarium.Agent do
   defp field?(key, v) when key in [:links, :monitors],
     do: is_list(v) and Enum.all?(v, &is_binary/1)
 
-  defp field?(key, v) when key in [:state, :state_note], do: is_nil(v) or is_binary(v)
+  defp field?(key, v) when key in [:state, :state_note, :confirm], do: is_nil(v) or is_binary(v)
+  defp field?(:actions, v), do: is_list(v) and Enum.all?(v, &(&1 in @actions))
   defp field?(key, v) when key in [:arity, :line, :depth, :at_us], do: is_integer(v) and v >= 0
   defp field?(:kind, v), do: v in [:call, :return, :exception]
   defp field?(_key, v), do: is_binary(v)

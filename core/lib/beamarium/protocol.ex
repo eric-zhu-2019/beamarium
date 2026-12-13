@@ -84,8 +84,18 @@ defmodule Beamarium.Protocol do
                  links: {:list, :string},
                  monitors: {:list, :string},
                  state: {:nullable, :string},
-                 state_note: {:nullable, :string}
+                 state_note: {:nullable, :string},
+                 actions: {:list, :string},
+                 confirm: {:nullable, :string}
                ]
+
+  @proc_actions %{
+    "kill" => :kill,
+    "gc" => :gc,
+    "suspend" => :suspend,
+    "resume" => :resume,
+    "restart" => :restart
+  }
 
   @langs %{"elixir" => :elixir, "erlang" => :erlang}
   @sorts %{"memory" => :memory, "mailbox" => :mailbox, "reductions" => :reductions}
@@ -262,6 +272,27 @@ defmodule Beamarium.Protocol do
          error: {:nullable, :string}
        ]},
     "proc_detail" => {ProcDetail, [id: :int, project: :string, node: :string, pid: :string]},
+    "proc_act" =>
+      {ProcAct,
+       [
+         id: :int,
+         project: :string,
+         node: :string,
+         pid: :string,
+         action: {:enum, @proc_actions}
+       ]},
+    "proc_acted" =>
+      {ProcActed,
+       [
+         id: :int,
+         project: :string,
+         node: :string,
+         pid: :string,
+         action: {:enum, @proc_actions},
+         note: {:nullable, :string},
+         select: {:nullable, :string},
+         error: {:nullable, :string}
+       ]},
     "node" => {Node, [project: :string, state: {:tagged, :state, @node_states}]},
     "proc_list" =>
       {ProcList,
