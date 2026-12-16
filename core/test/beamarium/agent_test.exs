@@ -219,6 +219,22 @@ defmodule Beamarium.AgentTest do
     assert {:ok, %{note: "Killed.", select: nil}} = Agent.proc_act(node, new, :kill)
   end
 
+  test "a hibernating process is suspended and resumed", %{node: node} do
+    # A gen_server:start keeps no link, so the process outlives the call that started it.
+    {:ok, pid} = :erpc.call(node, :gen_server, :start, [ToyMix.Counter, 0, [hibernate_after: 1]])
+    pid = List.to_string(:erpc.call(node, :erlang, :pid_to_list, [pid]))
+    Process.sleep(100)
+
+    assert {:ok, %{status: "waiting", state: "0"}} = Agent.proc_detail(node, pid)
+    assert {:ok, _} = Agent.proc_act(node, pid, :suspend)
+
+    assert {:ok, %{status: "suspended", actions: actions}} = Agent.proc_detail(node, pid)
+    assert "resume" in actions and "suspend" not in actions
+
+    assert {:ok, _} = Agent.proc_act(node, pid, :resume)
+    assert {:ok, %{status: "waiting", state: "0"}} = Agent.proc_detail(node, pid)
+  end
+
   test "killing a supervisor asks twice and Beamarium's own processes are left alone",
        %{node: node} do
     text = fn pid -> List.to_string(:erpc.call(node, :erlang, :pid_to_list, [pid])) end

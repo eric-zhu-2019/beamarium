@@ -79,7 +79,7 @@ proc_detail(PidText, #{limit := Limit}) ->
                     {error, <<"the process has exited">>};
                 Info ->
                     Get = fun(K) -> proplists:get_value(K, Info) end,
-                    Current = Get(current_function),
+                    Current = waits_in(Pid, Get(current_function)),
                     {State, Note} = state(Pid, Current, Limit),
                     Status = case suspended(Current) of
                         true -> <<"suspended">>;
@@ -124,6 +124,36 @@ proc_actions(Pid, Current) ->
 otp_loop({M, _, _}) -> lists:member(M, [gen_server, gen_statem, gen_event]);
 otp_loop(_) -> false.
 
+%% The loop a process waits in. A hibernating process shows only the hibernation, whether it
+%% is idle or suspended, so one that is known to be an OTP process is asked.
+waits_in(Pid, {erlang, hibernate, 3} = Current) ->
+    case is_supervisor(Pid) orelse is_behaviour(initial_call(Pid, undefined)) of
+        true ->
+            try sys:get_status(Pid, 1000) of
+                {status, _, _, [_, suspended | _]} -> {sys, suspend_loop_hib, 6};
+                _ -> {gen_server, loop, 7}
+            catch
+                _:_ -> Current
+            end;
+        false ->
+            Current
+    end;
+waits_in(_Pid, Current) ->
+    Current.
+
+is_behaviour({M, init, 1}) ->
+    try M:module_info(attributes) of
+        Attributes ->
+            Declared = [B || {K, Bs} <- Attributes, K =:= behaviour orelse K =:= behavior, B <- Bs],
+            lists:any(fun(B) ->
+                lists:member(B, [gen_server, gen_statem, gen_event, 'Elixir.GenServer'])
+            end, Declared)
+    catch
+        error:undef -> false
+    end;
+is_behaviour(_) ->
+    false.
+
 suspended({sys, F, _}) -> F =:= suspend_loop orelse F =:= suspend_loop_hib;
 suspended(_) -> false.
 
@@ -158,12 +188,10 @@ is_supervisor(Pid) ->
     end.
 
 supervisor_of(Pid) ->
-    Parent = try erlang:process_info(Pid, {dictionary, '$ancestors'}) of
-        {{dictionary, '$ancestors'}, [P | _]} when is_pid(P) -> P;
-        {{dictionary, '$ancestors'}, [N | _]} when is_atom(N) -> whereis(N);
+    Parent = case dictionary(Pid, '$ancestors') of
+        [P | _] when is_pid(P) -> P;
+        [N | _] when is_atom(N) -> whereis(N);
         _ -> undefined
-    catch
-        error:badarg -> undefined
     end,
     case is_pid(Parent) andalso is_supervisor(Parent) of
         true -> {ok, Parent};
@@ -205,7 +233,7 @@ act_on(kill, Pid) ->
         {ok, <<"Sent the kill signal. The process has not exited yet.">>, nil}
     end;
 act_on(suspend, Pid) ->
-    Current = element(2, erlang:process_info(Pid, current_function)),
+    Current = waits_in(Pid, element(2, erlang:process_info(Pid, current_function))),
     case otp_loop(Current) of
         false ->
             {error, <<"Only a process that waits in an OTP behaviour can be suspended.">>};
@@ -855,11 +883,25 @@ name(Pid, Info) ->
 %% proc_lib and Elixir record the real entry point in the dictionary, since every such
 %% process starts in proc_lib:init_p/5.
 initial_call(Pid, Default) ->
-    try erlang:process_info(Pid, {dictionary, '$initial_call'}) of
-        {{dictionary, '$initial_call'}, {M, F, A}} -> {M, F, A};
+    case dictionary(Pid, '$initial_call') of
+        {M, F, A} -> {M, F, A};
         _ -> Default
+    end.
+
+%% One value of a process's dictionary. Reading a single key came with OTP 26.2. An older
+%% node raises badarg for it, and the whole dictionary is read there.
+dictionary(Pid, Key) ->
+    try erlang:process_info(Pid, {dictionary, Key}) of
+        {{dictionary, Key}, Value} -> Value;
+        undefined -> undefined
     catch
-        error:badarg -> Default
+        error:badarg ->
+            try erlang:process_info(Pid, dictionary) of
+                {dictionary, All} -> proplists:get_value(Key, All);
+                undefined -> undefined
+            catch
+                error:badarg -> undefined
+            end
     end.
 
 pids_text(Pids) ->

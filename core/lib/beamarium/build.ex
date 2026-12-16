@@ -451,9 +451,27 @@ defmodule Beamarium.Build do
     }
   end
 
+  @doc false
   # The error a tool raised, as `** (Mix) Could not find an SCM for dependency :phoenix`,
   # which may follow a question it asked on the same line, or else the last line it printed.
-  defp first_error(output, status) do
+  #
+  # A tool compiled for a newer OTP release than the project's cannot load, and then the
+  # last line is only the end of a stack trace.
+  def first_error(output, status) do
+    cond do
+      output =~ "undefined function rebar3:main/1" -> needs_newer_otp("rebar3")
+      output =~ "{undef,[{elixir,start_cli" -> needs_newer_otp("Elixir")
+      output =~ "Failed to load module 'elixir'" -> needs_newer_otp("Elixir")
+      true -> shown_error(output, status)
+    end
+  end
+
+  defp needs_newer_otp(tool) do
+    "This project's #{tool} was built for a newer Erlang/OTP release than the project uses. " <>
+      "Install a #{tool} that supports the project's release, or use a newer Erlang/OTP."
+  end
+
+  defp shown_error(output, status) do
     lines =
       output
       |> String.replace_invalid()

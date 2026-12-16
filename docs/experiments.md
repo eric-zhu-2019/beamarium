@@ -101,10 +101,27 @@ Neither server needs initialization options. Expert writes `.expert/` into the p
 
 **Decision.** Beamarium builds on both servers. A server is `Ready` when `initialize` replies, because both servers take documents and requests from then on. Expert's first diagnostics arrive about 6 s later. Erlang files get no formatting from ELP. The client answers every server request, including `workspace/configuration`.
 
+## A project on an older OTP release
+
+A core on OTP 29.1.3 attached to plain `erl` nodes on OTP 26.2.5.21 and 25.3.2.21 and used every part of the agent that needs no Elixir. `core/test/beamarium/skew_test.exs` repeats it when `BEAMARIUM_OLD_ERL` names the `erl` files to run.
+
+| | OTP 26.2.5.21 | OTP 25.3.2.21 |
+|---|---|---|
+| Distribution connects, hidden node, cookie per node | Yes | Yes |
+| Agent compiles on the node | Yes | Yes |
+| Process list, detail, actions, topology, Erlang REPL, code reload | Yes | Yes, after one fix |
+| Tracing with messages | Yes, through the older trace calls | Yes, through the older trace calls |
+| Beamarium starts a rebar3 project's node | Yes | Not with rebar3 3.28.0, which does not load on OTP 25 |
+
+Two differences needed code. Reading one key of a process's dictionary raises `badarg` on OTP 25, so the agent reads the whole dictionary there. An idle supervisor hibernates on OTP 25, which hides the loop it waits in, so the agent asks a hibernating OTP process whether it is suspended. OTP 29 needs that too.
+
+**Decision.** The core keeps Erlang distribution for every release from OTP 25 on. It needs no connect-back socket. A build tool made for a newer OTP release than the project's is named in the build error.
+
 ## Not yet proven
+
+- An Elixir project on OTP 25 or 26. Only the Elixir 1.20.5 build for OTP 29 was installed, and it does not load there.
 
 - Expert under an Elixir 1.19 pin. Only Elixir 1.20.5 was installed.
 - Whether Gatekeeper blocks binaries Beamarium downloads. E2a checks this.
 - Zoom, pan, and click with a real pointer. The diagram was driven with synthetic input. E6 checks this.
 - Subprocess compile time on a real Phoenix project. E7 checks this.
-- Distribution between OTP 29 and older project OTP releases. M2 checks this.

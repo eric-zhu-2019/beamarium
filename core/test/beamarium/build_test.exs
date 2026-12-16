@@ -296,6 +296,33 @@ defmodule Beamarium.BuildTest do
            ] = Beamarium.Build.rebar3_diagnostics(rich, "/p")
   end
 
+  test "a tool built for a newer OTP release is named instead of its stack trace" do
+    # What each tool printed on an older release than it was compiled for.
+    rebar3 = """
+    escript: exception error: undefined function rebar3:main/1
+      in function  escript:run/2 (escript.erl, line 750)
+      in call from init:do_boot/3
+    """
+
+    otp25 = """
+    {"init terminating in do_boot",{undef,[{elixir,start_cli,[],[]},{init,start_em,1,[]}]}}
+
+    Crash dump is being written to: erl_crash.dump...done
+    """
+
+    otp26 = """
+    Error! Failed to load module 'elixir' because it requires a more recent Erlang/OTP version
+    Crash dump is being written to: erl_crash.dump...done
+    """
+
+    for {output, tool} <- [{rebar3, "rebar3"}, {otp25, "Elixir"}, {otp26, "Elixir"}] do
+      assert "This project's " <> rest = Beamarium.Build.first_error(output, 1)
+      assert rest =~ "#{tool} was built for a newer Erlang/OTP release"
+    end
+
+    assert Beamarium.Build.first_error("one\ntwo\n", 1) == "two"
+  end
+
   test "a rebar3 project's ebins cover the top-level app and each app under apps/" do
     root = Path.join(System.tmp_dir!(), "bm-rebar3-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(root) end)

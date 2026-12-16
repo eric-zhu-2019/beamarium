@@ -372,7 +372,6 @@ M1 builds the whole loop thinly and proves it on the real surface. Only M1 has a
 | Subprocess compile is slow on large projects (0.35 s is a toy) | M1 E7 perf block on a Phoenix fixture | Shadow build directory, then in-node load |
 | Diagram drawing on wide trees | E6 adds culling and keeps the perf block | Lower the page size |
 | Zoom, pan, and click were tested only with synthetic events | E6 live lanes with a real pointer | Fix in E6 |
-| OTP 29 distribution may not reach a project on OTP 25 or 26 (unconfirmed) | M2 experiment | A connect-back socket from the agent to the core |
 
 ## Decisions
 

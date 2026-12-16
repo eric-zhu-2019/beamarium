@@ -74,9 +74,10 @@ defmodule Beamarium.NodeCase do
 
   @doc """
   Starts a plain `erl` node outside Beamarium, the way a user runs one, after running
-  `eval` on it. Returns its full name, and kills it when the test ends.
+  `eval` on it. Returns its full name, and kills it when the test ends. `erl` is the `erl` to
+  run when it is not the one in `PATH`.
   """
-  def start_external(cookie, eval \\ "ok.") do
+  def start_external(cookie, eval \\ "ok.", erl \\ System.find_executable("erl")) do
     short = "bm_ext_#{System.unique_integer([:positive])}"
     {:ok, host} = :inet.gethostname()
 
@@ -89,7 +90,7 @@ defmodule Beamarium.NodeCase do
       ["-noinput", "-kernel", "inet_dist_use_interface", "{127,0,0,1}"] ++
         ["-eval", eval, "-eval", join]
 
-    port = Port.open({:spawn_executable, System.find_executable("erl")}, [:binary, args: args])
+    port = Port.open({:spawn_executable, erl}, [:binary, args: args])
     {:os_pid, os_pid} = Port.info(port, :os_pid)
     ExUnit.Callbacks.on_exit(fn -> System.cmd("kill", ["-9", "#{os_pid}"]) end)
     await_registered(short, host, 100)
