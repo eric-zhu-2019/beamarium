@@ -15,8 +15,9 @@ use beamarium_lsp::lsp_types::Position;
 use beamarium_protocol::{ToCore, TraceEvent, TraceKind, TracePoint};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+    App, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
+    Window, canvas, div, point, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{LineDecoration, LineDecorationProvider};
@@ -463,6 +464,36 @@ const TIME_W: f32 = 76.;
 const LANE_W: f32 = 240.;
 const ROW_H: f32 = 20.;
 const MESSAGE_H: f32 = 30.;
+/// Half the height of a message arrow's head, and its length is twice that.
+const ARROW_HALF: f32 = 4.;
+
+/// A message's line across the element's width, with its head at the right end when
+/// `rightward`, else at the left, its tip on the receiver's lifeline.
+fn arrow(rightward: bool, color: Hsla) -> impl IntoElement + gpui::Styled {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let y = bounds.origin.y + px(ARROW_HALF + 0.5);
+            let (from, tip) = match rightward {
+                true => (bounds.origin.x, bounds.origin.x + bounds.size.width),
+                false => (bounds.origin.x + bounds.size.width, bounds.origin.x),
+            };
+            let back = if rightward { -1. } else { 1. };
+            let base = tip + px(back * 2. * ARROW_HALF);
+            let mut line = PathBuilder::stroke(px(1.));
+            line.move_to(point(from, y));
+            line.line_to(point(base, y));
+            let mut head = PathBuilder::fill();
+            head.move_to(point(tip, y));
+            head.line_to(point(base, y - px(ARROW_HALF)));
+            head.line_to(point(base, y + px(ARROW_HALF)));
+            head.close();
+            for path in [line.build(), head.build()].into_iter().flatten() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+}
 
 impl TracePanel {
     fn sequence_view(
@@ -594,8 +625,6 @@ impl TracePanel {
                             )
                             .into_any_element()
                     } else {
-                        let head = if b > a { "▶" } else { "◀" };
-                        let head_x = if b > a { b - 9. } else { b };
                         div()
                             .child(
                                 label
@@ -604,21 +633,12 @@ impl TracePanel {
                                     .child(text.clone()),
                             )
                             .child(
-                                div()
+                                arrow(b > a, theme.foreground)
                                     .absolute()
                                     .left(px(left))
-                                    .top(px(MESSAGE_H - 9.))
+                                    .top(px(MESSAGE_H - 9. - ARROW_HALF))
                                     .w(px(span))
-                                    .h(px(1.))
-                                    .bg(theme.foreground),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(head_x))
-                                    .top(px(MESSAGE_H - 16.))
-                                    .text_color(theme.foreground)
-                                    .child(head),
+                                    .h(px(2. * ARROW_HALF + 1.)),
                             )
                             .into_any_element()
                     }
