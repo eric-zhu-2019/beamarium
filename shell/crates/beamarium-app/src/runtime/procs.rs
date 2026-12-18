@@ -3,7 +3,7 @@
 use beamarium_app::core_client::ProcSort;
 use gpui::{
     Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _};
@@ -72,9 +72,10 @@ pub fn list(panel: &RuntimePanel, cx: &mut Context<RuntimePanel>) -> impl IntoEl
         )
     });
 
+    // About five rows stay in view however tall the detail below is.
     div()
         .flex_1()
-        .min_h_0()
+        .min_h(px(150.))
         .flex()
         .flex_col()
         .gap_1()

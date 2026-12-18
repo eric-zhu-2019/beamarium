@@ -79,6 +79,16 @@ impl Sizes {
         }
     }
 
+    /// Makes `pane` at least `size`, as when what it shows needs more room. A window too
+    /// small for that draws it smaller, as `fitted` says.
+    pub fn grow(&mut self, pane: Pane, size: f32) {
+        match pane {
+            Pane::Tree => self.tree = self.tree.max(size),
+            Pane::Right => self.right = self.right.max(size),
+            Pane::Bottom => self.bottom = self.bottom.max(size),
+        }
+    }
+
     /// The sizes to draw in a window `width` by `height`: these, made smaller where the
     /// window has become too small for them. The right-hand pane gives way before the tree.
     pub fn fitted(&self, width: f32, height: f32) -> Sizes {
@@ -121,6 +131,16 @@ mod tests {
         let bottom = sizes.grab(Pane::Bottom, 0., 600.);
         sizes.drag(bottom, 0., 0., 1200., 800.);
         assert_eq!(sizes.bottom, 760.);
+    }
+
+    #[test]
+    fn growing_a_pane_never_shrinks_it() {
+        let mut sizes = Sizes::default();
+        sizes.grow(Pane::Bottom, 340.);
+        assert_eq!(sizes.bottom, 340.);
+        sizes.grow(Pane::Bottom, 200.);
+        assert_eq!(sizes.bottom, 340.);
+        assert_eq!(sizes.fitted(1200., 300.).bottom, 260.);
     }
 
     #[test]

@@ -62,6 +62,12 @@ impl LineDecorationProvider for Gutter {
     }
 }
 
+/// Sent when the calls start to show as a sequence diagram, which needs more height than
+/// the list.
+pub struct SequenceShown;
+
+impl gpui::EventEmitter<SequenceShown> for TracePanel {}
+
 pub struct TracePanel {
     core: Arc<CoreClient>,
     editor: WeakEntity<EditorPane>,
@@ -180,6 +186,9 @@ impl TracePanel {
 
     pub fn set_sequence(&mut self, sequence: bool, cx: &mut Context<Self>) {
         self.sequence = sequence;
+        if sequence {
+            cx.emit(SequenceShown);
+        }
         self.scroll.scroll_to_bottom();
         cx.notify();
     }

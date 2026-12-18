@@ -184,6 +184,7 @@ pub struct Workspace {
     watch: Option<Rc<Watch>>,
     pub hotload: HotLoad,
     _saved: gpui::Subscription,
+    _sequence_shown: gpui::Subscription,
     /// Keeps the file tree on the editor's active file.
     _active_file: gpui::Subscription,
 }
@@ -193,6 +194,9 @@ const STATUS: f32 = 26.;
 
 /// How wide the strip on a pane's edge is that a drag takes hold of.
 const GRIP: f32 = 5.;
+/// The height the bottom pane grows to when the traced calls show as a sequence diagram,
+/// enough for two calls between two processes.
+const SEQUENCE_HEIGHT: f32 = 340.;
 
 /// The longest quit waits for the language servers to stop.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
@@ -1737,65 +1741,80 @@ fn main() {
                             }),
                         };
                         let tree = cx.new(|cx| FileTree::new(folder, hooks, cx));
-                        let ws = cx.new(|cx| Workspace {
-                            _saved: cx.subscribe(&editor, |ws: &mut Workspace, _, saved, _| {
-                                ws.saved(saved)
-                            }),
-                            _active_file: cx.observe(&editor, |ws: &mut Workspace, editor, cx| {
-                                let active = editor.read(cx).active_path().map(Path::to_path_buf);
-                                ws.tree
-                                    .update(cx, |tree, cx| tree.follow(active.as_deref(), cx));
-                            }),
-                            hotload: HotLoad::default(),
-                            status: CoreStatus::Starting,
-                            projects: None,
-                            tests: cx.new(|_| {
-                                test_runs::TestsPanel::new(core.clone(), editor.downgrade())
-                            }),
-                            traces: cx.new(|cx| {
+                        let ws = cx.new(|cx| {
+                            let traces = cx.new(|cx| {
                                 let marks = editor.read(cx).trace_marks.clone();
                                 trace_view::TracePanel::new(core.clone(), editor.downgrade(), marks)
-                            }),
-                            core,
-                            servers,
-                            clients: BTreeMap::new(),
-                            envs: BTreeMap::new(),
-                            changed,
-                            diagnostics,
-                            settings_open: false,
-                            shortcuts: None,
-                            palette: None,
-                            docs,
-                            asked_build: false,
-                            console,
-                            bottom: match saved.console_tab {
-                                true => BottomTab::Console,
-                                false => BottomTab::Problems,
-                            },
-                            right: RightPane::Runtime,
-                            sizes: saved.panes,
-                            bounds: window.window_bounds(),
-                            chrome: chrome_of(window),
-                            docs_width: saved.docs_width.unwrap_or(docs_window::WIDTH),
-                            resizing: None,
-                            docs_window: None,
-                            settings_shortcuts: None,
-                            settings_page: Default::default(),
-                            settings_focus: cx.focus_handle(),
-                            settings_previous: None,
-                            settings_focus_pending: false,
-                            log_open: None,
-                            frames: None,
-                            frames_generation: 0,
-                            paints: 0,
-                            regions,
-                            first_frame_logged: false,
-                            root: args.folder.clone(),
-                            editor,
-                            tree,
-                            runtime,
-                            diagrams,
-                            watch,
+                            });
+                            Workspace {
+                                _sequence_shown: cx.subscribe(
+                                    &traces,
+                                    |ws: &mut Workspace, _, _: &trace_view::SequenceShown, cx| {
+                                        ws.sizes.grow(Pane::Bottom, SEQUENCE_HEIGHT);
+                                        cx.notify();
+                                    },
+                                ),
+                                _saved: cx.subscribe(&editor, |ws: &mut Workspace, _, saved, _| {
+                                    ws.saved(saved)
+                                }),
+                                _active_file: cx.observe(
+                                    &editor,
+                                    |ws: &mut Workspace, editor, cx| {
+                                        let active =
+                                            editor.read(cx).active_path().map(Path::to_path_buf);
+                                        ws.tree.update(cx, |tree, cx| {
+                                            tree.follow(active.as_deref(), cx)
+                                        });
+                                    },
+                                ),
+                                hotload: HotLoad::default(),
+                                status: CoreStatus::Starting,
+                                projects: None,
+                                tests: cx.new(|_| {
+                                    test_runs::TestsPanel::new(core.clone(), editor.downgrade())
+                                }),
+                                traces: traces.clone(),
+                                core,
+                                servers,
+                                clients: BTreeMap::new(),
+                                envs: BTreeMap::new(),
+                                changed,
+                                diagnostics,
+                                settings_open: false,
+                                shortcuts: None,
+                                palette: None,
+                                docs,
+                                asked_build: false,
+                                console,
+                                bottom: match saved.console_tab {
+                                    true => BottomTab::Console,
+                                    false => BottomTab::Problems,
+                                },
+                                right: RightPane::Runtime,
+                                sizes: saved.panes,
+                                bounds: window.window_bounds(),
+                                chrome: chrome_of(window),
+                                docs_width: saved.docs_width.unwrap_or(docs_window::WIDTH),
+                                resizing: None,
+                                docs_window: None,
+                                settings_shortcuts: None,
+                                settings_page: Default::default(),
+                                settings_focus: cx.focus_handle(),
+                                settings_previous: None,
+                                settings_focus_pending: false,
+                                log_open: None,
+                                frames: None,
+                                frames_generation: 0,
+                                paints: 0,
+                                regions,
+                                first_frame_logged: false,
+                                root: args.folder.clone(),
+                                editor,
+                                tree,
+                                runtime,
+                                diagrams,
+                                watch,
+                            }
                         });
                         ws.update(cx, |_, cx| {
                             cx.observe_window_bounds(window, Workspace::main_bounds_changed)

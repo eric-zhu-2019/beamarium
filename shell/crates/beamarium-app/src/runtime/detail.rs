@@ -168,6 +168,7 @@ pub fn view(
             .flex_col()
             .child(div().text_sm().child(format!("{} {}", info.name, info.pid)))
             .children(actions)
+            .children(outcome)
             .child(line("Status", info.status.clone()))
             .child(line("Mailbox", info.mailbox.to_string()))
             .child(line("Memory", bytes(info.memory)))
@@ -192,13 +193,14 @@ pub fn view(
     };
     div()
         .id("runtime-detail")
-        .max_h_1_2()
-        .flex_shrink_0()
+        // A fixed share, so the list above keeps its height as the detail changes. In a
+        // short pane the detail gives way, and scrolls, before the list does.
+        .h_1_2()
+        .min_h_0()
         .overflow_y_scroll()
         .border_t_1()
         .border_color(theme.border)
         .pt_1()
         .text_xs()
-        .children(outcome)
         .child(body)
 }
