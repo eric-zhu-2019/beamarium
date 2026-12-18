@@ -1,6 +1,7 @@
 //! The Tests tab: one run of a project's unit tests. It shows the run's state, the tests
 //! that failed, and the test tool's output as it comes. Clicking a failed test opens it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -164,6 +165,91 @@ pub fn summary_of(results: &[TestResult]) -> Summary {
     }
 }
 
+/// A failed test as the editor marks it: the line it failed on, from 1, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    pub file: PathBuf,
+    pub line: u32,
+    pub message: String,
+}
+
+/// The tests that failed when they last ran, by project, module and name. A run of one file
+/// or one test changes only the tests it ran; a run of all tests replaces its project's.
+#[derive(Debug, Default)]
+pub struct Failing {
+    tests: BTreeMap<(PathBuf, String, String), Failed>,
+}
+
+impl Failing {
+    /// Takes what a run reported, and returns each file whose failures may have changed,
+    /// with every failure it has now. A file with none is in it, to clear its marks.
+    pub fn ran(&mut self, scope: &Scope, results: &[TestResult]) -> BTreeMap<PathBuf, Vec<Failed>> {
+        let mut files: BTreeSet<PathBuf> = BTreeSet::new();
+        if scope.file.is_none() {
+            self.tests.retain(|(project, _, _), failed| {
+                let keep = *project != scope.project;
+                if !keep {
+                    files.insert(failed.file.clone());
+                }
+                keep
+            });
+        }
+        for r in results {
+            if !matches!(
+                r.outcome,
+                TestOutcome::Passed | TestOutcome::Failed | TestOutcome::Invalid
+            ) {
+                continue;
+            }
+            let key = (scope.project.clone(), r.module.clone(), r.name.clone());
+            if let Some(was) = self.tests.remove(&key) {
+                files.insert(was.file);
+            }
+            let (Some(file), Some(line)) = (&r.file, r.failed_at.or(r.line)) else {
+                continue;
+            };
+            files.insert(file.clone());
+            if r.outcome != TestOutcome::Passed {
+                let message = failed_message(&r.name, r.message.as_deref());
+                let file = file.clone();
+                self.tests.insert(
+                    key,
+                    Failed {
+                        file,
+                        line,
+                        message,
+                    },
+                );
+            }
+        }
+        files
+            .into_iter()
+            .map(|file| {
+                let failed = self
+                    .tests
+                    .values()
+                    .filter(|f| f.file == file)
+                    .cloned()
+                    .collect();
+                (file, failed)
+            })
+            .collect()
+    }
+}
+
+/// What a failed test's mark says, as Markdown: the test and the first line of why, which
+/// the Problems tab shows, then the rest as code, so values keep their lines.
+fn failed_message(name: &str, why: Option<&str>) -> String {
+    let why = why.map(str::trim).unwrap_or("");
+    let (headline, rest) = why.split_once('\n').unwrap_or((why, ""));
+    let rest = rest.trim_end();
+    match (headline.trim(), rest) {
+        ("", _) => format!("{name} failed"),
+        (headline, "") => format!("{name}: {headline}"),
+        (headline, rest) => format!("{name}: {headline}\n\n```\n{rest}\n```"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     Running,
@@ -199,6 +285,7 @@ pub struct TestsPanel {
     core: Arc<CoreClient>,
     editor: WeakEntity<EditorPane>,
     run: Option<Run>,
+    failing: Failing,
     scroll: ScrollHandle,
 }
 
@@ -208,6 +295,7 @@ impl TestsPanel {
             core,
             editor,
             run: None,
+            failing: Failing::default(),
             scroll: ScrollHandle::new(),
         }
     }
@@ -285,6 +373,12 @@ impl TestsPanel {
         let Some(run) = self.run.as_mut().filter(|run| run.id == id) else {
             return;
         };
+        if let Some(results) = &results {
+            let files = self.failing.ran(&run.scope, results);
+            let _ = self
+                .editor
+                .update(cx, |pane, cx| pane.test_failures(files, cx));
+        }
         run.results = results;
         run.state = match (status, error) {
             (Some(status), None) => State::Done { status, ms },
@@ -598,6 +692,62 @@ Finished in 0.012 seconds
             }
         );
         assert_eq!(summary.failures[1].at, None);
+    }
+
+    #[test]
+    fn a_run_of_one_test_changes_only_that_test_and_a_full_run_replaces_all() {
+        let all = Scope {
+            project: "/w".into(),
+            file: None,
+            line: None,
+        };
+        let one = Scope {
+            file: Some("/w/test/cart_test.exs".into()),
+            line: Some(4),
+            ..all.clone()
+        };
+        let failed = |name: &str, at: u32| TestResult {
+            message: Some(format!("  {name} broke\n")),
+            failed_at: Some(at),
+            ..result(name, TestOutcome::Failed)
+        };
+        let cart = PathBuf::from("/w/test/cart_test.exs");
+        let mut failing = Failing::default();
+
+        let files = failing.ran(&all, &[failed("test adds", 6), failed("test empties", 9)]);
+        let lines = |files: &BTreeMap<PathBuf, Vec<Failed>>| -> Vec<u32> {
+            files[&cart].iter().map(|f| f.line).collect()
+        };
+        assert_eq!(lines(&files), [6, 9]);
+        assert_eq!(files[&cart][0].message, "test adds: test adds broke");
+        assert_eq!(
+            failed_message(
+                "test adds",
+                Some("Assertion with == failed\ncode:  assert 2 == 3\nleft:  2\n")
+            ),
+            "test adds: Assertion with == failed\n\n```\ncode:  assert 2 == 3\nleft:  2\n```"
+        );
+        assert_eq!(failed_message("test adds", None), "test adds failed");
+
+        let files = failing.ran(
+            &one,
+            &[
+                result("test adds", TestOutcome::Passed),
+                result("test empties", TestOutcome::Excluded),
+            ],
+        );
+        assert_eq!(lines(&files), [9], "an excluded test keeps its mark");
+
+        let gone = TestResult {
+            file: Some("/w/test/new_test.exs".into()),
+            ..result("test new", TestOutcome::Passed)
+        };
+        let files = failing.ran(&all, &[gone]);
+        assert_eq!(
+            lines(&files),
+            Vec::<u32>::new(),
+            "a full run clears what it no longer reports"
+        );
     }
 
     #[test]

@@ -661,6 +661,32 @@ impl EditorPane {
         cx.notify();
     }
 
+    /// Marks each file's failed tests on the lines they failed. A file given none loses
+    /// its marks. The lines are read against the text the file has now.
+    pub fn test_failures(
+        &mut self,
+        files: BTreeMap<PathBuf, Vec<crate::test_runs::Failed>>,
+        cx: &mut Context<Self>,
+    ) {
+        for (path, failed) in files {
+            let text = match self.store.get(&path) {
+                Some(buffer) => Some(buffer.text().to_string()),
+                None if failed.is_empty() => None,
+                None => std::fs::read_to_string(&path).ok(),
+            };
+            let items = failed
+                .iter()
+                .map(|f| Item {
+                    range: None,
+                    diagnostic: test_diagnostic(text.as_deref(), f),
+                })
+                .collect();
+            self.diagnostics.publish(&path, "test", None, items);
+            self.show_diagnostics(&path, cx);
+        }
+        cx.notify();
+    }
+
     /// Replaces the first `old` in the active file with `new`, as if typed. For automation.
     pub fn replace(
         &mut self,
@@ -1736,9 +1762,56 @@ fn build_diagnostic(d: &beamarium_protocol::BuildDiagnostic) -> lsp_types::Diagn
     }
 }
 
+/// A failed test as the editor and the Problems tab take it: the line's code, without its
+/// indent, or the start of the line when the text is not at hand.
+fn test_diagnostic(text: Option<&str>, failed: &crate::test_runs::Failed) -> lsp_types::Diagnostic {
+    let line = failed.line.saturating_sub(1);
+    let code = text
+        .and_then(|t| t.lines().nth(line as usize))
+        .unwrap_or("");
+    let units = |s: &str| s.encode_utf16().count() as u32;
+    let start = units(code) - units(code.trim_start());
+    let end = units(code.trim_end()).max(start);
+    lsp_types::Diagnostic {
+        range: lsp_types::Range {
+            start: lsp_types::Position {
+                line,
+                character: start,
+            },
+            end: lsp_types::Position {
+                line,
+                character: end,
+            },
+        },
+        severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+        source: Some("test".into()),
+        message: failed.message.clone(),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_test_marks_its_line_without_the_indent() {
+        let failed = crate::test_runs::Failed {
+            file: "test/a_test.exs".into(),
+            line: 2,
+            message: "test adds: Assertion with == failed".into(),
+        };
+        let d = test_diagnostic(
+            Some("test \"adds\" do\n    assert 1 + 1 == 3  \nend\n"),
+            &failed,
+        );
+        assert_eq!(d.range.start, lsp_types::Position::new(1, 4));
+        assert_eq!(d.range.end, lsp_types::Position::new(1, 21));
+        assert_eq!(d.severity, Some(lsp_types::DiagnosticSeverity::ERROR));
+        assert_eq!(d.message, failed.message);
+        let unread = test_diagnostic(None, &failed);
+        assert_eq!(unread.range.start, lsp_types::Position::new(1, 0));
+    }
 
     #[test]
     fn a_language_reset_forgets_timings_still_in_flight() {
