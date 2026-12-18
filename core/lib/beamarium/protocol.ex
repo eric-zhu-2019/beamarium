@@ -163,6 +163,25 @@ defmodule Beamarium.Protocol do
 
   @trace_point [module: :string, function: :string, arity: :int, file: :string, line: :int]
 
+  @test_outcomes %{
+    "passed" => :passed,
+    "failed" => :failed,
+    "skipped" => :skipped,
+    "excluded" => :excluded,
+    "invalid" => :invalid
+  }
+
+  @test_result [
+    module: :string,
+    name: :string,
+    file: {:nullable, :string},
+    line: {:nullable, :int},
+    outcome: {:enum, @test_outcomes},
+    us: :int,
+    message: {:nullable, :string},
+    failed_at: {:nullable, :int}
+  ]
+
   @trace_event [
     pid: :string,
     name: :string,
@@ -247,7 +266,8 @@ defmodule Beamarium.Protocol do
          project: :string,
          status: {:nullable, :int},
          ms: :int,
-         error: {:nullable, :string}
+         error: {:nullable, :string},
+         results: {:nullable, {:list, {:map, @test_result}}}
        ]},
     "expand" =>
       {Expand,

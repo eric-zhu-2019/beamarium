@@ -251,12 +251,15 @@ pub enum ToShell {
     },
     /// Test run `id` ended. `status` is the test tool's exit status, 0 when every test
     /// passed. `error` says why there is none: the run was stopped or could not start.
+    /// `results` has each test's result when the test tool reported them one by one, which
+    /// `mix test` does.
     Tested {
         id: u64,
         project: PathBuf,
         status: Option<i32>,
         ms: u64,
         error: Option<String>,
+        results: Option<Vec<TestResult>>,
     },
     /// The first message of subscription `sub`. `cost_us` is the poll's time on the node.
     Snapshot {
@@ -391,6 +394,34 @@ pub struct TracePoint {
     pub arity: u32,
     pub file: PathBuf,
     pub line: u32,
+}
+
+/// How one test ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOutcome {
+    Passed,
+    Failed,
+    Skipped,
+    /// Left out of this run, as the other tests of a file are when one test runs.
+    Excluded,
+    /// Not run, because the setup of its module failed.
+    Invalid,
+}
+
+/// One test of a run. `line` is where the test is defined and `failed_at` the line of its
+/// file the failure came from, when the failure passed through that file. `message` is
+/// the failure as the test tool printed it, without the test's name and place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestResult {
+    pub module: String,
+    pub name: String,
+    pub file: Option<PathBuf>,
+    pub line: Option<u32>,
+    pub outcome: TestOutcome,
+    pub us: u64,
+    pub message: Option<String>,
+    pub failed_at: Option<u32>,
 }
 
 /// What a traced call did.

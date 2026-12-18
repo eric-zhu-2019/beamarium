@@ -538,10 +538,12 @@ impl Workspace {
                 status,
                 ms,
                 error,
+                results,
                 ..
             }) => {
-                self.tests
-                    .update(cx, |tests, cx| tests.ended(id, status, ms, error, cx));
+                self.tests.update(cx, |tests, cx| {
+                    tests.ended(id, status, ms, error, results, cx)
+                });
                 cx.notify();
                 return;
             }

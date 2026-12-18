@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use beamarium_app::core_client::CoreClient;
 use beamarium_lsp::lsp_types::Position;
-use beamarium_protocol::ToCore;
+use beamarium_protocol::{TestOutcome, TestResult, ToCore};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     ClipboardItem, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -46,11 +46,13 @@ impl Scope {
     }
 }
 
-/// A test that failed, and where it is when the output says so.
+/// A test that failed, where it is when that is known, and why, when the test tool
+/// reported its tests one by one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub title: String,
     pub at: Option<(PathBuf, u32)>,
+    pub message: Option<String>,
 }
 
 /// What the test tool's output says about a run.
@@ -113,6 +115,7 @@ pub fn summary(output: &str, project: &Path) -> Summary {
             summary.failures.push(Failure {
                 title: title.to_string(),
                 at: None,
+                message: None,
             });
         } else if let Some(failure) = summary.failures.last_mut()
             && failure.at.is_none()
@@ -133,6 +136,34 @@ pub fn summary(output: &str, project: &Path) -> Summary {
     summary
 }
 
+/// The totals and failures of a run whose test tool reported each test. A skipped or
+/// excluded test did not run, as ExUnit counts it.
+pub fn summary_of(results: &[TestResult]) -> Summary {
+    let ran = results.iter().filter(|r| {
+        matches!(
+            r.outcome,
+            TestOutcome::Passed | TestOutcome::Failed | TestOutcome::Invalid
+        )
+    });
+    let failures: Vec<Failure> = results
+        .iter()
+        .filter(|r| matches!(r.outcome, TestOutcome::Failed | TestOutcome::Invalid))
+        .map(|r| Failure {
+            title: format!("{} ({})", r.name, r.module),
+            at: r
+                .file
+                .clone()
+                .and_then(|file| Some((file, r.failed_at.or(r.line)?))),
+            message: r.message.clone(),
+        })
+        .collect();
+    Summary {
+        tests: Some(ran.count() as u32),
+        failed: failures.len() as u32,
+        failures,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     Running,
@@ -150,6 +181,18 @@ struct Run {
     scope: Scope,
     output: String,
     state: State,
+    /// Each test's result, once the run has ended, when the test tool reported them.
+    results: Option<Vec<TestResult>>,
+}
+
+impl Run {
+    /// From the results when there are some, else from the output.
+    fn summary(&self) -> Summary {
+        match &self.results {
+            Some(results) => summary_of(results),
+            None => summary(&self.output, &self.scope.project),
+        }
+    }
 }
 
 pub struct TestsPanel {
@@ -183,6 +226,7 @@ impl TestsPanel {
             scope,
             output: String::new(),
             state: State::Running,
+            results: None,
         });
         cx.notify();
     }
@@ -235,11 +279,13 @@ impl TestsPanel {
         status: Option<i32>,
         ms: u64,
         error: Option<String>,
+        results: Option<Vec<TestResult>>,
         cx: &mut Context<Self>,
     ) {
         let Some(run) = self.run.as_mut().filter(|run| run.id == id) else {
             return;
         };
+        run.results = results;
         run.state = match (status, error) {
             (Some(status), None) => State::Done { status, ms },
             (_, error) => State::Ended(error.unwrap_or_else(|| "The run ended.".into())),
@@ -250,7 +296,7 @@ impl TestsPanel {
     /// How many tests the last run failed, for the tab's heading.
     pub fn failed(&self) -> usize {
         self.run.as_ref().map_or(0, |run| {
-            let summary = summary(&run.output, &run.scope.project);
+            let summary = run.summary();
             (summary.failed as usize).max(summary.failures.len())
         })
     }
@@ -263,7 +309,7 @@ impl TestsPanel {
             State::Running => (format!("Running {title}…"), false),
             State::Ended(why) => (why.clone(), true),
             State::Done { status, ms } => {
-                let summary = summary(&run.output, &run.scope.project);
+                let summary = run.summary();
                 let secs = *ms as f64 / 1000.;
                 let text = match (summary.tests, summary.failed, *status) {
                     (Some(tests), 0, 0) => format!("{tests} passed"),
@@ -311,7 +357,7 @@ impl Render for TestsPanel {
         };
         let (status, bad) = self.status().unwrap_or_default();
         let running = run.state == State::Running;
-        let failures = summary(&run.output, &run.scope.project).failures;
+        let failures = run.summary().failures;
         let lines = run.output.lines().count();
         let shown: SharedString = run
             .output
@@ -380,17 +426,33 @@ impl Render for TestsPanel {
                             let path = path.strip_prefix(&run.scope.project).unwrap_or(path);
                             format!("{}:{line}", path.display())
                         });
+                        // The message's first line says what failed. The rest is in the output.
+                        let why = failure
+                            .message
+                            .as_deref()
+                            .and_then(|m| m.lines().find(|l| !l.trim().is_empty()))
+                            .map(|l| l.trim().to_string());
                         div()
                             .id(("test-failure", ix))
-                            .flex()
-                            .gap_2()
                             .px_2()
                             .hover(|d| d.bg(theme.list_hover))
-                            .child(div().text_color(theme.danger).child("failed"))
-                            .child(div().child(failure.title))
-                            .children(
-                                place.map(|p| div().text_color(theme.muted_foreground).child(p)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(div().text_color(theme.danger).child("failed"))
+                                    .child(div().child(failure.title))
+                                    .children(place.map(|p| {
+                                        div().text_color(theme.muted_foreground).child(p)
+                                    })),
                             )
+                            .children(why.map(|why| {
+                                div()
+                                    .pl(px(46.))
+                                    .truncate()
+                                    .text_color(theme.muted_foreground)
+                                    .child(why)
+                            }))
                             .when_some(at, |d, (path, line)| {
                                 d.cursor_pointer().on_click(move |_, window, cx| {
                                     let at = Position::new(line.saturating_sub(1), 0);
@@ -491,8 +553,51 @@ Finished in 0.012 seconds
             [Failure {
                 title: "toy_tests:bad_test/0: module 'toy_tests'".into(),
                 at: Some(("/w/toy/test/toy_tests.erl".into(), 8)),
+                message: None,
             }]
         );
+    }
+
+    fn result(name: &str, outcome: TestOutcome) -> TestResult {
+        TestResult {
+            module: "CartTest".into(),
+            name: name.into(),
+            file: Some("/w/test/cart_test.exs".into()),
+            line: Some(4),
+            outcome,
+            us: 10,
+            message: None,
+            failed_at: None,
+        }
+    }
+
+    #[test]
+    fn reported_results_count_what_ran_and_place_each_failure_where_it_failed() {
+        let results = [
+            result("test passes", TestOutcome::Passed),
+            TestResult {
+                message: Some("Assertion with == failed\nleft:  2".into()),
+                failed_at: Some(6),
+                ..result("test adds", TestOutcome::Failed)
+            },
+            TestResult {
+                file: None,
+                ..result("test broken setup", TestOutcome::Invalid)
+            },
+            result("test later", TestOutcome::Skipped),
+            result("test other", TestOutcome::Excluded),
+        ];
+        let summary = summary_of(&results);
+        assert_eq!((summary.tests, summary.failed), (Some(3), 2));
+        assert_eq!(
+            summary.failures[0],
+            Failure {
+                title: "test adds (CartTest)".into(),
+                at: Some(("/w/test/cart_test.exs".into(), 6)),
+                message: Some("Assertion with == failed\nleft:  2".into()),
+            }
+        );
+        assert_eq!(summary.failures[1].at, None);
     }
 
     #[test]

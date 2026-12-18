@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use beamarium_protocol::{
     BuildDiagnostic, BuildState, Edge, EdgeKind, Graph, GraphDiff, Lang, ModuleReload, NodeRole,
     NodeState, OldCodeProc, ProcAction, ProcInfo, ProcRow, ProcSort, Project, ProjectKind,
-    SavedFile, Severity, Shown, ToCore, ToShell, TraceEvent, TraceKind, TracePoint, Vertex,
-    VertexInfo, View, decode, encode, read_frame, write_frame,
+    SavedFile, Severity, Shown, TestOutcome, TestResult, ToCore, ToShell, TraceEvent, TraceKind,
+    TracePoint, Vertex, VertexInfo, View, decode, encode, read_frame, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -585,6 +585,30 @@ fn to_shell_examples() -> Vec<ToShell> {
             status: Some(2),
             ms: 412,
             error: None,
+            results: Some(vec![
+                TestResult {
+                    module: "CartTest".into(),
+                    name: "test adds".into(),
+                    file: Some("/work/toy_mix/test/cart_test.exs".into()),
+                    line: Some(4),
+                    outcome: TestOutcome::Failed,
+                    us: 1376,
+                    message: Some(
+                        "Assertion with == failed\ncode:  assert x == 3\nleft:  2\nright: 3".into(),
+                    ),
+                    failed_at: Some(6),
+                },
+                TestResult {
+                    module: "CartTest".into(),
+                    name: "test empties".into(),
+                    file: Some("/work/toy_mix/test/cart_test.exs".into()),
+                    line: Some(9),
+                    outcome: TestOutcome::Passed,
+                    us: 12,
+                    message: None,
+                    failed_at: None,
+                },
+            ]),
         },
         ToShell::Expanded {
             id: 13,

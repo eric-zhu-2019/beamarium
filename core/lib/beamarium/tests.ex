@@ -7,10 +7,21 @@ defmodule Beamarium.Tests do
   goes to `notify` as it comes, in whole lines, as `{:tests, %TestOutput{}}`. One
   `{:tests, %Tested{}}` ends it. A project has one run at a time, so a new run ends the one
   before it.
+
+  `mix test` also runs `Beamarium.TestFormatter`, which records each test's result in a file.
+  The results go with `Tested`. They are `nil` when the run has none, as for rebar3, or when
+  the project's own setup replaced the formatter.
   """
   use GenServer
 
   alias Beamarium.Build
+
+  @formatter_path Path.expand("../../priv/tests/beamarium_test_formatter.exs", __DIR__)
+  @external_resource @formatter_path
+  @formatter File.read!(@formatter_path)
+  @max_results 10_000
+  @result_keys [:module, :name, :file, :line, :outcome, :us, :message, :failed_at]
+  @outcomes [:passed, :failed, :skipped, :excluded, :invalid]
   alias Beamarium.Protocol.{Tested, TestOutput}
 
   defmodule Sink do
@@ -170,7 +181,8 @@ defmodule Beamarium.Tests do
 
           send(
             notify,
-            {:tests, %Tested{id: id, project: project, status: nil, ms: 0, error: message}}
+            {:tests,
+             %Tested{id: id, project: project, status: nil, ms: 0, error: message, results: nil}}
           )
         end
 
@@ -190,7 +202,13 @@ defmodule Beamarium.Tests do
       {{pid, monitor, id, notify}, runs} ->
         Process.demonitor(monitor, [:flush])
         Process.exit(pid, :kill)
-        send(notify, {:tests, %Tested{id: id, project: project, status: nil, ms: 0, error: why}})
+
+        send(
+          notify,
+          {:tests,
+           %Tested{id: id, project: project, status: nil, ms: 0, error: why, results: nil}}
+        )
+
         runs
     end
   end
@@ -198,32 +216,106 @@ defmodule Beamarium.Tests do
   defp work(%{id: id, project: project, file: file, line: line}, notify) do
     started = System.monotonic_time(:millisecond)
     sink = %Sink{id: id, notify: notify}
+    dir = Path.join(System.tmp_dir!(), "beamarium-tests-#{System.unique_integer([:positive])}")
 
     result =
-      with {:ok, kind, env} <- Build.context(project),
-           {:ok, argv} <- command(kind, project, file, line) do
-        Sink.send_text(sink, "$ " <> Enum.join(argv, " ") <> "\n")
+      try do
+        with {:ok, kind, env} <- Build.context(project),
+             {:ok, argv} <- command(kind, project, file, line) do
+          Sink.send_text(sink, "$ " <> Enum.join(argv, " ") <> "\n")
+          {argv, env, results} = instrument(kind, argv, env, dir, project)
 
-        case Build.shell(argv, project, env, mix_env: "test", into: sink) do
-          {%Sink{}, status} -> {:ok, status}
-          {message, _} when is_binary(message) -> {:error, message}
+          case Build.shell(argv, project, env, mix_env: "test", into: sink) do
+            {%Sink{}, status} -> {:ok, status, results && read_results(results, project)}
+            {message, _} when is_binary(message) -> {:error, message}
+          end
+        else
+          :error -> {:error, "This project is not open."}
+          {:error, message} -> {:error, message}
         end
-      else
-        :error -> {:error, "This project is not open."}
-        {:error, message} -> {:error, message}
+      after
+        File.rm_rf(dir)
       end
 
-    {status, error} =
+    {status, error, results} =
       case result do
-        {:ok, status} -> {status, nil}
-        {:error, message} -> {nil, message}
+        {:ok, status, results} -> {status, nil, results}
+        {:error, message} -> {nil, message, nil}
       end
 
     ms = System.monotonic_time(:millisecond) - started
 
-    send(
-      notify,
-      {:tests, %Tested{id: id, project: project, status: status, ms: ms, error: error}}
-    )
+    tested = %Tested{
+      id: id,
+      project: project,
+      status: status,
+      ms: ms,
+      error: error,
+      results: results
+    }
+
+    send(notify, {:tests, tested})
   end
+
+  # `mix test` runs under `elixir -r`, which loads the formatter before Mix starts, so the
+  # project needs no change. ExUnit's own formatter still prints the output.
+  defp instrument(kind, ["mix" | args], env, dir, project) when kind in [:mix, :umbrella] do
+    File.mkdir_p!(dir)
+    formatter = Path.join(dir, "beamarium_test_formatter.exs")
+    results = Path.join(dir, "results")
+    File.write!(formatter, @formatter)
+
+    argv =
+      ["elixir", "-r", formatter, "-S", "mix" | args] ++
+        ~w(--formatter Beamarium.TestFormatter --formatter ExUnit.CLIFormatter)
+
+    env = Map.merge(env, %{"BEAMARIUM_TEST_RESULTS" => results, "BEAMARIUM_TEST_ROOT" => project})
+    {argv, env, results}
+  end
+
+  defp instrument(_kind, argv, env, _dir, _project), do: {argv, env, nil}
+
+  @doc false
+  # The results the formatter wrote, one per line, or nil when it never started. Their files
+  # come relative to `project`.
+  def read_results(path, project) do
+    case File.read(path) do
+      {:ok, text} ->
+        text
+        |> String.split("\n", trim: true)
+        |> Enum.take(@max_results)
+        |> Enum.flat_map(&List.wrap(result(&1)))
+        |> Enum.map(fn r -> %{r | file: r.file && Path.expand(r.file, project)} end)
+
+      {:error, _} ->
+        nil
+    end
+  end
+
+  defp result(line) do
+    with {:ok, bytes} <- Base.decode64(line),
+         %{} = map <- safe_term(bytes),
+         true <- result?(map) do
+      Map.take(map, @result_keys)
+    else
+      _ -> nil
+    end
+  end
+
+  defp safe_term(bytes) do
+    :erlang.binary_to_term(bytes, [:safe])
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp result?(map) do
+    is_binary(map[:module]) and is_binary(map[:name]) and map[:outcome] in @outcomes and
+      is_integer(map[:us]) and map[:us] >= 0 and nil_or(map[:file], &is_binary/1) and
+      nil_or(map[:line], &(is_integer(&1) and &1 > 0)) and
+      nil_or(map[:message], &is_binary/1) and
+      nil_or(map[:failed_at], &(is_integer(&1) and &1 > 0))
+  end
+
+  defp nil_or(nil, _check), do: true
+  defp nil_or(value, check), do: check.(value)
 end
