@@ -375,7 +375,7 @@ M1 builds the whole loop thinly and proves it on the real surface. Only M1 has a
 
 ## Decisions
 
-- **Name.** Beamarium, in the public repository github.com/eric-zhu-2019/beamarium with trunk `mainline`. A trademark search is due before M4.
+- **Name.** Beamarium, in the public repository github.com/j3aiapps/beamarium with trunk `mainline`. A trademark search is due before M4.
 - **License.** Apache-2.0, the same as GPUI and gpui-component. Zed's GPL editor crates are never used.
 - **Language servers.** Expert for Elixir and ELP for Erlang, downloaded and updated by Beamarium. It asks once before the first download. ElixirLS is added only if the E2 experiment finds a gap that blocks M1.
 - **Build requirements.** Rust 1.100.1 and Xcode's Metal Toolchain.
