@@ -31,13 +31,20 @@ pub struct Scope {
     pub file: Option<PathBuf>,
     /// Counted from 1.
     pub line: Option<u32>,
+    /// Only the tests that failed when they last ran, as the test tool remembers them.
+    pub failed: bool,
 }
 
 impl Scope {
     /// What the tab calls the run, such as `test/cart_test.exs:12`.
     pub fn title(&self) -> String {
         let Some(file) = &self.file else {
-            return "all tests".into();
+            return if self.failed {
+                "failed tests"
+            } else {
+                "all tests"
+            }
+            .into();
         };
         let file = file.strip_prefix(&self.project).unwrap_or(file).display();
         match self.line {
@@ -174,7 +181,8 @@ pub struct Failed {
 }
 
 /// The tests that failed when they last ran, by project, module and name. A run of one file
-/// or one test changes only the tests it ran; a run of all tests replaces its project's.
+/// or one test, or of the failed ones, changes only the tests it ran; a run of all tests
+/// replaces its project's.
 #[derive(Debug, Default)]
 pub struct Failing {
     tests: BTreeMap<(PathBuf, String, String), Failed>,
@@ -185,7 +193,7 @@ impl Failing {
     /// with every failure it has now. A file with none is in it, to clear its marks.
     pub fn ran(&mut self, scope: &Scope, results: &[TestResult]) -> BTreeMap<PathBuf, Vec<Failed>> {
         let mut files: BTreeSet<PathBuf> = BTreeSet::new();
-        if scope.file.is_none() {
+        if scope.file.is_none() && !scope.failed {
             self.tests.retain(|(project, _, _), failed| {
                 let keep = *project != scope.project;
                 if !keep {
@@ -303,11 +311,13 @@ impl TestsPanel {
     /// Starts a run of `scope`. The core ends the project's run before it, if one is on.
     pub fn start(&mut self, scope: Scope, cx: &mut Context<Self>) {
         let (project, file, line) = (scope.project.clone(), scope.file.clone(), scope.line);
+        let failed = scope.failed;
         let id = self.core.request(|id| ToCore::Test {
             id,
             project,
             file,
             line,
+            failed,
         });
         self.run = Some(Run {
             id,
@@ -322,6 +332,19 @@ impl TestsPanel {
     /// Runs what the last run ran.
     pub fn again(&mut self, cx: &mut Context<Self>) {
         if let Some(scope) = self.run.as_ref().map(|run| run.scope.clone()) {
+            self.start(scope, cx);
+        }
+    }
+
+    /// Runs the tests of the last run's project that failed when they last ran.
+    pub fn failed_again(&mut self, cx: &mut Context<Self>) {
+        if let Some(project) = self.run.as_ref().map(|run| run.scope.project.clone()) {
+            let scope = Scope {
+                project,
+                file: None,
+                line: None,
+                failed: true,
+            };
             self.start(scope, cx);
         }
     }
@@ -450,6 +473,7 @@ impl Render for TestsPanel {
                 .into_any_element();
         };
         let (status, bad) = self.status().unwrap_or_default();
+        let any_failed = self.failed() > 0;
         let running = run.state == State::Running;
         let failures = run.summary().failures;
         let lines = run.output.lines().count();
@@ -488,6 +512,16 @@ impl Render for TestsPanel {
                         d.child(
                             chip("tests-stop", "Stop", "End this run")
                                 .on_click(cx.listener(|panel, _, _, _| panel.stop())),
+                        )
+                    })
+                    .when(!running && any_failed, |d| {
+                        d.child(
+                            chip(
+                                "tests-failed",
+                                "Run Failed",
+                                "Run only the tests that failed",
+                            )
+                            .on_click(cx.listener(|panel, _, _, cx| panel.failed_again(cx))),
                         )
                     })
                     .when(!running, |d| {
@@ -700,6 +734,11 @@ Finished in 0.012 seconds
             project: "/w".into(),
             file: None,
             line: None,
+            failed: false,
+        };
+        let failed_ones = Scope {
+            failed: true,
+            ..all.clone()
         };
         let one = Scope {
             file: Some("/w/test/cart_test.exs".into()),
@@ -737,6 +776,18 @@ Finished in 0.012 seconds
             ],
         );
         assert_eq!(lines(&files), [9], "an excluded test keeps its mark");
+
+        assert!(
+            failing.ran(&failed_ones, &[]).is_empty(),
+            "a run of the failed tests clears nothing it did not run"
+        );
+        let files = failing.ran(&failed_ones, &[result("test empties", TestOutcome::Passed)]);
+        assert_eq!(
+            lines(&files),
+            Vec::<u32>::new(),
+            "a failed test that passes again loses its mark"
+        );
+        failing.ran(&all, &[failed("test empties", 9)]);
 
         let gone = TestResult {
             file: Some("/w/test/new_test.exs".into()),
@@ -781,8 +832,14 @@ Finished in 0.012 seconds
             project: "/w/shop".into(),
             file: file.map(PathBuf::from),
             line,
+            failed: false,
         };
         assert_eq!(scope(None, None).title(), "all tests");
+        let failed = Scope {
+            failed: true,
+            ..scope(None, None)
+        };
+        assert_eq!(failed.title(), "failed tests");
         assert_eq!(
             scope(Some("/w/shop/test/a_test.exs"), None).title(),
             "test/a_test.exs"

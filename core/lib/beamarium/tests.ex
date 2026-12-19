@@ -3,7 +3,8 @@ defmodule Beamarium.Tests do
   Runs a project's unit tests in a subprocess under the project's own toolchain: `mix test`
   for a Mix project and `rebar3 eunit` for a rebar3 one.
 
-  A run covers the whole project, one file, or the test at one line of a file. Its output
+  A run covers the whole project, one file, the test at one line of a file, or the tests
+  that failed when they last ran, as `mix test --failed` remembers them. Its output
   goes to `notify` as it comes, in whole lines, as `{:tests, %TestOutput{}}`. One
   `{:tests, %Tested{}}` ends it. A project has one run at a time, so a new run ends the one
   before it.
@@ -117,6 +118,13 @@ defmodule Beamarium.Tests do
     end
   end
 
+  @doc "The command for a run of the tests that failed when they last ran."
+  @spec failed_command(atom()) :: {:ok, [String.t()]} | {:error, String.t()}
+  def failed_command(kind) when kind in [:mix, :umbrella], do: {:ok, ~w(mix test --failed)}
+
+  def failed_command(:rebar3),
+    do: {:error, "rebar3 eunit cannot run only the tests that failed. Run them all instead."}
+
   # lib/a/b.ex is tested by test/a/b_test.exs, in an umbrella's app as at the top.
   defp test_file(relative) do
     parts = Path.split(relative)
@@ -213,7 +221,7 @@ defmodule Beamarium.Tests do
     end
   end
 
-  defp work(%{id: id, project: project, file: file, line: line}, notify) do
+  defp work(%{id: id, project: project, file: file, line: line, failed: failed}, notify) do
     started = System.monotonic_time(:millisecond)
     sink = %Sink{id: id, notify: notify}
     dir = Path.join(System.tmp_dir!(), "beamarium-tests-#{System.unique_integer([:positive])}")
@@ -221,7 +229,8 @@ defmodule Beamarium.Tests do
     result =
       try do
         with {:ok, kind, env} <- Build.context(project),
-             {:ok, argv} <- command(kind, project, file, line) do
+             {:ok, argv} <-
+               if(failed, do: failed_command(kind), else: command(kind, project, file, line)) do
           Sink.send_text(sink, "$ " <> Enum.join(argv, " ") <> "\n")
           {argv, env, results} = instrument(kind, argv, env, dir, project)
 

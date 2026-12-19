@@ -256,7 +256,14 @@ defmodule Beamarium.Protocol do
          notice: {:nullable, :string}
        ]},
     "test" =>
-      {Test, [id: :int, project: :string, file: {:nullable, :string}, line: {:nullable, :int}]},
+      {Test,
+       [
+         id: :int,
+         project: :string,
+         file: {:nullable, :string},
+         line: {:nullable, :int},
+         failed: :bool
+       ]},
     "test_stop" => {TestStop, [project: :string]},
     "test_output" => {TestOutput, [id: :int, text: :string]},
     "tested" =>

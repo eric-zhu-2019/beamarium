@@ -134,6 +134,7 @@ fn to_core_examples() -> Vec<ToCore> {
             project: "/work/toy_mix".into(),
             file: Some("/work/toy_mix/test/toy_mix_test.exs".into()),
             line: Some(5),
+            failed: false,
         },
         ToCore::TestStop {
             project: "/work/toy_mix".into(),

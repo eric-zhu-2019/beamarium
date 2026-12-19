@@ -9,9 +9,9 @@ use crate::runtime::diagram_tabs::{Kind, PAGE_SIZE};
 use crate::shortcuts::{
     AttachNode, BuildProject, ClearConsole, CompileFile, DetachNode, DiagramFit, DiagramFlip,
     DiagramZoomIn, DiagramZoomOut, DocsBack, EvaluateFile, EvaluateSelection, ExpandMacro,
-    InterruptEvaluation, RefreshProcesses, RunFileTests, RunTestAtCursor, RunTests, RunTestsAgain,
-    ShowConsole, ShowDocs, ShowProblems, ShowSupervisionTree, ShowTests, ShowTrace, SortByMailbox,
-    SortByMemory, SortByReductions, StartNode, StopAllTraces, StopNode, StopTests,
+    InterruptEvaluation, RefreshProcesses, RunFailedTests, RunFileTests, RunTestAtCursor, RunTests,
+    RunTestsAgain, ShowConsole, ShowDocs, ShowProblems, ShowSupervisionTree, ShowTests, ShowTrace,
+    SortByMailbox, SortByMemory, SortByReductions, StartNode, StopAllTraces, StopNode, StopTests,
     ToggleConsoleLanguage, ToggleDocsFollow, ToggleDocsPanel, ToggleDocsWindow, ToggleTrace,
 };
 use crate::{BottomTab, RightPane, Workspace};
@@ -106,6 +106,7 @@ targets! {
     RunTests => Target::Tests(crate::TestRun::All),
     RunFileTests => Target::Tests(crate::TestRun::File),
     RunTestAtCursor => Target::Tests(crate::TestRun::Cursor),
+    RunFailedTests => Target::Tests(crate::TestRun::Failed),
     RunTestsAgain => Target::TestsAgain,
     StopTests => Target::TestsStop,
     ShowTests => Target::TestsTab,

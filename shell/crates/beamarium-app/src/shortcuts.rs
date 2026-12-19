@@ -39,6 +39,7 @@ actions!(
         RunTests,
         RunFileTests,
         RunTestAtCursor,
+        RunFailedTests,
         RunTestsAgain,
         StopTests,
         ShowTests,
@@ -271,6 +272,9 @@ const COMMANDS: &[Command] = &[
         Some("ctrl-cmd-u"),
         || Box::new(RunTestAtCursor),
     ),
+    app("Run Failed Tests", "Run", false, Some("alt-cmd-u"), || {
+        Box::new(RunFailedTests)
+    }),
     app("Run Tests Again", "Run", false, None, || {
         Box::new(RunTestsAgain)
     }),

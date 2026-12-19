@@ -785,10 +785,11 @@ impl Workspace {
         };
         let place = self.editor.read(cx).cursor_place(cx);
         let scope = match (run, place) {
-            (TestRun::All, _) => test_runs::Scope {
+            (TestRun::All | TestRun::Failed, _) => test_runs::Scope {
                 project,
                 file: None,
                 line: None,
+                failed: run == TestRun::Failed,
             },
             (_, None) => return self.say("Open a file to run its tests.", cx),
             (run, Some(place)) => {
@@ -797,6 +798,7 @@ impl Workspace {
                     project,
                     file: Some(place.path),
                     line: (run == TestRun::Cursor).then_some(at.line + 1),
+                    failed: false,
                 }
             }
         };
@@ -916,6 +918,8 @@ pub enum TestRun {
     File,
     /// The one the cursor is in.
     Cursor,
+    /// Those that failed when they last ran.
+    Failed,
 }
 
 impl Workspace {

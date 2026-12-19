@@ -32,7 +32,7 @@ defmodule Beamarium.TestsRunTest do
   end
 
   test "a mix test run reports each test's result", %{project: project} do
-    Tests.run(%{id: 1, project: project, file: nil, line: nil}, self())
+    Tests.run(%{id: 1, project: project, file: nil, line: nil, failed: false}, self())
     assert_receive {:tests, %Tested{id: 1, status: 2, error: nil, results: results}}, 120_000
 
     by_name = Map.new(results, &{&1.name, &1})
@@ -53,7 +53,7 @@ defmodule Beamarium.TestsRunTest do
 
   test "a run of one test reports only that test", %{project: project} do
     file = Path.join(project, "test/more_test.exs")
-    Tests.run(%{id: 2, project: project, file: file, line: 4}, self())
+    Tests.run(%{id: 2, project: project, file: file, line: 4, failed: false}, self())
     assert_receive {:tests, %Tested{id: 2, status: 2, results: results}}, 120_000
 
     assert Enum.sort(Enum.map(results, &{&1.name, &1.outcome})) == [
@@ -62,12 +62,26 @@ defmodule Beamarium.TestsRunTest do
            ]
   end
 
+  test "a run of the failed tests runs only those that failed last time", %{project: project} do
+    Tests.run(%{id: 4, project: project, file: nil, line: nil, failed: false}, self())
+    assert_receive {:tests, %Tested{id: 4, status: 2}}, 120_000
+
+    Tests.run(%{id: 5, project: project, file: nil, line: nil, failed: true}, self())
+    assert_receive {:tests, %Tested{id: 5, status: 2, results: results}}, 120_000
+    assert Enum.map(results, &{&1.name, &1.outcome}) == [{"test two is three", :failed}]
+    assert_received {:tests, %{id: 5, text: "$ mix test --failed\n"}}
+  end
+
+  test "rebar3 cannot run only the failed tests" do
+    assert {:error, "rebar3 eunit cannot" <> _} = Tests.failed_command(:rebar3)
+  end
+
   test "an umbrella's results name their files from the project's folder" do
     {root, project} = compiled_copy("toy_umbrella")
     on_exit(fn -> File.rm_rf!(root) end)
     open(root, project, :umbrella)
 
-    Tests.run(%{id: 3, project: project, file: nil, line: nil}, self())
+    Tests.run(%{id: 3, project: project, file: nil, line: nil, failed: false}, self())
     assert_receive {:tests, %Tested{id: 3, error: nil, results: [_ | _] = results}}, 120_000
 
     for %{file: file} <- results do

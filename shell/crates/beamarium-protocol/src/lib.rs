@@ -86,14 +86,17 @@ pub enum ToCore {
     BuildProject {
         project: PathBuf,
     },
-    /// Runs the unit tests of `project`: all of them, those of `file`, or the one at `line`
-    /// of `file`, counted from 1. The answers are `test_output`, then one `tested`. A new
-    /// run of a project ends the one before it.
+    /// Runs the unit tests of `project`: all of them, those of `file`, the one at `line` of
+    /// `file`, counted from 1, or with `failed`, those that failed when they last ran. The
+    /// answers are `test_output`, then one `tested`. A new run of a project ends the one before
+    /// it.
     Test {
         id: u64,
         project: PathBuf,
         file: Option<PathBuf>,
         line: Option<u32>,
+        /// Only the tests that failed when they last ran, as the test tool remembers them.
+        failed: bool,
     },
     /// Traces the function that `line` of `file`, counted from 1, is in, on `node`, or ends
     /// its trace when it has one. The reply is `traced`; the calls come in `trace_events`.
